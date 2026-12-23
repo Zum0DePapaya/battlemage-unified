@@ -55,8 +55,8 @@ export interface WarmEtaUpdate {
 }
 
 const ETA_WINDOW_MS = 30_000;
-const ETA_WARMUP_MS = 15_000;
-const ETA_MIN_ITEMS = 50;
+const ETA_WARMUP_MS = 5_000;
+const ETA_MIN_ITEMS = 10;
 
 export function createWarmEtaState(): WarmEtaState {
   return {
@@ -67,22 +67,22 @@ export function createWarmEtaState(): WarmEtaState {
   };
 }
 
-/** Rounds remaining seconds coarsely so ETA never looks deceptively exact. */
+/** Rounds remaining seconds smoothly (`~Xm Ys left` / `~Xs left`) so ETA never jumps wildly. */
 export function formatCoarseEtaSeconds(remainingSecs: number): string {
   const secs = Math.max(1, remainingSecs);
-  if (secs < 60) {
-    const rounded = Math.max(5, Math.round(secs / 5) * 5);
-    if (rounded >= 60) return "~1 min left";
+  const rounded = Math.max(5, Math.round(secs / 5) * 5);
+  if (rounded < 60) {
     return `~${rounded}s left`;
   }
-  const mins = Math.max(1, Math.round(secs / 60));
-  return `~${mins} min left`;
+  const mins = Math.floor(rounded / 60);
+  const remSecs = rounded % 60;
+  return `~${mins}m ${remSecs}s left`;
 }
 
 /**
  * Rolling-window (30s) per-stage ETA estimator.
  * - Resets cleanly on stage transitions (`shaders` -> `pipelines`) so Stage 1 speed never pollutes Stage 2.
- * - Shows `"Estimating..."` for the first 15s or `< 50` completed items in the current stage.
+ * - Shows `"Estimating..."` until `>= 5s` elapsed and `>= 10` completed items in the current stage.
  * - Shows `"Finishing heavy pipelines..."` when `pct >= 98` or rolling throughput stalls to 0.
  */
 export function updateWarmEta(

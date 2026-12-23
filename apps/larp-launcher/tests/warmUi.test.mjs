@@ -52,43 +52,43 @@ test("formatWarmElapsed formats seconds, minutes, and hours concisely", () => {
   assert.equal(formatWarmElapsed(3_720_000), "1h 02m");
 });
 
-test("updateWarmEta guards warmup (<15s or <50 items), resets on stage change, rounds coarsely, and handles >=98% tail", () => {
-  // Warmup: < 15s -> Estimating...
+test("updateWarmEta guards warmup (<5s or <10 items), resets on stage change, formats ~Xm Ys left, and handles >=98% tail", () => {
+  // Warmup: < 5s -> Estimating...
   let s = createWarmEtaState();
   let r = updateWarmEta(s, "shaders", 0, 1000, 1000, 0);
   s = r.state;
   assert.equal(r.label, "Estimating...");
 
-  r = updateWarmEta(s, "shaders", 100, 1000, 10_000, 10);
+  r = updateWarmEta(s, "shaders", 50, 1000, 4_500, 5);
   s = r.state;
   assert.equal(r.label, "Estimating...");
 
-  // Past 15s but < 50 items -> Estimating...
-  r = updateWarmEta(s, "shaders", 40, 1000, 20_000, 4);
+  // Past 5s but < 10 items -> Estimating...
+  r = updateWarmEta(s, "shaders", 9, 1000, 8_000, 1);
   s = r.state;
   assert.equal(r.label, "Estimating...");
 
-  // Past 15s and >= 50 items -> coarse ETA
-  // 200 items in 20s = 10 items/s; 800 remaining = 80s -> ~1 min left
+  // Past 5s and >= 10 items -> smooth ~Xm Ys left ETA
+  // 200 items in 20s = 10 items/s; 800 remaining = 80s -> ~1m 20s left
   r = updateWarmEta(s, "shaders", 200, 1000, 21_000, 20);
   s = r.state;
-  assert.equal(r.label, "~1 min left");
+  assert.equal(r.label, "~1m 20s left");
 
   // Stage transition resets cleanly so Stage 1 speed never pollutes Stage 2
   r = updateWarmEta(s, "pipelines", 0, 5000, 22_000, 0);
   s = r.state;
   assert.equal(r.label, "Estimating...");
 
-  // Still inside warmup of Stage 2 even with 100 items done
-  r = updateWarmEta(s, "pipelines", 100, 5000, 30_000, 2);
+  // Still inside 5s warmup of Stage 2 even with 100 items done
+  r = updateWarmEta(s, "pipelines", 100, 5000, 25_000, 2);
   s = r.state;
   assert.equal(r.label, "Estimating...");
 
-  // After Stage 2 warmup, compute coarse ETA from Stage 2 rolling window
-  // From t=22_000 (0) to t=42_000 (200) -> 10 items/s, 4800 remaining -> 480s -> ~8 min left
+  // After Stage 2 warmup, compute ETA from Stage 2 rolling window
+  // From t=22_000 (0) to t=42_000 (200) -> 10 items/s, 4800 remaining -> 480s -> ~8m 0s left
   r = updateWarmEta(s, "pipelines", 200, 5000, 42_000, 4);
   s = r.state;
-  assert.equal(r.label, "~8 min left");
+  assert.equal(r.label, "~8m 0s left");
 
   // Rolling throughput stall -> Finishing heavy pipelines...
   r = updateWarmEta(s, "pipelines", 200, 5000, 80_000, 4);
@@ -99,8 +99,8 @@ test("updateWarmEta guards warmup (<15s or <50 items), resets on stage change, r
   r = updateWarmEta(s, "pipelines", 4950, 5000, 85_000, 99);
   assert.equal(r.label, "Finishing heavy pipelines...");
 
-  // Coarse seconds rounding
+  // Smooth ~Xm Ys left / ~Xs left rounding
   assert.equal(formatCoarseEtaSeconds(42), "~40s left");
-  assert.equal(formatCoarseEtaSeconds(355), "~6 min left");
-  assert.equal(formatCoarseEtaSeconds(59), "~1 min left");
+  assert.equal(formatCoarseEtaSeconds(355), "~5m 55s left");
+  assert.equal(formatCoarseEtaSeconds(59), "~1m 0s left");
 });

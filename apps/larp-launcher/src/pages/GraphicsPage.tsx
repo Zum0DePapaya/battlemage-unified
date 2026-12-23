@@ -270,8 +270,18 @@ function formatDefaultLabel(defaultValue: string): string {
   return trimmed;
 }
 
+const INTEL_ARC_CLAMPED_LOW_KEYS = new Set(["shadow_soft_shadows", "tree_quality"]);
+const RT_LOCAL_SHADOWS_WARNING =
+  "Known engine bug: booting with RT local shadows above Low causes blocky night shadows (even on RTX 5080). Keep Low.";
+
+function isSettingAboveLow(val: string): boolean {
+  const norm = val.trim().toLowerCase();
+  return Boolean(norm && norm !== "low" && norm !== "off" && norm !== "0" && norm !== "default");
+}
+
 export default function GraphicsPage() {
   const ctx = useLauncher();
+  const isIntelGpu = ctx.hardware?.vendorId === 0x8086;
   const [activeTab, setActiveTab] = useState<TabId>("essentials");
   const [selectedPreset, setSelectedPreset] = useState<PresetId>("b580Smooth");
   const [filterText, setFilterText] = useState("");
@@ -871,6 +881,7 @@ export default function GraphicsPage() {
                 savedValue={savedValueFor(row)}
                 selected={selectedKey === row.key}
                 disabled={ctx.hardLocked}
+                isIntelGpu={isIntelGpu}
                 onNavigate={moveSelection}
                 onSelect={() => {
                   setSelectedKey(row.key);
@@ -906,6 +917,7 @@ export default function GraphicsPage() {
                     savedValue={savedValueFor(row)}
                     selected={selectedKey === row.key}
                     disabled
+                    isIntelGpu={isIntelGpu}
                     onNavigate={moveSelection}
                     onSelect={() => setSelectedKey(row.key)}
                     onChange={() => {}}
@@ -932,6 +944,7 @@ export default function GraphicsPage() {
               row={inspectedRow}
               value={inspectedVal}
               disabled={ctx.hardLocked}
+              isIntelGpu={isIntelGpu}
               onCloseDrawer={() => setDrawerOpen(false)}
               onCopyKey={async () => {
                 try {
@@ -1009,7 +1022,13 @@ export default function GraphicsPage() {
                   <td className="py-1.5 pr-3 mono-sm" style={{ color: "var(--accent-2)" }}>{d.to || "default"}</td>
                   <td className="py-1.5">
                     <span className={`l-badge ${d.row.whenKind === "now" ? "l-pill-now" : d.row.whenKind === "reset" ? "l-pill-reset" : "l-pill-start"}`}>
-                      {d.row.whenKind === "now" ? "Live" : d.row.whenKind === "reset" ? "Reset" : "Restart"}
+                      {d.row.whenKind === "now"
+                        ? "Live"
+                        : isIntelGpu
+                          ? "Restart required"
+                          : d.row.whenKind === "reset"
+                            ? "Reset"
+                            : "Restart"}
                     </span>
                   </td>
                 </tr>
@@ -1042,6 +1061,7 @@ function StepperRow({
   savedValue,
   selected,
   disabled,
+  isIntelGpu,
   onNavigate,
   onSelect,
   onChange,
@@ -1051,6 +1071,7 @@ function StepperRow({
   savedValue: string;
   selected: boolean;
   disabled: boolean;
+  isIntelGpu: boolean;
   onNavigate: (dir: -1 | 1) => void;
   onSelect: () => void;
   onChange: (nextVal: string) => void;
@@ -1139,7 +1160,7 @@ function StepperRow({
     >
       {/* Left: label + modified cobalt dot + standardized micro-tags */}
       <div className="min-w-0 flex-1 flex flex-col gap-0.5">
-        <div className="flex items-center gap-2 min-w-0">
+        <div className="flex items-center gap-2 min-w-0 flex-wrap">
           {isDirty && (
             <span className="w-1.5 h-1.5 rounded-full flex-none" style={{ background: "var(--accent)" }} title="Modified (unsaved)" />
           )}
@@ -1152,7 +1173,25 @@ function StepperRow({
             </span>
           )}
           {row.whenKind !== "now" && !row.noReader && (
-            <RotateCw size={11} style={{ color: "var(--warn)" }} className="flex-none opacity-80" aria-label="Requires restart" />
+            isIntelGpu ? (
+              <span
+                className="l-badge text-[10px] inline-flex items-center gap-1"
+                style={{ color: "var(--warn)", borderColor: "var(--warn)" }}
+                title="Live renderer resets are disabled on Intel Arc; restart the game to apply this setting."
+              >
+                <RotateCw size={10} className="flex-none" /> Restart required
+              </span>
+            ) : (
+              <RotateCw size={11} style={{ color: "var(--warn)" }} className="flex-none opacity-80" aria-label="Requires restart" />
+            )
+          )}
+          {isIntelGpu && INTEL_ARC_CLAMPED_LOW_KEYS.has(row.key) && isSettingAboveLow(value) && (
+            <span
+              className="l-badge text-[10px] inline-flex items-center gap-1"
+              style={{ color: "var(--info)", borderColor: "var(--info)" }}
+            >
+              <Info size={10} className="flex-none" /> Clamped to Low by Intel Arc safety guard
+            </span>
           )}
         </div>
         <div className="flex items-center gap-2 mono-sm text-[10.5px]" style={{ color: "var(--text-faint)" }}>
@@ -1160,6 +1199,19 @@ function StepperRow({
           <span>·</span>
           <span>VRAM: {formatDeltaMb(vramMb)}</span>
         </div>
+        {row.key === "rt_local_shadows" && isSettingAboveLow(value) && (
+          <div
+            className="text-[11px] leading-snug mt-1 px-2 py-1 rounded flex items-start gap-1.5"
+            style={{
+              color: "var(--warn)",
+              background: "var(--bg-high)",
+              border: "var(--border-width) solid var(--warn)",
+            }}
+          >
+            <AlertTriangle size={12} className="flex-none mt-0.5" />
+            <span>{RT_LOCAL_SHADOWS_WARNING}</span>
+          </div>
+        )}
       </div>
 
       {/* Right: COD-MW Inline Stepper (◄ Value ►) */}
@@ -1206,6 +1258,7 @@ function InspectorPanel({
   row,
   value,
   disabled,
+  isIntelGpu,
   onCloseDrawer,
   onCopyKey,
   onResetDefault,
@@ -1214,6 +1267,7 @@ function InspectorPanel({
   row: UnifiedRow;
   value: string;
   disabled: boolean;
+  isIntelGpu: boolean;
   onCloseDrawer: () => void;
   onCopyKey: () => void;
   onResetDefault: () => void;
@@ -1308,12 +1362,46 @@ function InspectorPanel({
                 : "l-pill-start"
           }`}
         >
-          {row.whenKind === "now" ? "Live" : row.whenKind === "reset" ? "Renderer Reset" : "New Session"}
+          {row.whenKind === "now"
+            ? "Live"
+            : isIntelGpu
+              ? "Restart required"
+              : row.whenKind === "reset"
+                ? "Renderer Reset"
+                : "New Session"}
         </span>
         <span className="mono-sm text-[11px]" style={{ color: "var(--text-faint)" }}>
           Default ({resolvedDefault})
         </span>
       </div>
+
+      {row.key === "rt_local_shadows" && isSettingAboveLow(value) && (
+        <div
+          className="rounded-lg p-2.5 text-[11.5px] leading-snug flex items-start gap-2"
+          style={{
+            color: "var(--warn)",
+            background: "var(--bg-card-2)",
+            border: "var(--border-width) solid var(--warn)",
+          }}
+        >
+          <AlertTriangle size={14} className="flex-none mt-0.5" />
+          <span>{RT_LOCAL_SHADOWS_WARNING}</span>
+        </div>
+      )}
+
+      {isIntelGpu && INTEL_ARC_CLAMPED_LOW_KEYS.has(row.key) && isSettingAboveLow(value) && (
+        <div
+          className="rounded-lg p-2.5 text-[11.5px] leading-snug flex items-start gap-2"
+          style={{
+            color: "var(--info)",
+            background: "var(--bg-card-2)",
+            border: "var(--border-width) solid var(--info)",
+          }}
+        >
+          <Info size={14} className="flex-none mt-0.5" />
+          <span>Clamped to Low by Intel Arc safety guard — higher values are ignored at runtime on Intel Arc GPUs.</span>
+        </div>
+      )}
 
       <p className="text-[12.5px] leading-relaxed" style={{ color: "var(--text-muted)" }}>
         {row.about}

@@ -208,6 +208,11 @@ export function WarmProgressCard({ compact = false }: WarmProgressCardProps) {
             <span>
               <strong style={{ color: "var(--text)" }}>{wp.done}</strong> / {wp.total}
             </span>
+            {wp.running && etaLabel && (
+              <span className="font-medium" style={{ color: "var(--accent-2)" }}>
+                {etaLabel}
+              </span>
+            )}
             <span>{ctx.uiT("warm.cached", { count: wp.cached })}</span>
             <span>{ctx.uiT("warm.new", { count: wp.built })}</span>
             <span style={wp.failed > 0 ? { color: "var(--danger)", fontWeight: 700 } : undefined}>

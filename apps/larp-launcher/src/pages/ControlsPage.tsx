@@ -525,6 +525,18 @@ export default function ControlsPage() {
     <div className="flex flex-col gap-4">
       <div>
         <h2 className="text-2xl font-black">{uiT("controls.pageTitle")}</h2>
+        <div
+          className="l-card-2 px-3 py-2 text-xs leading-snug mt-2 flex items-start gap-2"
+          style={{
+            color: "var(--text-primary)",
+            border: "var(--border-width) solid var(--accent-line)",
+          }}
+        >
+          <AlertTriangle size={14} style={{ color: "var(--accent-2)" }} className="flex-none mt-0.5" />
+          <span>
+            In-game Xbox pause menu cannot rebind PC keyboard/mouse. Edit bindings here or press F10 -&gt; Controls in-game.
+          </span>
+        </div>
         <p
           className="l-card-2 px-3 py-2 text-xs leading-snug mt-2"
           style={{ color: "var(--text-muted)" }}

@@ -803,7 +803,7 @@ export default function PlayPage() {
                         void ctx.startGame("debugDred30s");
                       }}
                     >
-                      Launch Safe Mode (Debug + DRED)
+                      Launch with D3D12 Debug + DRED (Very Slow — Diagnostics Only)
                     </button>
                     <button
                       type="button"
