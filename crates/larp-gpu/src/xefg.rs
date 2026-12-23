@@ -58,11 +58,14 @@ pub(crate) const INIT_JITTERED_MV: u32 = 1 << 4;
 #[allow(dead_code)]
 const INIT_UITEXTURE_NOT_PREMUL_ALPHA: u32 = 1 << 5;
 
+const RES_HUDLESS_COLOR: u32 = 0;
 const RES_DEPTH: u32 = 1;
 const RES_MOTION_VECTOR: u32 = 2;
 
 const RV_ONLY_NOW: u32 = 1;
 const UI_MODE_AUTO: u32 = 0;
+const UI_MODE_BACKBUFFER_HUDLESS: u32 = 4;
+const UI_COMPOSITION_STATE_ENABLED: u32 = 1;
 const LOG_WARNING: u32 = 2;
 
 const XELL_SIMULATION_START: u32 = 0;
@@ -214,6 +217,7 @@ struct Api {
     swap_chain_ptr: unsafe extern "C" fn(Handle, *const GUID, *mut *mut c_void) -> i32,
     properties: unsafe extern "C" fn(Handle, *mut Properties) -> i32,
     set_interpolated: Option<unsafe extern "C" fn(Handle, u32) -> i32>,
+    set_ui_composition_state: Option<unsafe extern "C" fn(Handle, u32) -> i32>,
     set_enabled: unsafe extern "C" fn(Handle, u32) -> i32,
     tag_resource: unsafe extern "C" fn(Handle, *mut c_void, u32, *const ResourceData) -> i32,
     tag_constants: unsafe extern "C" fn(Handle, u32, *const FrameConstants) -> i32,
@@ -359,6 +363,131 @@ pub(crate) fn wants_hudless() -> bool {
     ACTIVE_UI_MODE.wants_hudless(asked)
 }
 
+/// Selects initial XeFG UI mode: `UI_MODE_BACKBUFFER_HUDLESS` by default when
+/// hudless capture is enabled, falling back safely to `UI_MODE_AUTO` when
+/// `LARP_FG_HUDLESS=0` (or if `init_from_desc` rejects backbuffer-hudless).
+fn select_ui_mode(hudless_off: bool) -> u32 {
+    if hudless_off {
+        UI_MODE_AUTO
+    } else {
+        UI_MODE_BACKBUFFER_HUDLESS
+    }
+}
+
+fn hudless_env_off() -> bool {
+    std::env::var("LARP_FG_HUDLESS")
+        .is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no"))
+}
+
+/// Bounded failure circuit-breaker for XeFG so tagging or present generation
+/// errors cannot oscillate `xefgSwapChainSetEnabled(0 -> 1 -> 0)` every frame.
+const FG_FAILURE_COOLDOWN_FRAMES: u32 = 30;
+const FG_FAILURE_LATCH_LIMIT: u32 = 4;
+
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+struct FgFailureBreaker {
+    consecutive_failures: u32,
+    cooldown_remaining: u32,
+    latched_off: bool,
+}
+
+impl FgFailureBreaker {
+    /// Records a tagging or present generation error. Returns `true` when this
+    /// failure trips the hard latch (FG stays paused until multiplier toggle or re-init).
+    fn on_failure(&mut self) -> bool {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        if self.consecutive_failures >= FG_FAILURE_LATCH_LIMIT {
+            self.latched_off = true;
+            self.cooldown_remaining = 0;
+            return true;
+        }
+        self.cooldown_remaining = FG_FAILURE_COOLDOWN_FRAMES.saturating_mul(self.consecutive_failures);
+        false
+    }
+
+    /// Clears consecutive failure streak after a confirmed generated frame.
+    fn on_success(&mut self) {
+        self.consecutive_failures = 0;
+        self.cooldown_remaining = 0;
+    }
+
+    fn reset(&mut self) {
+        self.consecutive_failures = 0;
+        self.cooldown_remaining = 0;
+        self.latched_off = false;
+    }
+
+    /// Advances one frame and returns whether FG is allowed to re-enable.
+    fn can_enable(&mut self) -> bool {
+        if self.latched_off {
+            return false;
+        }
+        if self.cooldown_remaining > 0 {
+            self.cooldown_remaining -= 1;
+            return false;
+        }
+        true
+    }
+}
+
+/// 3x/4x MFG low-base-FPS hysteresis: steps `interpolated >= 2` down to 2x
+/// (`interpolated = 1`) after sustained <30 FPS base render times (>33.33 ms)
+/// and restores 3x/4x only after sustained >~38.5 FPS (<26.0 ms), preventing
+/// multiplier / `SetEnabled(0->1->0)` oscillation near the low-FPS boundary.
+const MFG_LOW_FPS_ENTER_MS: f32 = 33.33;
+const MFG_LOW_FPS_EXIT_MS: f32 = 26.0;
+const MFG_ENTER_STREAK: u32 = 15;
+const MFG_EXIT_STREAK: u32 = 60;
+
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+struct MfgHysteresis {
+    throttled: bool,
+    low_streak: u32,
+    high_streak: u32,
+}
+
+impl MfgHysteresis {
+    fn reset(&mut self) {
+        self.throttled = false;
+        self.low_streak = 0;
+        self.high_streak = 0;
+    }
+
+    fn effective_interpolated(&mut self, requested_interpolated: u32, smoothed_ms: Option<f32>) -> u32 {
+        if requested_interpolated <= 1 {
+            self.reset();
+            return requested_interpolated;
+        }
+        if let Some(ms) = smoothed_ms
+            && ms.is_finite()
+            && ms > 0.0
+        {
+            if !self.throttled {
+                if ms > MFG_LOW_FPS_ENTER_MS {
+                    self.low_streak += 1;
+                    self.high_streak = 0;
+                    if self.low_streak >= MFG_ENTER_STREAK {
+                        self.throttled = true;
+                        self.low_streak = 0;
+                    }
+                } else {
+                    self.low_streak = 0;
+                }
+            } else if ms < MFG_LOW_FPS_EXIT_MS {
+                self.high_streak += 1;
+                self.low_streak = 0;
+                if self.high_streak >= MFG_EXIT_STREAK {
+                    self.throttled = false;
+                    self.high_streak = 0;
+                }
+            } else {
+                self.high_streak = 0;
+            }
+        }
+        if self.throttled { 1 } else { requested_interpolated }
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn check_hudless_modes(mut check: impl FnMut(bool, bool, bool)) {
     // Exercise the real atomic reads without changing the presenter for parallel tests.
@@ -366,14 +495,14 @@ pub(crate) fn check_hudless_modes(mut check: impl FnMut(bool, bool, bool)) {
     for (value, made, auto) in [
         (NOT_MADE, false, false),
         (UI_MODE_AUTO, true, true),
-        (1, true, false),
+        (UI_MODE_BACKBUFFER_HUDLESS, true, false),
         (UI_MODE_AUTO, true, true),
         (NOT_MADE, false, false),
     ] {
         mode.0.store(value, Release);
         assert_eq!((mode.presents(), mode.ui_auto()), (made, auto));
         assert!(!mode.wants_hudless(|| 0));
-        assert_eq!(mode.wants_hudless(|| 2), value == 1);
+        assert_eq!(mode.wants_hudless(|| 2), value == UI_MODE_BACKBUFFER_HUDLESS);
         check(made, auto, mode.wants_hudless(|| 2));
     }
 }
@@ -511,6 +640,7 @@ fn load_from_dir(dir: &Path) -> Result<Api, String> {
         swap_chain_ptr: f!(fg, c"xefgSwapChainD3D12GetSwapChainPtr"),
         properties: f!(fg, c"xefgSwapChainGetProperties"),
         set_interpolated: opt_f!(fg, c"xefgSwapChainSetNumInterpolatedFrames"),
+        set_ui_composition_state: opt_f!(fg, c"xefgSwapChainSetUiCompositionState"),
         set_enabled: f!(fg, c"xefgSwapChainSetEnabled"),
         tag_resource: f!(fg, c"xefgSwapChainD3D12TagFrameResource"),
         tag_constants: f!(fg, c"xefgSwapChainTagFrameConstants"),
@@ -590,10 +720,14 @@ struct Running {
     xell: Handle,
     cycle: MarkerCycle,
     flags: u32,
+    ui_mode: u32,
     interpolated: u32,
+    last_want: u32,
     most: u32,
     enabled: bool,
     smoothed_ms: Option<f32>,
+    breaker: FgFailureBreaker,
+    hysteresis: MfgHysteresis,
     meter: Meter,
 }
 
@@ -780,7 +914,7 @@ pub(crate) fn swap_chain(
     }
     let flags = PREFERRED_INIT_FLAGS.load(Relaxed);
     let max_interp_param = if crate::cardmem::small_card() { 1 } else { u32::MAX };
-    let params = InitParams {
+    let mut params = InitParams {
         application_swap_chain: null_mut(),
         init_flags: flags,
         max_interpolated_frames: max_interp_param,
@@ -791,15 +925,28 @@ pub(crate) fn swap_chain(
         temp_texture_heap: null_mut(),
         texture_heap_offset: 0,
         pipeline_library: null_mut(),
-        ui_mode: UI_MODE_AUTO,
+        ui_mode: select_ui_mode(hudless_env_off()),
     };
     let mut chain = null_mut();
     // SAFETY: live handles; desc, factory, and queue outlive the call.
     let code = unsafe {
         (api.set_logging)(fg, LOG_WARNING, log, null_mut());
         (api.set_latency)(fg, xell);
-        let code = (api.init_from_desc)(fg, hwnd, desc, null(), queue.as_raw(), factory.as_raw(), &params);
+        let mut code = (api.init_from_desc)(fg, hwnd, desc, null(), queue.as_raw(), factory.as_raw(), &params);
+        if code != SUCCESS && params.ui_mode == UI_MODE_BACKBUFFER_HUDLESS {
+            tracing::warn!(
+                code,
+                "XeSS frame generation: UI_MODE_BACKBUFFER_HUDLESS refused; falling back safely to UI_MODE_AUTO"
+            );
+            params.ui_mode = UI_MODE_AUTO;
+            code = (api.init_from_desc)(fg, hwnd, desc, null(), queue.as_raw(), factory.as_raw(), &params);
+        }
         if code == SUCCESS {
+            if params.ui_mode == UI_MODE_BACKBUFFER_HUDLESS
+                && let Some(set_ui) = api.set_ui_composition_state
+            {
+                let _ = set_ui(fg, UI_COMPOSITION_STATE_ENABLED);
+            }
             (api.swap_chain_ptr)(fg, &IDXGISwapChain4::IID, &mut chain)
         } else {
             code
@@ -856,7 +1003,7 @@ pub(crate) fn swap_chain(
         most = most + 1,
         back_buffer = format_args!("{}x{} format {}", desc.Width, desc.Height, desc.Format.0),
         multiplier = active_interpolated + 1,
-        ui_mode = "auto",
+        ui_mode = if params.ui_mode == UI_MODE_BACKBUFFER_HUDLESS { "backbuffer_hudless" } else { "auto" },
         "XeSS frame generation: its swap chain presents"
     );
     let next_id = presenter();
@@ -866,10 +1013,14 @@ pub(crate) fn swap_chain(
         xell,
         cycle: MarkerCycle::new(*next_id),
         flags,
+        ui_mode: params.ui_mode,
         interpolated: active_interpolated,
+        last_want: asked(),
         most,
         enabled: false,
         smoothed_ms: None,
+        breaker: FgFailureBreaker::default(),
+        hysteresis: MfgHysteresis::default(),
         meter: Meter::new(),
     });
     ACTIVE_UI_MODE.0.store(params.ui_mode, Release);
@@ -890,6 +1041,7 @@ pub(crate) fn before_resize() {
     let Some(r) = running.as_mut() else { return };
     let Some(api) = api() else { return };
     r.smoothed_ms = None;
+    r.hysteresis.reset();
     r.cycle.reset_for_resize();
     set_enabled(api, r, false);
 }
@@ -1352,12 +1504,15 @@ pub(crate) struct XefgTagged {
     pub(crate) lease: crate::dlssfg::XefgLease,
 }
 
-/// Tag on the present copy list. UI_MODE_AUTO needs no hudless tag.
+/// Tag on the present copy list. Wires `RES_HUDLESS_COLOR` when initialized in
+/// `UI_MODE_BACKBUFFER_HUDLESS` and `hudless` is supplied (pausing cleanly if
+/// absent on a loading/menu frame), while preserving safe `UI_MODE_AUTO`
+/// fallback when `ui_mode == UI_MODE_AUTO`.
 /// Once depth is tagged even partial failure may have recorded GPU work.
 pub(crate) fn tag(
     copy: &HostList,
     input: Option<XefgInputs>,
-    _hudless: Option<(&ID3D12Resource, D3D12_RESOURCE_STATES, [u32; 2])>,
+    hudless: Option<(&ID3D12Resource, D3D12_RESOURCE_STATES, [u32; 2])>,
 ) -> Option<XefgTagged> {
     let presenter = presenter();
     let mut running = held();
@@ -1373,11 +1528,21 @@ pub(crate) fn tag(
     let mut running = sleep(api, &presenter, running, id);
     let r = running.as_mut().expect("presenter pins the running context");
     let want = asked();
+    if want != r.last_want {
+        r.last_want = want;
+        r.breaker.reset();
+        r.hysteresis.reset();
+    }
     if want == 0 {
         set_enabled(api, r, false);
         return None;
     }
-    let interpolated = (want - 1).clamp(1, r.most);
+    if !r.breaker.can_enable() {
+        set_enabled(api, r, false);
+        return None;
+    }
+    let requested_interpolated = (want - 1).clamp(1, r.most);
+    let interpolated = r.hysteresis.effective_interpolated(requested_interpolated, r.smoothed_ms);
     let changed = interpolated != r.interpolated;
     if changed {
         set_enabled(api, r, false);
@@ -1392,14 +1557,30 @@ pub(crate) fn tag(
             }
             return None;
         }
-        tracing::info!(from = r.interpolated + 1, to = interpolated + 1,
-            "XeSS frame generation: multiplier changed");
+        tracing::info!(
+            from = r.interpolated + 1,
+            to = interpolated + 1,
+            throttled = r.hysteresis.throttled,
+            "XeSS frame generation: multiplier changed"
+        );
         r.interpolated = interpolated;
     }
     let Some(input) = input else {
         r.meter.untagged += 1;
         set_enabled(api, r, false);
         return None;
+    };
+    let hudless_tag = if r.ui_mode == UI_MODE_BACKBUFFER_HUDLESS {
+        match hudless {
+            Some((res, state, size)) if !size.contains(&0) => Some((res, state, size)),
+            _ => {
+                r.meter.untagged += 1;
+                set_enabled(api, r, false);
+                return None;
+            }
+        }
+    } else {
+        None
     };
     let want_flags = init_flags_for(input.depth_inverted, input.vectors_jittered, input.vectors_at_output);
     if want_flags != r.flags {
@@ -1480,6 +1661,16 @@ pub(crate) fn tag(
         if tagged_depth {
             code = (api.tag_resource)(r.fg, raw, id, &tag_res(RES_MOTION_VECTOR, &input.vectors, input.vectors_size, rest));
         }
+        if code == SUCCESS
+            && let Some((hudless_res, hudless_state, hudless_size)) = hudless_tag
+        {
+            code = (api.tag_resource)(
+                r.fg,
+                raw,
+                id,
+                &tag_res(RES_HUDLESS_COLOR, hudless_res, hudless_size, hudless_state),
+            );
+        }
         if code == SUCCESS {
             code = (api.tag_constants)(r.fg, id, &constants);
         }
@@ -1487,9 +1678,14 @@ pub(crate) fn tag(
     };
     let tagged = XefgTagged { depth: input.depth, vectors: input.vectors, lease: input.lease };
     if code != SUCCESS {
+        let latched = r.breaker.on_failure();
         static SAID: AtomicBool = AtomicBool::new(false);
-        if !SAID.swap(true, Relaxed) {
-            tracing::warn!(code, "XeSS frame generation: a frame could not be tagged; presented as it is (said once)");
+        if latched || !SAID.swap(true, Relaxed) {
+            tracing::warn!(
+                code,
+                latched,
+                "XeSS frame generation: a frame could not be tagged; backing off"
+            );
         }
         failed(format!("tagging frame resources failed ({code})"));
         set_enabled(api, r, false);
@@ -1579,13 +1775,19 @@ pub(crate) fn after_present() {
     LAST_SHOWN_PER_FRAME.store(actual, Relaxed);
     r.meter.presented(status.frames_presented);
     if r.enabled && status.frame_gen_result < 0 {
+        let latched = r.breaker.on_failure();
         tracing::warn!(
             result = status.frame_gen_result,
-            "XeSS frame generation: generating failed; paused for this frame"
+            latched,
+            cooldown = r.breaker.cooldown_remaining,
+            "XeSS frame generation: generating failed; backing off"
         );
         set_enabled(api, r, false);
-    } else if actual > 1 && GENERATED.fetch_add(u64::from(actual - 1), Relaxed) == 0 {
-        tracing::info!(shown = actual, "XeSS frame generation: generating");
+    } else if actual > 1 {
+        r.breaker.on_success();
+        if GENERATED.fetch_add(u64::from(actual - 1), Relaxed) == 0 {
+            tracing::info!(shown = actual, "XeSS frame generation: generating");
+        }
     }
     r.cycle.advance();
     for id in r.cycle.sleep_window() {
@@ -2110,5 +2312,86 @@ mod tests {
         // Non-finite or zero sample reports 0.0 and clears state only on reset.
         assert_eq!(smooth_render_time_ms(Some(20.0), f32::NAN, false), (Some(20.0), 0.0));
         assert_eq!(smooth_render_time_ms(Some(20.0), 0.0, true), (None, 0.0));
+    }
+
+    #[test]
+    fn xefg_ui_mode_selects_backbuffer_hudless_with_auto_fallback() {
+        assert_eq!(UI_MODE_AUTO, 0);
+        assert_eq!(UI_MODE_BACKBUFFER_HUDLESS, 4);
+        assert_eq!(RES_HUDLESS_COLOR, 0);
+        assert_eq!(select_ui_mode(false), UI_MODE_BACKBUFFER_HUDLESS);
+        assert_eq!(select_ui_mode(true), UI_MODE_AUTO);
+    }
+
+    #[test]
+    fn xefg_failure_breaker_stops_per_frame_oscillation_and_latches() {
+        let mut b = FgFailureBreaker::default();
+        assert!(b.can_enable());
+
+        // Failure 1 enters cooldown (30 frames): prevents 0->1->0 oscillation on next frame.
+        assert!(!b.on_failure());
+        for _ in 0..FG_FAILURE_COOLDOWN_FRAMES {
+            assert!(!b.can_enable(), "must stay paused during cooldown");
+        }
+        assert!(b.can_enable(), "re-enables after cooldown expires");
+
+        // Confirmed healthy generation resets consecutive failures.
+        b.on_success();
+        assert_eq!(b.consecutive_failures, 0);
+
+        // Consecutive failures up to limit trip hard latch permanently until reset().
+        for attempt in 1..FG_FAILURE_LATCH_LIMIT {
+            assert!(!b.on_failure(), "attempt {attempt} backs off before latching");
+            assert!(!b.latched_off);
+        }
+        assert!(b.on_failure(), "limit failure must latch FG off");
+        assert!(b.latched_off);
+        for _ in 0..500 {
+            assert!(!b.can_enable(), "latched breaker must never oscillate back on");
+        }
+
+        // User toggle / re-init resets breaker cleanly.
+        b.reset();
+        assert!(!b.latched_off);
+        assert!(b.can_enable());
+    }
+
+    #[test]
+    fn xefg_mfg_3x_4x_low_base_fps_hysteresis_prevents_oscillation() {
+        let mut h = MfgHysteresis::default();
+
+        // 2x (interpolated = 1) is never throttled even under low base FPS.
+        for _ in 0..30 {
+            assert_eq!(h.effective_interpolated(1, Some(50.0)), 1);
+            assert!(!h.throttled);
+        }
+
+        // 4x (interpolated = 3): brief low-FPS spikes shorter than ENTER_STREAK stay at 4x.
+        for _ in 0..(MFG_ENTER_STREAK - 1) {
+            assert_eq!(h.effective_interpolated(3, Some(40.0)), 3);
+        }
+        assert_eq!(h.effective_interpolated(3, Some(28.0)), 3, "single frame below threshold resets streak");
+        assert!(!h.throttled);
+
+        // Sustained low base FPS (>33.33 ms for ENTER_STREAK frames) steps down cleanly to 2x (1).
+        for _ in 0..(MFG_ENTER_STREAK - 1) {
+            assert_eq!(h.effective_interpolated(3, Some(36.0)), 3);
+        }
+        assert_eq!(h.effective_interpolated(3, Some(36.0)), 1);
+        assert!(h.throttled);
+
+        // Hovering inside the deadband [26.0..=33.33 ms] stays smoothly at 2x (zero oscillation!).
+        for _ in 0..100 {
+            assert_eq!(h.effective_interpolated(3, Some(30.0)), 1);
+            assert_eq!(h.effective_interpolated(2, Some(26.5)), 1);
+        }
+        assert!(h.throttled);
+
+        // Sustained healthy base FPS (<26.0 ms for EXIT_STREAK frames) restores 3x/4x cleanly.
+        for _ in 0..(MFG_EXIT_STREAK - 1) {
+            assert_eq!(h.effective_interpolated(3, Some(22.0)), 1);
+        }
+        assert_eq!(h.effective_interpolated(3, Some(22.0)), 3);
+        assert!(!h.throttled);
     }
 }

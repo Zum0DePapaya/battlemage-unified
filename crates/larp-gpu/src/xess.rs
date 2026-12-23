@@ -18,9 +18,9 @@ use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use windows::Win32::Foundation::LUID;
+use windows::Win32::Foundation::{LUID, S_OK};
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_CPU_DESCRIPTOR_HANDLE,
+    D3D12_BOX, D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_CPU_DESCRIPTOR_HANDLE,
     D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, D3D12_DESCRIPTOR_HEAP_DESC,
     D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
     D3D12_DESCRIPTOR_RANGE, D3D12_DESCRIPTOR_RANGE_TYPE_SRV, D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
@@ -28,11 +28,15 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW, D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE,
     D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
     D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-    D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_ROOT_DESCRIPTOR_TABLE, D3D12_ROOT_PARAMETER,
-    D3D12_ROOT_PARAMETER_0, D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, D3D12_SHADER_BYTECODE,
+    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_NONE,
+    D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE,
+    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+    D3D12_ROOT_DESCRIPTOR_TABLE, D3D12_ROOT_PARAMETER, D3D12_ROOT_PARAMETER_0,
+    D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, D3D12_SHADER_BYTECODE,
     D3D12_SHADER_RESOURCE_VIEW_DESC, D3D12_SHADER_RESOURCE_VIEW_DESC_0, D3D12_SHADER_VISIBILITY_ALL,
-    D3D12_SRV_DIMENSION_TEXTURE2D, D3D12_TEX2D_SRV, D3D12_TEX2D_UAV, D3D12_TEXTURE_LAYOUT_UNKNOWN,
+    D3D12_SRV_DIMENSION_TEXTURE2D, D3D12_TEX2D_SRV, D3D12_TEX2D_UAV,
+    D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
+    D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, D3D12_TEXTURE_LAYOUT_UNKNOWN,
     D3D12_UAV_DIMENSION_TEXTURE2D, D3D12_UNORDERED_ACCESS_VIEW_DESC,
     D3D12_UNORDERED_ACCESS_VIEW_DESC_0, ID3D12DescriptorHeap, ID3D12Device, ID3D12Device1,
     ID3D12PipelineLibrary, ID3D12PipelineState, ID3D12Resource, ID3D12RootSignature,
@@ -213,6 +217,7 @@ static PREPARED: OnceLock<Result<String, String>> = OnceLock::new();
 static VERSION: OnceLock<String> = OnceLock::new();
 
 static CREATED: AtomicU64 = AtomicU64::new(0);
+static RECOVERED: AtomicU64 = AtomicU64::new(0);
 static DESTROYED: AtomicU64 = AtomicU64::new(0);
 static EVALUATED: AtomicU64 = AtomicU64::new(0);
 static FAILED: AtomicU64 = AtomicU64::new(0);
@@ -1214,6 +1219,121 @@ fn restore_sanitize_uav(list: &HostList, tex: &ID3D12Resource) {
     }
 }
 
+/// Bounded circuit breaker for healthy-device XeSS `-1000` (or other error)
+/// recovery. Prevents unbounded `xessD3D12Init` rebuild thrash while still
+/// permitting recovery from transient SDK errors on a verified healthy device.
+const MAX_CONSECUTIVE_RECOVERIES: u32 = 3;
+const MAX_TOTAL_RECOVERIES: u32 = 12;
+
+#[derive(Default)]
+struct RecoveryBreaker {
+    consecutive: u32,
+    total: u32,
+    tripped: bool,
+}
+
+impl RecoveryBreaker {
+    fn record_success(&mut self) {
+        self.consecutive = 0;
+    }
+
+    fn try_recover(&mut self) -> bool {
+        if self.tripped {
+            return false;
+        }
+        self.consecutive = self.consecutive.saturating_add(1);
+        self.total = self.total.saturating_add(1);
+        if self.consecutive > MAX_CONSECUTIVE_RECOVERIES || self.total > MAX_TOTAL_RECOVERIES {
+            self.tripped = true;
+            return false;
+        }
+        true
+    }
+
+    fn is_tripped(&self) -> bool {
+        self.tripped
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExecuteOutcome {
+    Success,
+    /// `GetDeviceRemovedReason() != S_OK`: route straight into device-loss
+    /// handling; NEVER attempt recovery or return `FFX_OK_RC` (`14820`).
+    DeviceRemoved(windows::core::HRESULT),
+    /// Verified `GetDeviceRemovedReason() == S_OK` and circuit breaker allows recovery.
+    HealthyRecoverable(i32),
+    /// Verified `GetDeviceRemovedReason() == S_OK`, but recovery budget exhausted.
+    BreakerTripped(i32),
+}
+
+/// Queries the raw `HRESULT` from `ID3D12Device::GetDeviceRemovedReason`
+/// without `windows-rs` collapsing positive non-`S_OK` codes (like `S_FALSE`)
+/// into `Ok(())`, so only exact `S_OK` (`0`) is treated as a healthy device.
+fn raw_device_removed_reason(device: &ID3D12Device) -> windows::core::HRESULT {
+    // SAFETY: `device` is a live `ID3D12Device` COM interface pointer.
+    unsafe { (Interface::vtable(device).GetDeviceRemovedReason)(device.as_raw()) }
+}
+
+fn classify_execute_result(
+    result: i32,
+    device_removed_reason: windows::core::HRESULT,
+    breaker: &mut RecoveryBreaker,
+) -> ExecuteOutcome {
+    if result == SUCCESS {
+        breaker.record_success();
+        return ExecuteOutcome::Success;
+    }
+    // Exact `S_OK` check: any non-S_OK HRESULT (including S_FALSE or DXGI removal)
+    // routes straight into device-loss handling.
+    if device_removed_reason != S_OK {
+        return ExecuteOutcome::DeviceRemoved(device_removed_reason);
+    }
+    if breaker.try_recover() {
+        ExecuteOutcome::HealthyRecoverable(result)
+    } else {
+        ExecuteOutcome::BreakerTripped(result)
+    }
+}
+
+/// Checks whether an existing XeSS runtime with `runtime_flags` can serve a
+/// dispatch requesting `requested_flags` without rebuilding. A runtime
+/// initialized with `FLAG_RESPONSIVE_PIXEL_MASK` safely accepts a NULL
+/// responsive mask on frames where the reactive mask flickers absent
+/// (`xess.rs:1434` rebuild thrash fix).
+fn flags_compatible(runtime_flags: u32, requested_flags: u32) -> bool {
+    runtime_flags == requested_flags
+        || runtime_flags == (requested_flags | FLAG_RESPONSIVE_PIXEL_MASK)
+}
+
+/// Owns a raw `xess_context_handle_t` and its COM dependencies (pipeline
+/// library + D3D12 device). Destroyed **exactly once** on drop, strictly after
+/// `crate::host::retire` confirms all referencing GPU fences have completed.
+struct OwnedContext {
+    handle: XessContext,
+    destroy: DestroyContextFn,
+    /// Kept alive until after `destroy(handle)` completes.
+    _pso_cache: Option<PipelineCache>,
+    _device: ID3D12Device,
+}
+
+// SAFETY: only destroyed after all referencing command lists and GPU fences retire.
+unsafe impl Send for OwnedContext {}
+
+impl Drop for OwnedContext {
+    fn drop(&mut self) {
+        let ctx = std::mem::replace(&mut self.handle, null_mut());
+        if !ctx.is_null() {
+            // SAFETY: created by `xessD3D12CreateContext`, with all referencing GPU work retired.
+            let code = unsafe { (self.destroy)(ctx) };
+            if code != SUCCESS {
+                tracing::warn!(code, "XeSS: xessDestroyContext failed");
+            }
+            DESTROYED.fetch_add(1, Relaxed);
+        }
+    }
+}
+
 struct RuntimeState {
     context: XessContext,
     velocity_scale: Option<[f32; 2]>,
@@ -1225,16 +1345,18 @@ struct RuntimeState {
 }
 
 /// An initialized XeSS D3D12 context. Held by `Arc` inside both [`Context`] and
-/// every host command list that recorded an execution of it (`list.hold(...)`),
-/// so `xessDestroyContext` only runs after all GPU work referencing it finishes.
+/// every host command list that recorded an execution of it (`list.hold(...)`
+/// armed BEFORE `xessD3D12Execute`), and retired through [`crate::host::retire`]
+/// on final `Arc` drop so `xessDestroyContext` only runs after all referencing
+/// GPU fences — including failed Execute and recorded-but-unsubmitted lists —
+/// have completed (`#2246`).
 struct Runtime {
     state: Mutex<RuntimeState>,
     output: Size2,
     flags: u32,
     range: (Size2, Size2),
     quality: i32,
-    /// Kept alive until after `Drop::drop` destroys `state.context`.
-    _pso_cache: Option<PipelineCache>,
+    owned: Mutex<Option<OwnedContext>>,
 }
 
 // SAFETY: XeSS context handle is accessed strictly under `state` mutex.
@@ -1244,15 +1366,9 @@ unsafe impl Sync for Runtime {}
 
 impl Drop for Runtime {
     fn drop(&mut self) {
-        let Some(api) = api() else { return };
-        let ctx = self.state.get_mut().unwrap_or_else(|e| e.into_inner()).context;
-        if !ctx.is_null() {
-            // SAFETY: a context created by `xessD3D12CreateContext`, with no in-flight GPU work.
-            let code = unsafe { (api.destroy_context)(ctx) };
-            if code != SUCCESS {
-                tracing::warn!(code, "XeSS: xessDestroyContext failed");
-            }
-            DESTROYED.fetch_add(1, Relaxed);
+        let owned = self.owned.get_mut().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(owned) = owned {
+            crate::host::retire(owned);
         }
     }
 }
@@ -1260,7 +1376,7 @@ impl Drop for Runtime {
 impl Runtime {
     fn fits(&self, output: Size2, render: Size2, flags: u32) -> bool {
         self.output == output
-            && self.flags == flags
+            && flags_compatible(self.flags, flags)
             && (self.range.0.x..=self.range.1.x).contains(&render.x)
             && (self.range.0.y..=self.range.1.y).contains(&render.y)
     }
@@ -1270,6 +1386,7 @@ impl Runtime {
 pub(crate) struct Context {
     runtime: Mutex<Option<Arc<Runtime>>>,
     refused: Mutex<Option<(Size2, Size2, u32)>>,
+    recovery: Mutex<RecoveryBreaker>,
 }
 
 /// Creates a lazy XeSS context for `ffxCreateContext`.
@@ -1279,6 +1396,7 @@ pub(crate) fn create(_desc: *const u8) -> (Context, u32) {
         Context {
             runtime: Mutex::new(None),
             refused: Mutex::new(None),
+            recovery: Mutex::new(RecoveryBreaker::default()),
         },
         code,
     )
@@ -1386,8 +1504,117 @@ fn make_runtime(api: &Api, output: Size2, render: Size2, flags: u32) -> Result<A
         flags,
         range,
         quality,
-        _pso_cache: pso_cache.map(|(c, _, _)| c),
+        owned: Mutex::new(Some(OwnedContext {
+            handle: context,
+            destroy: api.destroy_context,
+            _pso_cache: pso_cache.map(|(c, _, _)| c),
+            _device: host.device.clone(),
+        })),
     }))
+}
+
+fn recover_sample(at: u32, source: u32, dest: u32) -> u32 {
+    (2 * at + 1) * source / (2 * dest)
+}
+
+fn tex_loc(tex: &ID3D12Resource) -> D3D12_TEXTURE_COPY_LOCATION {
+    D3D12_TEXTURE_COPY_LOCATION {
+        // SAFETY: non-owning COM pointer for the immediate copy; caller pins `tex` on `list`.
+        pResource: unsafe { std::mem::transmute_copy(tex) },
+        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+    }
+}
+
+/// Healthy-device fallback copy (`COLOR -> OUTPUT`) after a failed
+/// `xessD3D12Execute` (`-1000` on `GetDeviceRemovedReason() == S_OK`).
+/// Caller has already ordered any partial UAV writes on `OUTPUT` and keeps
+/// `COLOR` in `COMPUTE_READ` and `OUTPUT` in `UNORDERED_ACCESS`.
+fn recover_output_copy(
+    list: &HostList,
+    color_guest: This,
+    output_guest: This,
+    color: Option<&ID3D12Resource>,
+    output: Option<&ID3D12Resource>,
+    [w, h]: [u32; 2],
+    [ow, oh]: [u32; 2],
+) -> Result<(), &'static str> {
+    if [w, h, ow, oh].into_iter().any(|v| v == 0 || v > 16_384) {
+        return Err("invalid recovery bounds");
+    }
+    if color_guest.is_null() || output_guest.is_null() || color_guest == output_guest {
+        return Err("missing or aliased recovery surfaces");
+    }
+    let (Some(src), Some(dst)) = (color, output) else {
+        return Err("missing host recovery texture");
+    };
+    if src == dst {
+        return Err("aliased host recovery texture");
+    }
+    // SAFETY: live D3D12 resources held on `list`.
+    let (sd, dd) = unsafe { (src.GetDesc(), dst.GetDesc()) };
+    if sd.Format != dd.Format
+        || sd.SampleDesc.Count != 1
+        || dd.SampleDesc.Count != 1
+        || u64::from(w) > sd.Width
+        || h > sd.Height
+        || u64::from(ow) > dd.Width
+        || oh > dd.Height
+    {
+        return Err("incompatible recovery texture shape or format");
+    }
+    let compute_read = legacy_state(ffx::STATE_COMPUTE_READ);
+    let uav = legacy_state(ffx::STATE_UNORDERED_ACCESS);
+    let copy_src = D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32;
+    let copy_dst = D3D12_RESOURCE_STATE_COPY_DEST.0 as u32;
+    crate::barriers::title_transition(list, color_guest as usize, u32::MAX, compute_read, copy_src);
+    crate::barriers::title_transition(list, output_guest as usize, u32::MAX, uav, copy_dst);
+    let from = tex_loc(src);
+    let to = tex_loc(dst);
+    let cmd = list.list();
+    let res = if [w, h] == [ow, oh] {
+        let rect = D3D12_BOX { left: 0, top: 0, front: 0, right: w, bottom: h, back: 1 };
+        // SAFETY: checked single-sample bounds and matching formats.
+        unsafe { cmd.CopyTextureRegion(&to, 0, 0, 0, &from, Some(&rect)) };
+        Ok(())
+    } else {
+        let scratch_desc = D3D12_RESOURCE_DESC {
+            Alignment: 0,
+            Width: u64::from(ow),
+            Height: h,
+            MipLevels: 1,
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+            ..dd
+        };
+        if let Some(scratch) = crate::dlssfg::texture(&scratch_desc, D3D12_RESOURCE_STATE_COPY_DEST) {
+            list.keep(&scratch);
+            let middle = tex_loc(&scratch);
+            // SAFETY: checked single-sample subresource-0 regions; private legacy-state scratch.
+            unsafe {
+                for x in 0..ow {
+                    let left = recover_sample(x, w, ow);
+                    let col = D3D12_BOX { left, top: 0, front: 0, right: left + 1, bottom: h, back: 1 };
+                    cmd.CopyTextureRegion(&middle, x, 0, 0, &from, Some(&col));
+                }
+                cmd.ResourceBarrier(&[crate::host::transition(
+                    &scratch,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+                for y in 0..oh {
+                    let top = recover_sample(y, h, oh);
+                    let row = D3D12_BOX { left: 0, top, front: 0, right: ow, bottom: top + 1, back: 1 };
+                    cmd.CopyTextureRegion(&to, 0, y, 0, &middle, Some(&row));
+                }
+            }
+            Ok(())
+        } else {
+            Err("recovery scratch allocation failed")
+        }
+    };
+    crate::barriers::title_transition(list, color_guest as usize, u32::MAX, copy_src, compute_read);
+    crate::barriers::title_transition(list, output_guest as usize, u32::MAX, copy_dst, uav);
+    res
 }
 
 /// `ffxDispatch` on a XeSS context: records `xessD3D12Execute` into the title's
@@ -1443,7 +1670,10 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                     "XeSS: first dispatch input flags"
                 );
             }
-            let (runtime, old) = {
+            let breaker_tripped = ctx.recovery.lock().unwrap_or_else(|e| e.into_inner()).is_tripped();
+            let (runtime, old) = if breaker_tripped {
+                (None, None)
+            } else {
                 let mut slot = ctx.runtime.lock().unwrap_or_else(|e| e.into_inner());
                 let mut refused = ctx.refused.lock().unwrap_or_else(|e| e.into_inner());
                 let asked = (output, render, flags);
@@ -1459,6 +1689,17 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                             (Some(made), old)
                         }
                         Err(why) => {
+                            // Never cache refusal on a removed device: fail fast into device-loss handling.
+                            if let Some(h) = crate::host::host() {
+                                let reason = raw_device_removed_reason(&h.device);
+                                if reason != S_OK {
+                                    drop(refused);
+                                    drop(slot);
+                                    crate::host::fail(format_args!(
+                                        "XeSS context init failed ({why}) on a removed host GPU device ({reason})"
+                                    ));
+                                }
+                            }
                             *refused = Some(asked);
                             FAILED.fetch_add(1, Relaxed);
                             tracing::warn!("XeSS: {why}");
@@ -1467,14 +1708,19 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                     }
                 }
             };
+            // `Runtime::drop` retires `OwnedContext` through `host::retire` once the last
+            // list referencing `old` retires, so dropping `old` here never destroys live handles.
             drop(old);
             if let Some(runtime) = runtime {
+                // Pin `Arc<Runtime>` on `list` BEFORE calling `xessD3D12Execute` so failed
+                // Execute and recorded-but-unsubmitted lists keep the handle alive (`#2246`).
+                list.hold(Box::new(Arc::clone(&runtime)));
                 let raw = |i: usize| host[i].map_or(null_mut(), ID3D12Resource::as_raw);
                 let out_raw = raw(OUTPUT);
                 let mv_mul = env_pair("LARP_XESS_MV");
                 let sx = if title.vectors_scale[0] == 0.0 { 1.0 } else { title.vectors_scale[0] } * mv_mul[0];
                 let sy = if title.vectors_scale[1] == 0.0 { 1.0 } else { title.vectors_scale[1] } * mv_mul[1];
-                let exp_mul = exposure_multiplier_for(flags, title.pre_exposure, pre_exposure_override());
+                let exp_mul = exposure_multiplier_for(runtime.flags, title.pre_exposure, pre_exposure_override());
                 let mut xess_state = runtime.state.lock().unwrap_or_else(|e| e.into_inner());
                 let mut next_had_nonzero_jitter = xess_state.had_nonzero_jitter;
                 let rule_reset = xess_state
@@ -1518,7 +1764,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                     color: color_raw,
                     velocity: raw(MOTION),
                     depth: raw(DEPTH),
-                    exposure_scale: if flags & FLAG_EXPOSURE_SCALE_TEXTURE != 0 { raw(EXPOSURE) } else { null_mut() },
+                    exposure_scale: if runtime.flags & FLAG_EXPOSURE_SCALE_TEXTURE != 0 { raw(EXPOSURE) } else { null_mut() },
                     responsive_mask: if has_reactive { raw(REACTIVE) } else { null_mut() },
                     output: out_raw,
                     jitter_x: title.jitter[0],
@@ -1574,16 +1820,122 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 );
             }
         }
+        let Some((result, runtime, out_raw)) = exec_result else {
+            let tripped = ctx.recovery.lock().unwrap_or_else(|e| e.into_inner()).is_tripped();
+            if tripped && missing.is_empty() {
+                if let Some(h) = crate::host::host() {
+                    let reason = raw_device_removed_reason(&h.device);
+                    if reason != S_OK {
+                        crate::host::fail(format_args!(
+                            "XeSS copy fallback skipped on a removed host GPU device ({reason})"
+                        ));
+                    }
+                }
+                if recover_output_copy(
+                    list,
+                    named[COLOR],
+                    named[OUTPUT],
+                    host[COLOR],
+                    host[OUTPUT],
+                    title.render,
+                    title.upscale,
+                )
+                .is_ok()
+                {
+                    code = ffx::OK;
+                }
+            }
+            for &(i, from, to) in &moved {
+                crate::barriers::title_transition(list, named[i] as usize, u32::MAX, to, from);
+            }
+            return;
+        };
+        state.after_foreign(list);
+        if result != SUCCESS {
+            // Exact `GetDeviceRemovedReason() == S_OK` gate BEFORE any recovery (`14820`):
+            // any non-S_OK HRESULT routes straight into device-loss handling.
+            let reason = crate::host::host().map_or(S_OK, |h| raw_device_removed_reason(&h.device));
+            let outcome = {
+                let mut breaker = ctx.recovery.lock().unwrap_or_else(|e| e.into_inner());
+                classify_execute_result(result, reason, &mut breaker)
+            };
+            match outcome {
+                ExecuteOutcome::DeviceRemoved(hr) => {
+                    // `runtime` is already pinned on `list`; never recover or return FFX_OK on a dead device.
+                    crate::host::fail(format_args!(
+                        "XeSS xessD3D12Execute failed ({result}) on a removed host GPU device ({hr})"
+                    ));
+                }
+                ExecuteOutcome::HealthyRecoverable(_) | ExecuteOutcome::BreakerTripped(_) => {
+                    once_failed("xessD3D12Execute", result);
+                    // Order any partial UAV writes by the failed Execute before fallback writes `OUTPUT`.
+                    if !out_raw.is_null() {
+                        let barrier = crate::barriers::Texture {
+                            sync: [
+                                crate::barriers::SYNC_ALL_SHADING | crate::barriers::SYNC_COMPUTE_SHADING,
+                                crate::barriers::SYNC_ALL,
+                            ],
+                            access: [
+                                crate::barriers::ACCESS_UNORDERED_ACCESS,
+                                crate::barriers::ACCESS_COMMON,
+                            ],
+                            layout: [
+                                crate::barriers::LAYOUT_UNORDERED_ACCESS,
+                                crate::barriers::LAYOUT_UNORDERED_ACCESS,
+                            ],
+                            resource: out_raw,
+                            sub: crate::barriers::WHOLE,
+                            flags: 0,
+                        };
+                        crate::barriers::record_textures(list.list7(), &[barrier]);
+                    }
+                    // Invalidate only if this exact failed runtime is still current (preserve concurrent swaps).
+                    // `list.hold` + `Runtime::drop -> host::retire` pin the handle through final GPU fences.
+                    {
+                        let mut slot = ctx.runtime.lock().unwrap_or_else(|e| e.into_inner());
+                        if slot.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &runtime)) {
+                            let _ = slot.take();
+                        }
+                    }
+                    if matches!(outcome, ExecuteOutcome::BreakerTripped(_)) {
+                        static SAID_TRIPPED: AtomicBool = AtomicBool::new(false);
+                        if !SAID_TRIPPED.swap(true, Relaxed) {
+                            tracing::error!(
+                                result,
+                                "XeSS: recovery circuit breaker tripped on healthy device; disabling XeSS context rebuilds and using copy fallback"
+                            );
+                        }
+                    }
+                    match recover_output_copy(
+                        list,
+                        named[COLOR],
+                        named[OUTPUT],
+                        host[COLOR],
+                        host[OUTPUT],
+                        title.render,
+                        title.upscale,
+                    ) {
+                        Ok(()) => {
+                            RECOVERED.fetch_add(1, Relaxed);
+                            code = ffx::OK;
+                        }
+                        Err(why) => {
+                            tracing::warn!(result, why, "XeSS: healthy-device output recovery copy failed");
+                        }
+                    }
+                    for &(i, from, to) in &moved {
+                        crate::barriers::title_transition(list, named[i] as usize, u32::MAX, to, from);
+                    }
+                    crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);
+                    return;
+                }
+                ExecuteOutcome::Success => {}
+            }
+        } else {
+            ctx.recovery.lock().unwrap_or_else(|e| e.into_inner()).record_success();
+        }
         for &(i, from, to) in &moved {
             crate::barriers::title_transition(list, named[i] as usize, u32::MAX, to, from);
-        }
-        let Some((result, runtime, out_raw)) = exec_result else { return };
-        state.after_foreign(list);
-        list.hold(Box::new(runtime));
-        if result != SUCCESS {
-            once_failed("xessD3D12Execute", result);
-            crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);
-            return;
         }
         EVALUATED.fetch_add(1, Relaxed);
         code = ffx::OK;
@@ -1951,5 +2303,155 @@ mod tests {
         assert!(tracker.should_log(sanitize_changed));
         let exp_changed = InputContract::new(FFX_HDR, true, 2, FLAG_EXPOSURE_SCALE_TEXTURE, 1.25, 0.8, false);
         assert!(tracker.should_log(exp_changed));
+    }
+
+    #[test]
+    fn simulated_removal_skips_recovery_and_signals_device_loss() {
+        use windows::Win32::Foundation::{S_FALSE, S_OK};
+        use windows::Win32::Graphics::Dxgi::{
+            DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
+        };
+        let mut breaker = RecoveryBreaker::default();
+        for hr in [DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_RESET, S_FALSE] {
+            let outcome = classify_execute_result(-1000, hr, &mut breaker);
+            assert_eq!(outcome, ExecuteOutcome::DeviceRemoved(hr));
+            assert_eq!(breaker.consecutive, 0, "removal must not consume recovery budget");
+            assert_eq!(breaker.total, 0);
+            assert!(!breaker.is_tripped());
+        }
+        // Only exact S_OK permits recovery on -1000.
+        assert_eq!(
+            classify_execute_result(-1000, S_OK, &mut breaker),
+            ExecuteOutcome::HealthyRecoverable(-1000)
+        );
+    }
+
+    #[test]
+    fn healthy_minus_1000_bounded_recovery_and_circuit_breaker() {
+        let mut breaker = RecoveryBreaker::default();
+        for _ in 0..MAX_CONSECUTIVE_RECOVERIES {
+            assert_eq!(
+                classify_execute_result(-1000, S_OK, &mut breaker),
+                ExecuteOutcome::HealthyRecoverable(-1000)
+            );
+            assert!(!breaker.is_tripped());
+        }
+        // A healthy frame resets the consecutive counter before tripping.
+        assert_eq!(classify_execute_result(SUCCESS, S_OK, &mut breaker), ExecuteOutcome::Success);
+        assert_eq!(breaker.consecutive, 0);
+
+        // Exceeding MAX_CONSECUTIVE_RECOVERIES trips the breaker permanently.
+        for _ in 0..MAX_CONSECUTIVE_RECOVERIES {
+            assert_eq!(
+                classify_execute_result(-1000, S_OK, &mut breaker),
+                ExecuteOutcome::HealthyRecoverable(-1000)
+            );
+        }
+        assert_eq!(
+            classify_execute_result(-1000, S_OK, &mut breaker),
+            ExecuteOutcome::BreakerTripped(-1000)
+        );
+        assert!(breaker.is_tripped());
+        // Once tripped, stays tripped on further errors.
+        assert_eq!(
+            classify_execute_result(-1000, S_OK, &mut breaker),
+            ExecuteOutcome::BreakerTripped(-1000)
+        );
+
+        // Recovery separable copy sampling stays strictly in-bounds.
+        for (src, dst) in [(1280u32, 2560u32), (1088, 1440), (1072, 1080), (1, 16_384)] {
+            assert_eq!(recover_sample(0, src, dst), 0);
+            assert_eq!(recover_sample(dst - 1, src, dst), src - 1);
+            assert!((0..dst).all(|x| recover_sample(x, src, dst) < src));
+        }
+    }
+
+    #[test]
+    fn reactive_mask_flicker_reuses_context_without_rebuild_thrash() {
+        let base = FLAG_INVERTED_DEPTH | FLAG_JITTERED_MV | FLAG_ENABLE_AUTOEXPOSURE;
+        let with_reactive = base | FLAG_RESPONSIVE_PIXEL_MASK;
+        // Context built with reactive mask serves both reactive and absent-reactive frames.
+        assert!(flags_compatible(with_reactive, with_reactive));
+        assert!(flags_compatible(with_reactive, base));
+        // Context without reactive mask still upgrades once when reactive appears.
+        assert!(!flags_compatible(base, with_reactive));
+        // Unrelated flag changes (HDR/exposure) still force a rebuild.
+        assert!(!flags_compatible(with_reactive, base | FLAG_LDR_INPUT_COLOR));
+        assert!(!flags_compatible(with_reactive, with_reactive ^ FLAG_ENABLE_AUTOEXPOSURE));
+    }
+
+    #[test]
+    fn fence_gated_handle_pinning_destroys_exactly_once_under_concurrent_replacement() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct MockHandle {
+            id: usize,
+            destroyed: Arc<AtomicUsize>,
+        }
+        impl Drop for MockHandle {
+            fn drop(&mut self) {
+                self.destroyed.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        struct MockRuntime {
+            owned: Mutex<Option<MockHandle>>,
+            fence_queue: Arc<Mutex<Vec<MockHandle>>>,
+        }
+        impl Drop for MockRuntime {
+            fn drop(&mut self) {
+                if let Some(h) = self.owned.get_mut().unwrap().take() {
+                    self.fence_queue.lock().unwrap().push(h);
+                }
+            }
+        }
+
+        let fence_queue = Arc::new(Mutex::new(Vec::new()));
+        let d1 = Arc::new(AtomicUsize::new(0));
+        let d2 = Arc::new(AtomicUsize::new(0));
+        let slot: Arc<Mutex<Option<Arc<MockRuntime>>>> = Arc::new(Mutex::new(Some(Arc::new(MockRuntime {
+            owned: Mutex::new(Some(MockHandle { id: 1, destroyed: d1.clone() })),
+            fence_queue: fence_queue.clone(),
+        }))));
+
+        // Simulate recorded-but-unsubmitted list + failed Execute list pinning Runtime 1 BEFORE replacement.
+        let r1_exec = slot.lock().unwrap().as_ref().unwrap().clone();
+        let r1_unsubmitted = slot.lock().unwrap().as_ref().unwrap().clone();
+
+        // Concurrent thread replaces Runtime 1 with Runtime 2.
+        let r2 = Arc::new(MockRuntime {
+            owned: Mutex::new(Some(MockHandle { id: 2, destroyed: d2.clone() })),
+            fence_queue: fence_queue.clone(),
+        });
+        let old = slot.lock().unwrap().replace(r2.clone());
+        drop(old);
+
+        // Runtime 1 must NOT be destroyed or queued yet while lists still hold it.
+        assert_eq!(d1.load(Ordering::SeqCst), 0);
+        assert!(fence_queue.lock().unwrap().is_empty());
+
+        // Failed Execute checks Arc::ptr_eq before invalidating slot: must NOT clobber Runtime 2!
+        {
+            let mut guard = slot.lock().unwrap();
+            if guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &r1_exec)) {
+                let _ = guard.take();
+            }
+        }
+        assert!(Arc::ptr_eq(slot.lock().unwrap().as_ref().unwrap(), &r2));
+
+        // Failed list drops; unsubmitted list still pins Runtime 1.
+        drop(r1_exec);
+        assert_eq!(d1.load(Ordering::SeqCst), 0);
+        assert!(fence_queue.lock().unwrap().is_empty());
+
+        // Unsubmitted list finally drops -> Runtime 1 enters fence retirement queue, still NOT destroyed until fence retires!
+        drop(r1_unsubmitted);
+        assert_eq!(d1.load(Ordering::SeqCst), 0);
+        assert_eq!(fence_queue.lock().unwrap().len(), 1);
+        assert_eq!(fence_queue.lock().unwrap()[0].id, 1);
+
+        // GPU fence retires -> Runtime 1 destroyed EXACTLY ONCE; Runtime 2 still live.
+        fence_queue.lock().unwrap().clear();
+        assert_eq!(d1.load(Ordering::SeqCst), 1);
+        assert_eq!(d2.load(Ordering::SeqCst), 0);
     }
 }
