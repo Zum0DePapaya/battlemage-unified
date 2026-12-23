@@ -453,6 +453,7 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
                 match mouse::rebind_control(meta.key, vk) {
                     Ok((name, path)) => {
                         let conflicts = mouse::conflicting_controls(meta.key, &name);
+                        let shown = mouse::shown_key(&name);
                         println!(
                             "controls       rebound {} -> {} (written to {})",
                             meta.key,
@@ -460,9 +461,9 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
                             path.display()
                         );
                         s.menu.note = Some(if let Some(other) = conflicts.first() {
-                            format!("Bound to {name} (also used by {other}).")
+                            format!("Bound to {shown} (also used by {other}).")
                         } else {
-                            format!("Bound to {name}.")
+                            format!("Bound to {shown}.")
                         });
                     }
                     Err(e) => {
@@ -497,6 +498,8 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         if super::recommend::open(s, true) {
             s.menu.open = true;
             super::set_menu_open(true);
+            #[cfg(windows)]
+            mouse::on_settings_opened();
             s.menu.swallow = None;
             s.menu.look.hover = None;
             mouse::clear_menu_events();
@@ -523,6 +526,8 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         } else {
             s.menu.open = true;
             super::set_menu_open(true);
+            #[cfg(windows)]
+            mouse::on_settings_opened();
             s.menu.swallow = None;
             s.menu.look.hover = None;
             mouse::clear_menu_events();

@@ -29,7 +29,13 @@ use super::{
     UP, VIEW, X, Y, KeyState,
 };
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg(windows)]
+mod pad_cursor;
+
+#[cfg(windows)]
+pub(crate) use pad_cursor::{on_controller_gesture, on_settings_opened};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ControlsMode {
     Auto,
     Mnk,
@@ -262,6 +268,51 @@ pub(crate) fn clear_menu_events() {
         q.hover = None;
         q.clicks.clear();
         q.wheel_accum = 0;
+    }
+}
+
+/// The capture was let go because the window lost focus; taken back once it is
+/// in front again (instead of waiting for a click, which a pad player never makes).
+static FOCUS_RELEASED: AtomicBool = AtomicBool::new(false);
+/// Remembers the last active device so a resting gamepad keeps map ownership.
+static PAD_LAST_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Last uncaptured client position used to ignore stationary `WM_MOUSEMOVE` messages.
+static UNCAPTURED_MOUSE_XY: AtomicU32 = AtomicU32::new(0);
+static UNCAPTURED_MOUSE_XY_VALID: AtomicBool = AtomicBool::new(false);
+
+#[cfg(windows)]
+fn uncaptured_mouse_moved(lparam: isize) -> bool {
+    let x = (lparam as u16) as i16;
+    let y = ((lparam >> 16) as u16) as i16;
+    let packed = u32::from(x as u16) | (u32::from(y as u16) << 16);
+    if !UNCAPTURED_MOUSE_XY_VALID.swap(true, Ordering::Relaxed) {
+        UNCAPTURED_MOUSE_XY.store(packed, Ordering::Relaxed);
+        return false;
+    }
+    let previous = UNCAPTURED_MOUSE_XY.load(Ordering::Relaxed);
+    let previous_x = (previous as u16) as i16;
+    let previous_y = ((previous >> 16) as u16) as i16;
+    let dx = i32::from(x) - i32::from(previous_x);
+    let dy = i32::from(y) - i32::from(previous_y);
+    if dx.unsigned_abs().saturating_add(dy.unsigned_abs()) >= 4 {
+        UNCAPTURED_MOUSE_XY.store(packed, Ordering::Relaxed);
+        true
+    } else {
+        false
+    }
+}
+
+pub(super) fn pad_last_active() -> bool {
+    controls_mode() != ControlsMode::Mnk && PAD_LAST_ACTIVE.load(Ordering::Relaxed)
+}
+
+pub(super) fn note_kbm_activity() {
+    PAD_LAST_ACTIVE.store(false, Ordering::Relaxed);
+}
+
+pub(super) fn note_pad_activity() {
+    if controls_mode() != ControlsMode::Mnk {
+        PAD_LAST_ACTIVE.store(true, Ordering::Relaxed);
     }
 }
 
@@ -851,6 +902,103 @@ fn vk_name(vk: u8) -> String {
         0xDE => "Quote".to_owned(),
         other => format!("0x{other:02X}"),
     }
+}
+
+/// The character a US layout prints on each punctuation key [`vk_name`]
+/// names: its names describe these characters.
+const US_KEY_CHARS: &[(u8, char)] = &[
+    (0xBA, ';'),
+    (0xBB, '='),
+    (0xBC, ','),
+    (0xBD, '-'),
+    (0xBE, '.'),
+    (0xBF, '/'),
+    (0xC0, '`'),
+    (0xDB, '['),
+    (0xDC, '\\'),
+    (0xDD, ']'),
+    (0xDE, '\''),
+];
+
+/// The extra key beside left Shift on ISO keyboards (`<` on a German one).
+const VK_OEM_102: u8 = 0xE2;
+
+/// A key's name as the F10 menu shows it: [`vk_name`], except for a
+/// punctuation key whose character on the active layout (`layout_char`) is
+/// not the one the name describes (`ö` for `Grave` on German, `ж` for
+/// `Semicolon` on Russian/Cyrillic). `controls.ini` keeps [`vk_name`].
+fn key_label(vk: u8, layout_char: Option<char>) -> String {
+    let us_char = US_KEY_CHARS
+        .iter()
+        .find(|&&(k, _)| k == vk)
+        .map(|&(_, c)| c);
+    match layout_char {
+        Some(c)
+            if (us_char.is_some() || vk == VK_OEM_102)
+                && Some(c) != us_char
+                && !c.is_whitespace()
+                && !c.is_control() =>
+        {
+            // As key caps print letters (`Ö`, `Ж`); `ß` has no one-letter capital.
+            let mut upper = c.to_uppercase();
+            match (upper.next(), upper.next()) {
+                (Some(u), None) => u.to_string(),
+                _ => c.to_string(),
+            }
+        }
+        _ => vk_name(vk),
+    }
+}
+
+/// The character the foreground window's keyboard layout puts on a
+/// punctuation key, if it has one. Layouts are per thread, and the one the
+/// player switches is the game window's, not this thread's.
+#[cfg(windows)]
+fn layout_char(vk: u8) -> Option<char> {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetKeyboardLayout, MAPVK_VK_TO_CHAR, MapVirtualKeyExW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowThreadProcessId,
+    };
+    if vk != VK_OEM_102 && !US_KEY_CHARS.iter().any(|&(k, _)| k == vk) {
+        return None;
+    }
+    // SAFETY: plain queries. No foreground window gives thread 0, which
+    // GetKeyboardLayout reads as this thread. The top bit of the result
+    // marks a dead key (`´`, `^`); the character is in the low word.
+    let mapped = unsafe {
+        let thread = GetWindowThreadProcessId(GetForegroundWindow(), std::ptr::null_mut());
+        MapVirtualKeyExW(u32::from(vk), MAPVK_VK_TO_CHAR, GetKeyboardLayout(thread))
+    };
+    char::from_u32(mapped & 0xFFFF).filter(|&c| c != '\0')
+}
+
+#[cfg(not(windows))]
+fn layout_char(_vk: u8) -> Option<char> {
+    None
+}
+
+/// [`key_label`] on this machine's layout.
+fn shown_name(vk: u8) -> String {
+    #[cfg(test)]
+    if let Some(layout) = TEST_LAYOUT.with(std::cell::Cell::get) {
+        return key_label(vk, layout(vk));
+    }
+    key_label(vk, layout_char(vk))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A keyboard layout for tests, in place of this machine's.
+    static TEST_LAYOUT: std::cell::Cell<Option<fn(u8) -> Option<char>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// A key name from `controls.ini` (`Grave`, `Semicolon`) as the F10 menu shows
+/// it on this machine's layout (`Ö`, `Ж`).
+pub(crate) fn shown_key(name: &str) -> String {
+    parse_vk(name).map_or_else(|| name.to_owned(), shown_name)
 }
 
 fn normalize_rebind_vk(vk: u8) -> u8 {
@@ -1647,7 +1795,14 @@ pub(crate) fn set_keyboard_driving(on: bool) -> Result<PathBuf, String> {
     })
 }
 
+/// A control's keys as the F10 Controls tab shows them, on this machine's
+/// keyboard layout.
 pub(crate) fn format_binding(control_key: &str) -> String {
+    binding_names(control_key, shown_name)
+}
+
+/// A control's keys named by `name`, joined by `, `.
+fn binding_names(control_key: &str, name: fn(u8) -> String) -> String {
     let guard = store().lock().unwrap_or_else(|e| e.into_inner());
     let Some(meta) = CONTROLS.iter().find(|m| m.key == control_key) else {
         return "(unknown)".to_owned();
@@ -1663,7 +1818,7 @@ pub(crate) fn format_binding(control_key: &str) -> String {
             } else {
                 let names: Vec<String> = trimmed
                     .split(',')
-                    .filter_map(|p| parse_vk(p.trim()).map(vk_name))
+                    .filter_map(|p| parse_vk(p.trim()).map(name))
                     .collect();
                 if names.is_empty() {
                     meta.default_text.to_owned()
@@ -1673,7 +1828,7 @@ pub(crate) fn format_binding(control_key: &str) -> String {
             }
         }
         None if meta.key == "walk" => {
-            let names: Vec<String> = guard.bindings.walk_vks.iter().map(|&vk| vk_name(vk)).collect();
+            let names: Vec<String> = guard.bindings.walk_vks.iter().map(|&vk| name(vk)).collect();
             if names.is_empty() { "(unbound)".to_owned() } else { names.join(", ") }
         }
         None if meta.default_text == "none" => "(unbound)".to_owned(),
@@ -1714,9 +1869,7 @@ pub(crate) fn clear_control(control_key: &str) -> Result<PathBuf, String> {
     })
 }
 
-/// Default binding text displayed for a control under the default Classic PC
-/// layout (`CLASSIC_PRESET` first, else `meta.default_text`; `"(unbound)"` when `"none"`).
-pub(crate) fn default_binding_display(control_key: &str) -> String {
+fn default_binding_names(control_key: &str, name: fn(u8) -> String) -> String {
     let Some(meta) = CONTROLS.iter().find(|m| m.key == control_key) else {
         return "(unknown)".to_owned();
     };
@@ -1728,15 +1881,22 @@ pub(crate) fn default_binding_display(control_key: &str) -> String {
         "(unbound)".to_owned()
     } else {
         raw.split(',')
-            .filter_map(|p| parse_vk(p.trim()).map(vk_name))
+            .filter_map(|p| parse_vk(p.trim()).map(name))
             .collect::<Vec<_>>()
             .join(", ")
     }
 }
 
+/// Default binding text displayed for a control under the default Classic PC
+/// layout (`CLASSIC_PRESET` first, else `meta.default_text`; `"(unbound)"` when `"none"`).
+pub(crate) fn default_binding_display(control_key: &str) -> String {
+    default_binding_names(control_key, shown_name)
+}
+
 /// Whether `control_key` currently differs from its default Classic PC binding.
 pub(crate) fn binding_is_modified(control_key: &str) -> bool {
-    !format_binding(control_key).eq_ignore_ascii_case(&default_binding_display(control_key))
+    !binding_names(control_key, vk_name)
+        .eq_ignore_ascii_case(&default_binding_names(control_key, vk_name))
 }
 
 /// Restores a single control to its default Classic PC binding and saves `controls.ini` live.
@@ -1775,7 +1935,7 @@ pub(crate) fn conflicting_controls(control_key: &str, bound_name: &str) -> Vec<&
         .iter()
         .filter(|m| m.key != control_key)
         .filter(|m| {
-            format_binding(m.key)
+            binding_names(m.key, vk_name)
                 .split(',')
                 .any(|part| part.trim().eq_ignore_ascii_case(bound_name))
         })
@@ -1784,9 +1944,9 @@ pub(crate) fn conflicting_controls(control_key: &str, bound_name: &str) -> Vec<&
 }
 
 /// The key text of a control as the F10 Controls tab has it now, for the
-/// settings export: key names joined by `, `, or `none` when unbound.
+/// settings export: canonical US key names joined by `, `, or `none` when unbound.
 pub(crate) fn binding_text(control_key: &str) -> Option<String> {
-    let shown = format_binding(control_key);
+    let shown = binding_names(control_key, vk_name);
     match shown.as_str() {
         "(unknown)" => None,
         "(unbound)" => Some("none".to_owned()),
@@ -2645,6 +2805,7 @@ enum MockOsOp {
     ShowCursor,
     Unclip,
     PostCursorSync(usize),
+    RestoreSettingsCursor(usize),
 }
 
 #[cfg(all(windows, test))]
@@ -2655,6 +2816,7 @@ struct MockOsState {
     register_result: bool,
     register_hook: Option<RegisterHook>,
     raw_mouse_delta: Option<(i32, i32)>,
+    foreground: usize,
     ops: Vec<MockOsOp>,
     thread_cursor_counts: HashMap<std::thread::ThreadId, (usize, usize)>,
 }
@@ -2959,6 +3121,7 @@ pub fn set_capture(hwnd: windows_sys::Win32::Foundation::HWND, capture: bool) ->
         } else {
             hide_cursor_on_this_thread(target);
         }
+        FOCUS_RELEASED.store(false, Ordering::Relaxed);
         true
     } else {
         let _state_guard = CAPTURE_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -3124,6 +3287,61 @@ fn handle_menu_mouse_message(
     }
 }
 
+/// A let-go for the map, the F10 menu or a focus loss was taken back only on a
+/// mouse move (or click), which a pad player never makes: the pointer stayed on
+/// screen. Called from each input poll; once the map / menu is shut or the
+/// window is in front again it nudges the window (`WM_NULL`), whose handling
+/// takes the mouse back.
+#[cfg(windows)]
+pub(super) fn retake_after_release() {
+    let hwnd = raw_input_hwnd();
+    if hwnd == 0 || !mnk_enabled() {
+        return;
+    }
+    if crate::settings::is_open() {
+        // Promote an F10 press observed before the poll thread opened the menu
+        // even when no window message arrives while the menu is open.
+        let _ = MENU_CAPTURE.compare_exchange(
+            MENU_CAP_F10_PENDING,
+            MENU_CAP_OPEN,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
+        return;
+    }
+    let pending = MAP_RELEASED.load(Ordering::Relaxed)
+        || MENU_CAPTURE.load(Ordering::Relaxed) == MENU_CAP_OPEN
+        || FOCUS_RELEASED.load(Ordering::Relaxed);
+    // Only while the window is in front: the handler's take-back needs it, so a
+    // window behind another is not nudged once a poll until it comes back.
+    if pending && os_is_foreground(hwnd) && !crate::mapmouse::is_map_active() {
+        os_post_cursor_sync(hwnd);
+    }
+}
+
+/// Before a focus loss lets the mouse go: whether it was held (or only let go
+/// for the map / menu), so it is taken back once the window is in front again.
+#[cfg(windows)]
+fn note_focus_release(target: usize) {
+    if owns_capture(target)
+        || MAP_RELEASED.load(Ordering::Relaxed)
+        || MENU_CAPTURE.load(Ordering::Relaxed) != MENU_CAP_IDLE
+    {
+        FOCUS_RELEASED.store(true, Ordering::Relaxed);
+    }
+}
+
+#[cfg(windows)]
+fn os_is_foreground(hwnd: usize) -> bool {
+    #[cfg(test)]
+    if let Some(fg) = with_mock_os(|mock| mock.foreground) {
+        return fg == hwnd;
+    }
+    // SAFETY: `GetForegroundWindow` takes no arguments and the returned HWND is
+    // compared solely as an address without dereferencing.
+    unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() as usize == hwnd }
+}
+
 #[cfg(windows)]
 fn should_hide_pad_cursor(message: u32, lparam: isize, foreground: bool) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
@@ -3147,9 +3365,13 @@ pub fn handle_window_message(
     } else {
         false
     };
+    if pad_cursor::handle(hwnd, message, wparam, lparam) {
+        return true;
+    }
     let menu_open = crate::settings::is_open();
     if !mnk_enabled() {
         if owns_capture(target) {
+            FOCUS_RELEASED.store(false, Ordering::Relaxed);
             MAP_RELEASED.store(false, Ordering::Relaxed);
             MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
             set_capture(hwnd, false);
@@ -3160,14 +3382,10 @@ pub fn handle_window_message(
             {
                 return handled;
             }
-            return false;
+            return message == pad_cursor::SETTINGS_OPENED;
         }
-        let foreground = !hwnd.is_null() && unsafe { wm::GetForegroundWindow() == hwnd };
-        if should_hide_pad_cursor(message, lparam, foreground) {
-            unsafe { wm::SetCursor(std::ptr::null_mut()) };
-            return true;
-        }
-        return false;
+        return message == pad_cursor::SETTINGS_OPENED
+            || pad_cursor::hide_client_cursor(hwnd, message, lparam);
     }
     if target != 0
         && !matches!(message, wm::WM_INPUT | wm::WM_DESTROY | wm::WM_NCDESTROY)
@@ -3207,25 +3425,68 @@ pub fn handle_window_message(
             return handled;
         }
     }
+    if message == pad_cursor::SETTINGS_OPENED {
+        if menu_open && controls_mode() == ControlsMode::Auto {
+            pad_cursor::restore_for_settings(hwnd);
+        }
+        return true;
+    }
     if on_map && !menu_open {
+        let pad_active = pad_last_active();
         let route = map_route(crate::mapmouse::wheel_only(), message);
-        if route.let_go && owns_capture(target) {
+        if route.let_go && owns_capture(target) && !pad_active {
             set_capture(hwnd, false);
             MAP_RELEASED.store(true, Ordering::Relaxed);
+        }
+        if pad_active && owns_capture(target) {
+            if message == wm::WM_INPUT {
+                if os_raw_mouse_delta(lparam).is_some_and(|(dx, dy)| {
+                    dx.unsigned_abs().saturating_add(dy.unsigned_abs()) >= 4
+                }) {
+                    note_kbm_activity();
+                    set_capture(hwnd, false);
+                    MAP_RELEASED.store(true, Ordering::Relaxed);
+                }
+                return false;
+            }
+            if matches!(
+                message,
+                wm::WM_LBUTTONDOWN
+                    | wm::WM_RBUTTONDOWN
+                    | wm::WM_MBUTTONDOWN
+                    | wm::WM_XBUTTONDOWN
+                    | wm::WM_MOUSEWHEEL
+            ) {
+                note_kbm_activity();
+                set_capture(hwnd, false);
+                MAP_RELEASED.store(true, Ordering::Relaxed);
+                if route.to_map && owns_window_focus(capture_hwnd(), raw_input_hwnd(), target) {
+                    crate::mapmouse::on_message(hwnd, message, wparam, lparam);
+                }
+                return false;
+            }
         }
         if route.to_map && owns_window_focus(capture_hwnd(), raw_input_hwnd(), target) {
             crate::mapmouse::on_message(hwnd, message, wparam, lparam);
             return false;
         }
     } else if (MAP_RELEASED.load(Ordering::Relaxed)
-        || MENU_CAPTURE.load(Ordering::Relaxed) == MENU_CAP_OPEN)
-        && matches!(message, wm::WM_MOUSEMOVE | wm::WM_INPUT)
+        || MENU_CAPTURE.load(Ordering::Relaxed) == MENU_CAP_OPEN
+        || (FOCUS_RELEASED.load(Ordering::Relaxed) && os_is_foreground(target)))
+        && matches!(message, wm::WM_MOUSEMOVE | wm::WM_INPUT | wm::WM_NULL)
         && !menu_open
+        && (message == wm::WM_NULL
+            || !pad_last_active()
+            || (message == wm::WM_MOUSEMOVE && uncaptured_mouse_moved(lparam) && {
+                note_kbm_activity();
+                true
+            }))
         && owns_window_focus(capture_hwnd(), raw_input_hwnd(), target)
         && set_capture(hwnd, true)
     {
         MAP_RELEASED.store(false, Ordering::Relaxed);
         MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
+        FOCUS_RELEASED.store(false, Ordering::Relaxed);
     }
 
     if !menu_open
@@ -3238,6 +3499,7 @@ pub fn handle_window_message(
                 | wm::WM_MOUSEWHEEL
         )
     {
+        note_kbm_activity();
         super::note_input(super::LastInput::KeyboardMouse);
     }
 
@@ -3260,6 +3522,7 @@ pub fn handle_window_message(
         }
         wm::WM_KILLFOCUS => {
             if owns_window_focus(capture_hwnd(), raw_input_hwnd(), target) {
+                note_focus_release(target);
                 MAP_RELEASED.store(false, Ordering::Relaxed);
                 MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
                 crate::mapmouse::on_focus_lost();
@@ -3270,6 +3533,7 @@ pub fn handle_window_message(
         wm::WM_ACTIVATE => {
             if (wparam & 0xFFFF) == 0 {
                 if owns_window_focus(capture_hwnd(), raw_input_hwnd(), target) {
+                    note_focus_release(target);
                     MAP_RELEASED.store(false, Ordering::Relaxed);
                     MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
                     crate::mapmouse::on_focus_lost();
@@ -3293,6 +3557,7 @@ pub fn handle_window_message(
                 cleared_raw_target || owns_window_focus(0, raw_input_hwnd(), target)
             };
             if target != 0 && owns_focus {
+                FOCUS_RELEASED.store(false, Ordering::Relaxed);
                 MAP_RELEASED.store(false, Ordering::Relaxed);
                 MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
                 crate::mapmouse::on_focus_lost();
@@ -3305,10 +3570,8 @@ pub fn handle_window_message(
                 return false;
             }
             if !owns_capture(target) {
-                if MENU_CAPTURE.load(Ordering::Relaxed) != MENU_CAP_F10_PENDING
-                    && super::maps_keys()
-                    && set_capture(hwnd, true)
-                {
+                if super::maps_keys() && set_capture(hwnd, true) {
+                    MAP_RELEASED.store(false, Ordering::Relaxed);
                     MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
                     return true;
                 }
@@ -3461,6 +3724,7 @@ pub fn handle_window_message(
                 RAW_DX.fetch_add(dx, Ordering::Relaxed);
                 RAW_DY.fetch_add(dy, Ordering::Relaxed);
                 if dx != 0 || dy != 0 {
+                    super::note_camera_motion();
                     crate::vehicle::note_mouse_motion();
                 }
                 if PROMPT_MOTION
@@ -3468,6 +3732,7 @@ pub fn handle_window_message(
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .moved(dx, dy, Instant::now())
                 {
+                    note_kbm_activity();
                     super::note_input(super::LastInput::KeyboardMouse);
                 }
                 // The direct camera's share (LARP_MOUSE_CAMERA=direct; nothing otherwise).
@@ -4261,6 +4526,13 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
 
 #[cfg(test)]
 static MOUSE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+pub(crate) fn test_lock() -> std::sync::MutexGuard<'static, ()> {
+    MOUSE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 #[cfg(test)]
 pub(crate) struct StoreTestGuard {
@@ -5627,10 +5899,18 @@ mod tests {
                 register_result: true,
                 register_hook: None,
                 raw_mouse_delta: None,
+                foreground: 0,
                 ops: Vec::new(),
                 thread_cursor_counts: HashMap::new(),
             });
             Self
+        }
+
+        fn set_foreground(hwnd: usize) {
+            let mut guard = MOCK_OS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(mock) = guard.as_mut() {
+                mock.foreground = hwnd;
+            }
         }
 
         fn set_register_result(ok: bool) {
@@ -5690,6 +5970,10 @@ mod tests {
         mnk_live_enabled: bool,
         rebind_capturing: bool,
         map_released: bool,
+        focus_released: bool,
+        pad_last_active: bool,
+        uncaptured_xy: u32,
+        uncaptured_xy_valid: bool,
         menu_open: bool,
         menu_capture: u8,
         mouse_buttons: u32,
@@ -5718,6 +6002,10 @@ mod tests {
                 mnk_live_enabled: MNK_LIVE_ENABLED.load(Ordering::Relaxed),
                 rebind_capturing: REBIND_CAPTURING.load(Ordering::Relaxed),
                 map_released: MAP_RELEASED.load(Ordering::Relaxed),
+                focus_released: FOCUS_RELEASED.load(Ordering::Relaxed),
+                pad_last_active: PAD_LAST_ACTIVE.load(Ordering::Relaxed),
+                uncaptured_xy: UNCAPTURED_MOUSE_XY.load(Ordering::Relaxed),
+                uncaptured_xy_valid: UNCAPTURED_MOUSE_XY_VALID.load(Ordering::Relaxed),
                 menu_open: crate::settings::is_open(),
                 menu_capture: MENU_CAPTURE.load(Ordering::Relaxed),
                 mouse_buttons: MOUSE_BUTTONS.load(Ordering::Relaxed),
@@ -5729,6 +6017,11 @@ mod tests {
             MNK_LIVE_ENABLED.store(true, Ordering::Relaxed);
             REBIND_CAPTURING.store(false, Ordering::Relaxed);
             MAP_RELEASED.store(false, Ordering::Relaxed);
+            FOCUS_RELEASED.store(false, Ordering::Relaxed);
+            PAD_LAST_ACTIVE.store(false, Ordering::Relaxed);
+            UNCAPTURED_MOUSE_XY.store(0, Ordering::Relaxed);
+            UNCAPTURED_MOUSE_XY_VALID.store(false, Ordering::Relaxed);
+            pad_cursor::set_hidden_for_test(None);
             crate::settings::set_menu_open_for_test(false);
             MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
             CAPTURED.store(false, Ordering::Relaxed);
@@ -5758,6 +6051,11 @@ mod tests {
             MNK_LIVE_ENABLED.store(self.mnk_live_enabled, Ordering::Relaxed);
             REBIND_CAPTURING.store(self.rebind_capturing, Ordering::Relaxed);
             MAP_RELEASED.store(self.map_released, Ordering::Relaxed);
+            FOCUS_RELEASED.store(self.focus_released, Ordering::Relaxed);
+            PAD_LAST_ACTIVE.store(self.pad_last_active, Ordering::Relaxed);
+            UNCAPTURED_MOUSE_XY.store(self.uncaptured_xy, Ordering::Relaxed);
+            UNCAPTURED_MOUSE_XY_VALID.store(self.uncaptured_xy_valid, Ordering::Relaxed);
+            pad_cursor::set_hidden_for_test(None);
             crate::settings::set_menu_open_for_test(self.menu_open);
             MENU_CAPTURE.store(self.menu_capture, Ordering::Relaxed);
             MOUSE_BUTTONS.store(self.mouse_buttons, Ordering::Relaxed);
@@ -7105,5 +7403,189 @@ mod tests {
 
         THROTTLE_HALF_SCALE_BITS.store(prev_bits, Ordering::Relaxed);
         PARTIAL_THROTTLE_ACTIVE.store(prev_active, Ordering::Relaxed);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn focus_released_recaptures_on_focus_return_and_click_never_blocked_by_f10_pending() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+        let _guard = test_lock();
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+
+        const TEST_RAW: usize = 0x1003;
+        let hwnd = TEST_RAW as windows_sys::Win32::Foundation::HWND;
+        MockOsGuard::set_foreground(TEST_RAW);
+        let retaken_by_the_poll = || {
+            let _ = MockOsGuard::take_ops();
+            retake_after_release();
+            assert_eq!(MockOsGuard::take_ops(), vec![MockOsOp::PostCursorSync(TEST_RAW)]);
+            assert!(!handle_window_message(hwnd, wm::WM_NULL, 0, 0));
+            assert!(mouse_captured());
+            let _ = MockOsGuard::take_ops();
+            retake_after_release();
+            assert_eq!(MockOsGuard::take_ops(), vec![]);
+        };
+
+        // Focus loss sets FOCUS_RELEASED; another window in foreground must not recapture.
+        assert!(set_capture(hwnd, true));
+        assert!(!handle_window_message(hwnd, wm::WM_ACTIVATE, 0, 0));
+        assert!(!handle_window_message(hwnd, wm::WM_KILLFOCUS, 0, 0));
+        assert!(!mouse_captured());
+        assert!(FOCUS_RELEASED.load(Ordering::Relaxed));
+        MockOsGuard::set_foreground(0x2222);
+        let _ = MockOsGuard::take_ops();
+        retake_after_release();
+        assert_eq!(MockOsGuard::take_ops(), vec![]);
+        assert!(!handle_window_message(hwnd, wm::WM_NULL, 0, 0));
+        assert!(!mouse_captured());
+
+        // Returning foreground retakes capture cleanly and clears FOCUS_RELEASED.
+        MockOsGuard::set_foreground(TEST_RAW);
+        retaken_by_the_poll();
+        assert!(!FOCUS_RELEASED.load(Ordering::Relaxed));
+
+        // Manual F6 release must NOT arm FOCUS_RELEASED on subsequent focus loss.
+        assert!(handle_window_message(hwnd, wm::WM_KEYDOWN, 0x75, 0));
+        assert!(!mouse_captured());
+        assert!(!handle_window_message(hwnd, wm::WM_KILLFOCUS, 0, 0));
+        assert!(!FOCUS_RELEASED.load(Ordering::Relaxed));
+        let _ = MockOsGuard::take_ops();
+        retake_after_release();
+        assert_eq!(MockOsGuard::take_ops(), vec![]);
+
+        // Stale MENU_CAP_F10_PENDING must never block WM_LBUTTONDOWN recapture.
+        assert!(set_capture(hwnd, true));
+        assert!(!handle_window_message(hwnd, wm::WM_SYSKEYDOWN, 0x79, 0));
+        assert!(!mouse_captured());
+        assert_eq!(MENU_CAPTURE.load(Ordering::Relaxed), MENU_CAP_F10_PENDING);
+        assert!(handle_window_message(hwnd, wm::WM_LBUTTONDOWN, 1, 0));
+        assert!(mouse_captured());
+        assert_eq!(MENU_CAPTURE.load(Ordering::Relaxed), MENU_CAP_IDLE);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pad_cursor_hides_and_restores_on_settings_opened() {
+        let _guard = test_lock();
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+
+        const TEST_RAW: usize = 0x1007;
+        let hwnd = TEST_RAW as windows_sys::Win32::Foundation::HWND;
+        MockOsGuard::set_foreground(TEST_RAW);
+        register_raw_mouse(hwnd);
+        assert_eq!(raw_input_hwnd(), TEST_RAW);
+
+        // Simulate stationary hidden cursor owned by pad_cursor on `hwnd`.
+        pad_cursor::set_hidden_for_test(Some((TEST_RAW, 100, 120)));
+        assert!(pad_cursor::is_hidden_for_test(hwnd));
+
+        // SETTINGS_OPENED while settings are closed is consumed without restoring.
+        let _ = MockOsGuard::take_ops();
+        assert!(handle_window_message(hwnd, pad_cursor::SETTINGS_OPENED, 0, 0));
+        assert_eq!(MockOsGuard::take_ops(), vec![]);
+        assert!(pad_cursor::is_hidden_for_test(hwnd));
+
+        // Opening F10 settings restores the cursor and clears pad_cursor ownership.
+        crate::settings::set_menu_open_for_test(true);
+        assert!(handle_window_message(hwnd, pad_cursor::SETTINGS_OPENED, 0, 0));
+        assert!(!pad_cursor::is_hidden_for_test(hwnd));
+        if controls_mode() == ControlsMode::Auto {
+            assert_eq!(
+                MockOsGuard::take_ops(),
+                vec![MockOsOp::RestoreSettingsCursor(TEST_RAW)]
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn slow_mouse_motion_updates_camera_input_for_vehicle_hold_without_flipping_prompts() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+        let _guard = test_lock();
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+
+        const TEST_RAW: usize = 0x1008;
+        let hwnd = TEST_RAW as windows_sys::Win32::Foundation::HWND;
+        assert!(set_capture(hwnd, true));
+
+        // Pad was used last for both prompts and camera.
+        super::super::note_input(super::super::LastInput::Pad);
+        assert_eq!(super::super::last_input(), Some(super::super::LastInput::Pad));
+        assert_eq!(super::super::camera_input(), Some(super::super::LastInput::Pad));
+
+        // A single count of mouse movement turns the camera without flipping prompts.
+        MockOsGuard::set_raw_mouse_delta(Some((1, 0)));
+        assert!(!handle_window_message(hwnd, wm::WM_INPUT, 0, 0));
+        assert_eq!(super::super::last_input(), Some(super::super::LastInput::Pad));
+        assert_eq!(super::super::camera_input(), Some(super::super::LastInput::KeyboardMouse));
+    }
+
+    #[test]
+    fn layout_char_formats_cyrillic_and_non_us_labels_with_us_fallback() {
+        // Russian Cyrillic layout (Windows 0x0419): OEM punctuation keys print Cyrillic letters.
+        for (vk, layout, shown) in [
+            (0xC0, 'ё', "Ё"),
+            (0xBA, 'ж', "Ж"),
+            (0xDE, 'э', "Э"),
+            (0xDB, 'х', "Х"),
+            (0xDD, 'ъ', "Ъ"),
+            (0xBC, 'б', "Б"),
+            (0xBE, 'ю', "Ю"),
+            (0xBF, '.', "."),
+        ] {
+            assert_eq!(key_label(vk, Some(layout)), shown, "cyrillic {vk:#x}");
+        }
+        // German layout (0x0407) + ISO extra key VK_OEM_102 (0xE2).
+        for (vk, layout, shown) in [
+            (0xC0, 'ö', "Ö"),
+            (0xBA, 'ü', "Ü"),
+            (0xDE, 'ä', "Ä"),
+            (0xDB, 'ß', "ß"),
+            (0xE2, '<', "<"),
+        ] {
+            assert_eq!(key_label(vk, Some(layout)), shown, "german {vk:#x}");
+        }
+        // US match, missing layout, non-punctuation keys, whitespace/control -> canonical vk_name.
+        assert_eq!(key_label(0xC0, Some('`')), "Grave");
+        assert_eq!(key_label(0xBA, Some(';')), "Semicolon");
+        assert_eq!(key_label(0xC0, None), "Grave");
+        assert_eq!(key_label(0xE2, None), "0xE2");
+        assert_eq!(key_label(b'Z', Some('Y')), "Z");
+        assert_eq!(key_label(0x70, Some('x')), "F1");
+        assert_eq!(key_label(0x05, Some('x')), "Mouse4");
+        assert_eq!(key_label(0xC0, Some(' ')), "Grave");
+        assert_eq!(key_label(0xC0, Some('\u{8}')), "Grave");
+        assert_eq!(shown_key("F5"), "F5");
+        assert_eq!(shown_key("not a key"), "not a key");
+
+        // Live store: format_binding shows Cyrillic while binding_text keeps canonical US name.
+        let _iso = isolate_store_for_test("cyrillic-labels");
+        fn russian(vk: u8) -> Option<char> {
+            match vk {
+                0xBA => Some('ж'),
+                0xC0 => Some('ё'),
+                _ => None,
+            }
+        }
+        struct ResetLayout;
+        impl Drop for ResetLayout {
+            fn drop(&mut self) {
+                TEST_LAYOUT.with(|l| l.set(None));
+            }
+        }
+        let _reset_layout = ResetLayout;
+        TEST_LAYOUT.with(|l| l.set(Some(russian)));
+
+        let (name, _) = rebind_control("move_up", 0xBA).unwrap();
+        assert_eq!(name, "Semicolon");
+        assert_eq!(shown_key(&name), "Ж");
+        assert_eq!(format_binding("move_up"), "Ж");
+        assert_eq!(binding_text("move_up").as_deref(), Some("Semicolon"));
+        assert_eq!(clean_binding("Semicolon").as_deref(), Some("Semicolon"));
     }
 }

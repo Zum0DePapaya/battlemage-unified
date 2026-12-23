@@ -1,6 +1,8 @@
 //! `gameinput.dll`: input devices from the host. Gamepads (host slots 0-3)
-//! come from SDL3 when its DLL is there and starts (`sdl`: XInput's pads
-//! and the DualShock 4 and DualSense too), else from XInput (`host`);
+//! come from SDL3 when its DLL is there and starts (`sdl`: XInput's pads,
+//! Switch Pro, 8BitDo, generic pads), else from XInput (`host`), while
+//! DualShock 4 and DualSense stay on `playstation`'s direct HID reader in
+//! vacant slots unless `LARP_DUALSENSE=0`;
 //! while none is connected, the keyboard drives one
 //! stand-in gamepad (`FALLBACK_BUTTONS`). The keyboard is a device of its own
 //! too. A poll thread turns host state into readings (a new one per change)
@@ -298,8 +300,25 @@ impl LastInput {
     }
 }
 
+/// The device that last moved the camera or pressed something, as a number.
+/// Unlike [`LAST_INPUT`], which button prompts follow, any mouse motion
+/// counts: the camera turns with the least of it.
+static CAMERA_INPUT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
 fn note_input(input: LastInput) {
     LAST_INPUT.store(input.code(), Ordering::Relaxed);
+    CAMERA_INPUT.store(input.code(), Ordering::Relaxed);
+}
+
+/// The mouse moved the camera, by however little: the prompts stay as they are.
+#[cfg(windows)]
+fn note_camera_motion() {
+    CAMERA_INPUT.store(LastInput::KeyboardMouse.code(), Ordering::Relaxed);
+}
+
+/// The kind of device that controls the camera; `None` until any is used.
+pub(crate) fn camera_input() -> Option<LastInput> {
+    LastInput::from_code(CAMERA_INPUT.load(Ordering::Relaxed))
 }
 
 /// The kind of device the player used last; `None` until any is used.
@@ -325,10 +344,14 @@ struct PadActivity([AtomicU64; PADS]);
 impl PadActivity {
     const fn new() -> Self { Self([const { AtomicU64::new(0) }; PADS]) }
 
-    fn observe(&self, slot: usize, pad: &PadState, now: u64) {
-        if pad.pressed() {
-            self.0[slot].store(now.saturating_add(300_000), Ordering::Relaxed);
+    /// True at the start of a physical input burst, once per slot until its priority expires.
+    fn observe(&self, slot: usize, pad: &PadState, now: u64) -> bool {
+        if !pad.pressed() {
+            return false;
         }
+        // A late sample must not shorten the slot's active window.
+        let previous = self.0[slot].fetch_max(now.saturating_add(300_000), Ordering::Relaxed);
+        previous <= now
     }
 
     fn gone(&self, slot: usize) { self.0[slot].store(0, Ordering::Relaxed); }
@@ -347,6 +370,20 @@ static ACTIVITY: PadActivity = PadActivity::new();
 
 fn maps_keys() -> bool {
     ACTIVITY.maps_keys(mouse::controls_mode(), HOST_PAD_USED.load(Ordering::Relaxed), now())
+}
+
+#[cfg(test)]
+#[test]
+fn a_late_pad_sample_cannot_shorten_an_active_burst() {
+    use mouse::ControlsMode::Auto;
+    let activity = PadActivity::new();
+    let pressed = PadState { buttons: A, ..Default::default() };
+
+    assert!(activity.observe(0, &pressed, 200_000));
+    assert!(!activity.observe(0, &pressed, 100_000));
+    assert!(!activity.maps_keys(Auto, true, 499_999));
+    assert!(activity.maps_keys(Auto, true, 500_000));
+    assert!(activity.observe(0, &pressed, 500_000));
 }
 
 #[cfg(test)]
@@ -430,27 +467,33 @@ fn observe_host_pad_into(
     pad: &PadState,
     now_us: u64,
     used: &std::sync::atomic::AtomicBool,
-) -> bool {
-    activity.observe(slot, pad, now_us);
+) -> (bool, bool) {
+    let gesture_started = activity.observe(slot, pad, now_us);
     let pressed = pad.pressed();
     if pressed && !used.load(Ordering::Relaxed) {
         used.store(true, Ordering::Relaxed);
         tracing::debug!(slot, "input: first activity on a host pad");
     }
-    pressed
+    (pressed, gesture_started)
 }
 
 /// Records host pad activity, last-input style, and first-use flag for either
-/// XInput or native PlayStation HID pads so `Pad` mode drops legacy KBM overlay
-/// equally for both.
+/// XInput, SDL, or native PlayStation HID pads so `Pad` mode drops legacy KBM
+/// overlay equally and `Auto` mode hides the stationary cursor on gesture start.
 fn observe_host_pad(
     slot: usize,
     pad: &PadState,
     last_input: LastInput,
     used: &std::sync::atomic::AtomicBool,
 ) {
-    if observe_host_pad_into(&ACTIVITY, slot, pad, now(), used) {
+    let (pressed, gesture_started) = observe_host_pad_into(&ACTIVITY, slot, pad, now(), used);
+    if gesture_started {
+        #[cfg(windows)]
+        mouse::on_controller_gesture();
+    }
+    if pressed {
         note_input(last_input);
+        mouse::note_pad_activity();
     }
 }
 
@@ -470,6 +513,10 @@ const _: () = assert!(size_of::<KeyState>() == 12 && size_of::<PadState>() == 28
 trait Source: Send {
     /// The pad in host slot `slot`, `None` when the slot is empty.
     fn pad(&mut self, slot: usize) -> Option<PadState>;
+    /// Steam Input families in the slots just read. XInput has no such metadata.
+    fn steam_pads(&self) -> [Option<playstation::Sony>; PADS] {
+        [None; PADS]
+    }
     /// Keys held down; none while the title's window lacks focus.
     fn keys(&mut self) -> Vec<KeyState>;
     /// What sets a pad's motor speeds on the host (slot; low frequency,
@@ -1174,9 +1221,13 @@ impl State {
     ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
+        #[cfg(windows)]
+        mouse::retake_after_release();
         if blocked {
             pads = pads.map(|p| p.map(|_| PadState::default()));
             keys.clear();
+        } else if !keys.is_empty() {
+            mouse::note_kbm_activity();
         }
         if !keys.is_empty() {
             note_input(LastInput::KeyboardMouse);
@@ -1254,15 +1305,165 @@ impl State {
     }
 }
 
-/// The host's input: pads from SDL when it starts, else from XInput; the
-/// keyboard either way.
+/// The host's input: pads from SDL when it starts, else from XInput, wrapped
+/// with PlayStation HID fallback unless `LARP_DUALSENSE=0`; the keyboard
+/// either way.
 fn host() -> Box<dyn Source> {
-    match sdl::start() {
+    let inner: Box<dyn Source> = match sdl::start() {
         Ok(sdl) => sdl,
         Err(why) => {
-            tracing::warn!("host pads: from XInput, which sees no DualShock 4 or DualSense: {why}");
+            let hid = playstation::mode() != playstation::Mode::Off;
+            if hid {
+                tracing::warn!("host pads: from XInput (PlayStation pads via native HID): {why}");
+            } else {
+                tracing::warn!("host pads: from XInput, which sees no DualShock 4 or DualSense: {why}");
+            }
             Box::new(host::Host::default())
         }
+    };
+    Box::new(PlayStationSource::new(inner))
+}
+
+/// Native PlayStation HID pad IDs currently assigned to each slot.
+static PS_SLOT_IDS: [AtomicU64; PADS] = [const { AtomicU64::new(u64::MAX) }; PADS];
+
+/// [`ps_route`], and a slot that changed hands starts with no activity.
+fn ps_slot(slot: usize, id: u64, ps_rumble: fn(u64, u16, u16)) {
+    if ps_route(slot, id, ps_rumble) {
+        ACTIVITY.gone(slot);
+    }
+}
+
+/// Routes `slot` to HID pad `id` (`u64::MAX`: to none) and stops the motors
+/// of the HID pad that leaves it, which the title's rumble for the slot no
+/// longer reaches. Whether the slot changed hands.
+fn ps_route(slot: usize, id: u64, ps_rumble: fn(u64, u16, u16)) -> bool {
+    let old = PS_SLOT_IDS[slot].swap(id, Ordering::Relaxed);
+    if old != id && old != u64::MAX {
+        ps_rumble(old, 0, 0);
+    }
+    old != id
+}
+
+struct PlayStationSource {
+    inner: Box<dyn Source>,
+    inner_pads: [Option<PadState>; PADS],
+    ps_cache: Vec<(u64, PadState)>,
+    /// Sets a HID pad's motor speeds ([`playstation::rumble`]): here, to stop
+    /// the pad that leaves a slot.
+    ps_rumble: fn(u64, u16, u16),
+}
+
+impl PlayStationSource {
+    fn new(inner: Box<dyn Source>) -> Self {
+        Self {
+            inner,
+            inner_pads: [None; PADS],
+            ps_cache: Vec::new(),
+            ps_rumble: playstation::rumble,
+        }
+    }
+
+    #[cfg(test)]
+    fn pad_with(
+        &mut self,
+        slot: usize,
+        mode: playstation::Mode,
+        read_ps: impl FnOnce(&mut Vec<(u64, PadState)>),
+        on_ps: impl FnMut(usize, &PadState),
+    ) -> Option<PadState> {
+        self.poll_with(slot, mode, |out, _| read_ps(out), on_ps)
+    }
+
+    fn poll_with(
+        &mut self,
+        slot: usize,
+        mode: playstation::Mode,
+        read_ps: impl FnOnce(&mut Vec<(u64, PadState)>, [Option<playstation::Sony>; PADS]),
+        mut on_ps: impl FnMut(usize, &PadState),
+    ) -> Option<PadState> {
+        let ps_rumble = self.ps_rumble;
+        if slot == 0 {
+            let inner = &mut self.inner;
+            self.inner_pads = playstation::read_xinput_slots(
+                |i| inner.pad(i),
+                // Called for every slot an inner pad reads, every poll. Only a
+                // takeover (the slot leaving a HID pad) releases anything: the
+                // HID pad's routing and motors go, and so does its activity
+                // window unless the inner pad's own sample is pressed. An inner
+                // pad that already held the slot keeps its window.
+                |i, inner_pad| {
+                    if ps_route(i, u64::MAX, ps_rumble) && !inner_pad.pressed() {
+                        ACTIVITY.gone(i);
+                    }
+                },
+            );
+            if mode == playstation::Mode::Off {
+                self.ps_cache.clear();
+            } else {
+                let steam = if mode == playstation::Mode::Auto {
+                    inner.steam_pads()
+                } else {
+                    [None; PADS]
+                };
+                read_ps(&mut self.ps_cache, steam);
+            }
+        }
+        // Inner pads (XInput or SDL) claim their slots first; any vacant slot
+        // is filled by PlayStation HID in slot order 0..PADS.
+        if let Some(pad) = self.inner_pads[slot] {
+            return Some(pad);
+        }
+        if let Some((ps_id, ps_pad)) = playstation::hid_for_slot(slot, &self.ps_cache, |i| {
+            PS_SLOT_IDS[i].load(Ordering::Relaxed)
+        }) {
+            ps_slot(slot, ps_id, ps_rumble);
+            on_ps(slot, &ps_pad);
+            return Some(ps_pad);
+        }
+        ps_slot(slot, u64::MAX, ps_rumble);
+        None
+    }
+
+    fn rumbler_with(
+        &self,
+        mut on_ps_rumble: impl FnMut(u64, u16, u16) + Send + 'static,
+    ) -> Rumbler {
+        let mut inner_rumble = self.inner.rumbler();
+        Box::new(move |slot, low, high| {
+            let ps_id = PS_SLOT_IDS[slot].load(Ordering::Relaxed);
+            if ps_id != u64::MAX {
+                on_ps_rumble(ps_id, low, high);
+                // A title rumble update can race a slot takeover after the first load.
+                // Re-stop the old owner if that update landed after the takeover stop.
+                if PS_SLOT_IDS[slot].load(Ordering::Relaxed) != ps_id {
+                    on_ps_rumble(ps_id, 0, 0);
+                }
+                return;
+            }
+            inner_rumble(slot, low, high);
+        })
+    }
+}
+
+impl Source for PlayStationSource {
+    fn pad(&mut self, slot: usize) -> Option<PadState> {
+        self.poll_with(
+            slot,
+            playstation::mode(),
+            playstation::pads_into,
+            |slot, ps_pad| {
+                observe_host_pad(slot, ps_pad, LastInput::PlayStationPad, &HOST_PAD_USED);
+            },
+        )
+    }
+
+    fn keys(&mut self) -> Vec<KeyState> {
+        self.inner.keys()
+    }
+
+    fn rumbler(&self) -> Rumbler {
+        self.rumbler_with(playstation::rumble)
     }
 }
 
@@ -1933,66 +2134,25 @@ mod host {
         BUTTONS.iter().filter(|(_, bit)| buttons & bit != 0).fold(0, |all, (host, _)| all | host)
     }
 
-    /// Native PlayStation HID pad IDs currently assigned to each slot.
-    static PS_SLOT_IDS: [AtomicU64; PADS] = [const { AtomicU64::new(u64::MAX) }; PADS];
-
-    fn ps_slot(slot: usize, id: u64) {
-        if PS_SLOT_IDS[slot].load(Ordering::Relaxed) != id {
-            ACTIVITY.gone(slot);
-            PS_SLOT_IDS[slot].store(id, Ordering::Relaxed);
+    fn xinput_state(slot: usize, packets: &mut Packets) -> Option<XINPUT_STATE> {
+        if CONNECTED[slot].load(Ordering::Relaxed) {
+            let mut state = XINPUT_STATE::default();
+            let asked = Instant::now();
+            // SAFETY: room for the state.
+            let failed = unsafe { XInputGetState(slot as u32, &mut state) } != 0;
+            stats::get_state(asked.elapsed(), !failed);
+            if !failed {
+                return Some(state);
+            }
+            CONNECTED[slot].store(false, Ordering::Relaxed);
+            packets.gone(slot);
         }
+        None
     }
 
     #[derive(Default)]
     pub(super) struct Host {
         packets: Packets,
-        ps_cache: Vec<(u64, PadState)>,
-        ps_assigned: [Option<u64>; PADS],
-        slot_cache: [Option<PadState>; PADS],
-    }
-
-    impl Host {
-        fn refresh_slots(&mut self) {
-            let mut xinput: [Option<PadState>; PADS] = [None; PADS];
-            for (slot, xinput_slot) in xinput.iter_mut().enumerate() {
-                if CONNECTED[slot].load(Ordering::Relaxed) {
-                    let mut state = XINPUT_STATE::default();
-                    let asked = Instant::now();
-                    // SAFETY: room for the state.
-                    let failed = unsafe { XInputGetState(slot as u32, &mut state) } != 0;
-                    stats::get_state(asked.elapsed(), !failed);
-                    if !failed {
-                        let down = u32::from(state.Gamepad.wButtons)
-                            | (u32::from(state.Gamepad.bLeftTrigger >= TRIGGER_DOWN) << 16)
-                            | (u32::from(state.Gamepad.bRightTrigger >= TRIGGER_DOWN) << 17);
-                        let pad = convert(&state.Gamepad);
-                        self.packets.read(slot, state.dwPacketNumber, down, &pad);
-                        *xinput_slot = Some(pad);
-                        continue;
-                    }
-                    CONNECTED[slot].store(false, Ordering::Relaxed);
-                    self.packets.gone(slot);
-                }
-            }
-
-            let mode = super::playstation::mode();
-            let resolved = super::playstation::slots(mode, xinput, &mut self.ps_assigned, || {
-                super::playstation::pads_into(&mut self.ps_cache);
-                self.ps_cache.clone()
-            });
-
-            for slot in 0..PADS {
-                if xinput[slot].is_some() {
-                    ps_slot(slot, u64::MAX);
-                } else if let (Some(ps_id), Some(ps_pad)) = (self.ps_assigned[slot], resolved[slot]) {
-                    ps_slot(slot, ps_id);
-                    observe_host_pad(slot, &ps_pad, LastInput::PlayStationPad, &HOST_PAD_USED);
-                } else {
-                    ps_slot(slot, u64::MAX);
-                }
-            }
-            self.slot_cache = resolved;
-        }
     }
 
     impl Source for Host {
@@ -2010,10 +2170,13 @@ mod host {
                     }
                 });
             });
-            if slot == 0 {
-                self.refresh_slots();
-            }
-            self.slot_cache[slot]
+            let state = xinput_state(slot, &mut self.packets)?;
+            let down = u32::from(state.Gamepad.wButtons)
+                | (u32::from(state.Gamepad.bLeftTrigger >= TRIGGER_DOWN) << 16)
+                | (u32::from(state.Gamepad.bRightTrigger >= TRIGGER_DOWN) << 17);
+            let pad = convert(&state.Gamepad);
+            self.packets.read(slot, state.dwPacketNumber, down, &pad);
+            Some(pad)
         }
 
         fn keys(&mut self) -> Vec<KeyState> {
@@ -2022,11 +2185,6 @@ mod host {
 
         fn rumbler(&self) -> Rumbler {
             Box::new(|slot, low, high| {
-                let ps_id = PS_SLOT_IDS[slot].load(Ordering::Relaxed);
-                if ps_id != u64::MAX {
-                    super::playstation::rumble(ps_id, low, high);
-                    return;
-                }
                 let speeds = XINPUT_VIBRATION {
                     wLeftMotorSpeed: low,
                     wRightMotorSpeed: high,
@@ -2087,38 +2245,12 @@ mod host {
             let activity = PadActivity::new();
             let used = std::sync::atomic::AtomicBool::new(false);
             let idle = PadState::default();
-            assert!(!observe_host_pad_into(&activity, 0, &idle, 1_000, &used));
+            assert_eq!(observe_host_pad_into(&activity, 0, &idle, 1_000, &used), (false, false));
             assert!(!used.load(Ordering::Relaxed));
 
             let active = PadState { buttons: A, ..Default::default() };
-            assert!(observe_host_pad_into(&activity, 0, &active, 2_000, &used));
+            assert_eq!(observe_host_pad_into(&activity, 0, &active, 2_000, &used), (true, true));
             assert!(used.load(Ordering::Relaxed));
-        }
-
-        #[test]
-        fn sony_auto_deduplicates_virtual_xinput_and_both_keeps_mixed_pads() {
-            let xinput_pad = PadState { buttons: A, ..Default::default() };
-            let hid_pad = PadState { buttons: B, ..Default::default() };
-            let xinput = [Some(xinput_pad), None, None, None];
-
-            let mut assigned = [None; PADS];
-            let auto_resolved = super::playstation::slots(
-                super::playstation::Mode::Auto,
-                xinput,
-                &mut assigned,
-                || vec![(42, hid_pad)],
-            );
-            assert_eq!(auto_resolved, [Some(xinput_pad), None, None, None]);
-            assert_eq!(assigned, [None; PADS]);
-
-            let both_resolved = super::playstation::slots(
-                super::playstation::Mode::Both,
-                xinput,
-                &mut assigned,
-                || vec![(42, hid_pad)],
-            );
-            assert_eq!(both_resolved, [Some(xinput_pad), Some(hid_pad), None, None]);
-            assert_eq!(assigned, [None, Some(42), None, None]);
         }
     }
 
@@ -2216,5 +2348,287 @@ mod menu_share {
             return 0;
         }
         MENU_BUTTONS
+    }
+}
+
+#[cfg(test)]
+mod playstation_source_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    #[cfg(windows)]
+    use std::sync::Barrier;
+
+    struct FakeSource {
+        pads: Arc<Mutex<[Option<PadState>; PADS]>>,
+        rumbles: Arc<Mutex<Vec<(usize, u16, u16)>>>,
+        steam: Arc<Mutex<[Option<playstation::Sony>; PADS]>>,
+    }
+
+    impl Source for FakeSource {
+        fn pad(&mut self, slot: usize) -> Option<PadState> {
+            let pad = self.pads.lock().unwrap()[slot]?;
+            ACTIVITY.observe(slot, &pad, now());
+            Some(pad)
+        }
+
+        fn steam_pads(&self) -> [Option<playstation::Sony>; PADS] {
+            *self.steam.lock().unwrap()
+        }
+
+        fn keys(&mut self) -> Vec<KeyState> {
+            Vec::new()
+        }
+
+        fn rumbler(&self) -> Rumbler {
+            let rumbles = self.rumbles.clone();
+            Box::new(move |slot, low, high| {
+                rumbles.lock().unwrap().push((slot, low, high));
+            })
+        }
+    }
+
+    static PS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn playstation_source_routes_hid_beside_inner_and_releases_on_takeover() {
+        let _guard = PS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for slot in 0..PADS {
+            PS_SLOT_IDS[slot].store(u64::MAX, Ordering::Relaxed);
+        }
+        let inner_pads = Arc::new(Mutex::new([None; PADS]));
+        let inner_rumbles = Arc::new(Mutex::new(Vec::new()));
+        let inner_steam = Arc::new(Mutex::new([None; PADS]));
+        let ps_rumbles = Arc::new(Mutex::new(Vec::new()));
+        let mut src = PlayStationSource::new(Box::new(FakeSource {
+            pads: inner_pads.clone(),
+            rumbles: inner_rumbles.clone(),
+            steam: inner_steam.clone(),
+        }));
+        let mut rumbler = {
+            let ps_rumbles = ps_rumbles.clone();
+            src.rumbler_with(move |id, low, high| {
+                ps_rumbles.lock().unwrap().push((id, low, high));
+            })
+        };
+
+        let ds = PadState { buttons: A, ..Default::default() };
+        let xb = PadState { buttons: B, ..Default::default() };
+
+        assert_eq!(
+            src.pad_with(
+                0,
+                playstation::Mode::Auto,
+                |out| {
+                    out.clear();
+                    out.push((42, ds));
+                },
+                |_, _| {}
+            ),
+            Some(ds)
+        );
+        assert_eq!(PS_SLOT_IDS[0].load(Ordering::Relaxed), 42);
+        rumbler(0, 0x1111, 0x2222);
+        assert_eq!(*ps_rumbles.lock().unwrap(), vec![(42, 0x1111, 0x2222)]);
+        assert!(inner_rumbles.lock().unwrap().is_empty());
+
+        inner_pads.lock().unwrap()[0] = Some(xb);
+        assert_eq!(
+            src.pad_with(
+                0,
+                playstation::Mode::Auto,
+                |out| {
+                    out.clear();
+                    out.push((42, ds));
+                },
+                |_, _| {}
+            ),
+            Some(xb)
+        );
+        assert_eq!(PS_SLOT_IDS[0].load(Ordering::Relaxed), u64::MAX);
+        assert_eq!(
+            src.pad_with(
+                1,
+                playstation::Mode::Auto,
+                |_| panic!("not polled on slot 1"),
+                |_, _| {}
+            ),
+            Some(ds)
+        );
+        assert_eq!(PS_SLOT_IDS[1].load(Ordering::Relaxed), 42);
+        rumbler(0, 0x3333, 0x4444);
+        assert_eq!(*inner_rumbles.lock().unwrap(), vec![(0, 0x3333, 0x4444)]);
+        rumbler(1, 0x5555, 0x6666);
+        assert_eq!(
+            *ps_rumbles.lock().unwrap(),
+            vec![(42, 0x1111, 0x2222), (42, 0x5555, 0x6666)]
+        );
+
+        assert_eq!(
+            src.pad_with(
+                0,
+                playstation::Mode::Off,
+                |_| panic!("Mode::Off must not poll HID"),
+                |_, _| {}
+            ),
+            Some(xb)
+        );
+        assert_eq!(
+            src.pad_with(
+                1,
+                playstation::Mode::Off,
+                |_| panic!("Mode::Off must not poll HID"),
+                |_, _| {}
+            ),
+            None
+        );
+        assert_eq!(PS_SLOT_IDS[1].load(Ordering::Relaxed), u64::MAX);
+    }
+
+    #[test]
+    fn a_takeover_keeps_the_inner_pads_activity_and_stops_hid_rumble() {
+        let _guard = PS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let reset = || {
+            for slot in 0..PADS {
+                PS_SLOT_IDS[slot].store(u64::MAX, Ordering::Relaxed);
+                ACTIVITY.gone(slot);
+            }
+        };
+        reset();
+        thread_local! {
+            static SENT: std::cell::RefCell<Vec<(u64, u16, u16)>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let inner_pads = Arc::new(Mutex::new([None; PADS]));
+        let mut src = PlayStationSource::new(Box::new(FakeSource {
+            pads: inner_pads.clone(),
+            rumbles: Arc::new(Mutex::new(Vec::new())),
+            steam: Arc::new(Mutex::new([None; PADS])),
+        }));
+        src.ps_rumble = |id, low, high| SENT.with_borrow_mut(|sent| sent.push((id, low, high)));
+        let ds = PadState { buttons: A, ..Default::default() };
+        let ds4 = PadState { buttons: X, ..Default::default() };
+        let xb = PadState { buttons: B, ..Default::default() };
+        let mut poll = |hid: &[(u64, PadState)]| -> [Option<PadState>; PADS] {
+            std::array::from_fn(|slot| {
+                src.pad_with(
+                    slot,
+                    playstation::Mode::Auto,
+                    |out| {
+                        out.clear();
+                        out.extend_from_slice(hid);
+                    },
+                    |_, _| {},
+                )
+            })
+        };
+
+        assert_eq!(poll(&[(42, ds), (43, ds4)])[..3], [Some(ds), Some(ds4), None]);
+        assert!(SENT.take().is_empty());
+
+        inner_pads.lock().unwrap()[0] = Some(xb);
+        assert_eq!(poll(&[(42, ds), (43, ds4)])[..3], [Some(xb), Some(ds4), Some(ds)]);
+        assert_eq!(SENT.take(), [(42, 0, 0)]);
+        assert_ne!(ACTIVITY.0[0].load(Ordering::Relaxed), 0);
+        reset();
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn rumble_update_in_flight_cannot_restart_a_released_hid_pad() {
+        let _guard = PS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for slot in 0..PADS {
+            PS_SLOT_IDS[slot].store(u64::MAX, Ordering::Relaxed);
+        }
+        const ID: u64 = 42;
+        PS_SLOT_IDS[0].store(ID, Ordering::Relaxed);
+        let entered = Arc::new(Barrier::new(2));
+        let resume = Arc::new(Barrier::new(2));
+        let src = PlayStationSource::new(Box::new(FakeSource {
+            pads: Arc::new(Mutex::new([None; PADS])),
+            rumbles: Arc::new(Mutex::new(Vec::new())),
+            steam: Arc::new(Mutex::new([None; PADS])),
+        }));
+        let callback_entered = entered.clone();
+        let callback_resume = resume.clone();
+        let updates = Arc::new(Mutex::new(Vec::new()));
+        let callback_updates = updates.clone();
+        let mut rumbler = src.rumbler_with(move |id, low, high| {
+            if low != 0 || high != 0 {
+                callback_entered.wait();
+                callback_resume.wait();
+            }
+            callback_updates.lock().unwrap().push((id, low, high));
+        });
+
+        let update = std::thread::spawn(move || rumbler(0, 0x1111, 0x2222));
+        entered.wait();
+        ps_slot(0, u64::MAX, |_, _, _| {});
+        resume.wait();
+        update.join().expect("the in-flight rumble update");
+        for slot in 0..PADS {
+            PS_SLOT_IDS[slot].store(u64::MAX, Ordering::Relaxed);
+        }
+        assert_eq!(*updates.lock().unwrap(), vec![(ID, 0x1111, 0x2222), (ID, 0, 0)]);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_steam_mapped_pad_replaces_its_hid_twin_and_gives_it_back_on_detach() {
+        let _guard = PS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let reset = || {
+            for slot in 0..PADS {
+                PS_SLOT_IDS[slot].store(u64::MAX, Ordering::Relaxed);
+                ACTIVITY.gone(slot);
+            }
+        };
+        reset();
+        let inner_pads = Arc::new(Mutex::new([None; PADS]));
+        let inner_steam = Arc::new(Mutex::new([None; PADS]));
+        let inner_rumbles = Arc::new(Mutex::new(Vec::new()));
+        let ps_rumbles = Arc::new(Mutex::new(Vec::new()));
+        let mut src = PlayStationSource::new(Box::new(FakeSource {
+            pads: inner_pads.clone(),
+            rumbles: inner_rumbles.clone(),
+            steam: inner_steam.clone(),
+        }));
+        let mut rumbler = {
+            let ps_rumbles = ps_rumbles.clone();
+            src.rumbler_with(move |id, low, high| ps_rumbles.lock().unwrap().push((id, low, high)))
+        };
+        let ds = PadState { buttons: A, ..Default::default() };
+        let xb = PadState { buttons: B, ..Default::default() };
+        let hid = |out: &mut Vec<(u64, PadState)>, steam: [Option<playstation::Sony>; PADS]| {
+            *out = playstation::test_states(&[(42, playstation::Sony::DualSense, ds)], &steam);
+        };
+        let mut poll = || -> [Option<PadState>; PADS] {
+            std::array::from_fn(|slot| src.poll_with(slot, playstation::Mode::Auto, hid, |_, _| {}))
+        };
+        let owners = || PS_SLOT_IDS.each_ref().map(|id| id.load(Ordering::Relaxed));
+        const NONE: u64 = u64::MAX;
+
+        assert_eq!(poll(), [Some(ds), None, None, None]);
+        assert_eq!(owners(), [42, NONE, NONE, NONE]);
+        rumbler(0, 0x1111, 0x2222);
+        assert_eq!(*ps_rumbles.lock().unwrap(), [(42, 0x1111, 0x2222)]);
+
+        inner_pads.lock().unwrap()[0] = Some(ds);
+        inner_steam.lock().unwrap()[0] = Some(playstation::Sony::DualSense);
+        assert_eq!(poll(), [Some(ds), None, None, None]);
+        assert_eq!(owners(), [NONE; PADS]);
+        rumbler(0, 0x3333, 0x4444);
+        assert_eq!(*inner_rumbles.lock().unwrap(), [(0, 0x3333, 0x4444)]);
+        assert_eq!(ps_rumbles.lock().unwrap().len(), 1);
+
+        inner_pads.lock().unwrap()[0] = None;
+        inner_steam.lock().unwrap()[0] = None;
+        assert_eq!(poll(), [Some(ds), None, None, None]);
+        assert_eq!(owners(), [42, NONE, NONE, NONE]);
+        rumbler(0, 0x5555, 0x6666);
+        assert_eq!(ps_rumbles.lock().unwrap().last(), Some(&(42, 0x5555, 0x6666)));
+
+        inner_pads.lock().unwrap()[0] = Some(xb);
+        assert_eq!(poll(), [Some(xb), Some(ds), None, None]);
+        assert_eq!(owners(), [NONE, 42, NONE, NONE]);
+        reset();
     }
 }
