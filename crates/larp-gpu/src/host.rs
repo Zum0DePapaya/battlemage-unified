@@ -92,16 +92,75 @@ pub(crate) fn host_device_id() -> u32 {
 }
 
 /// Whether `(vendor, device_id)` is an Intel Arc Alchemist (Xe-HPG / DG2, `0x56xx`) GPU.
-/// Battlemage (Xe2-HPG, `0xe2xx`) returns `false` and keeps all `#2246` safeguards intact.
-fn is_xe_hpg_device(vendor: u32, device_id: u32) -> bool {
+/// Strictly discrete Alchemist (`0x56xx`) ONLY — never matches Meteor Lake UMA (`0x7dxx`)
+/// or Battlemage (Xe2-HPG, `0xe2xx`), which keep all `#2246` safeguards intact.
+pub(crate) fn is_xe_hpg_device(vendor: u32, device_id: u32) -> bool {
     vendor == INTEL && (device_id & 0xff00) == 0x5600
 }
 
-/// Whether the host is an Intel Arc Alchemist (Xe-HPG, `0x56xx`) GPU under native Windows.
-/// Always `false` on Battlemage (Xe2, `0xe2xx`), NVIDIA, AMD, and Wine/Proton.
+/// Whether `(vendor, device_id)` is an Intel Meteor Lake / Arrow Lake Xe-LPG UMA (`0x7dxx`) iGPU.
+/// Kept strictly separate from discrete Alchemist [`is_xe_hpg_device`] (`0x56xx`).
+pub(crate) fn is_xe_lpg_uma_device(vendor: u32, device_id: u32) -> bool {
+    vendor == INTEL && (device_id & 0xff00) == 0x7d00
+}
+
+/// Whether the host is a discrete Intel Arc Alchemist (Xe-HPG, `0x56xx`) GPU under native Windows.
+/// Always `false` on Meteor Lake UMA (`0x7dxx`), Battlemage (Xe2, `0xe2xx`), NVIDIA, AMD, and Wine/Proton.
 #[allow(dead_code)]
 pub(crate) fn is_intel_xe_hpg() -> bool {
     is_intel() && is_xe_hpg_device(host_vendor(), host_device_id())
+}
+
+/// Whether the host is an Intel Meteor Lake / Arrow Lake Xe-LPG UMA (`0x7dxx`) iGPU under native Windows.
+pub(crate) fn is_intel_xe_lpg_uma() -> bool {
+    is_intel() && is_xe_lpg_uma_device(host_vendor(), host_device_id())
+}
+
+/// Outcome of disabling D3D12 runtime background shader work on native Windows Intel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BackgroundProcessingOutcome {
+    DisabledBackgroundWork,
+    DisabledProfilingFallback { first_hr: i32 },
+    Unsupported,
+    Failed { first_hr: i32, fallback_hr: Option<i32> },
+}
+
+impl BackgroundProcessingOutcome {
+    fn label(self) -> &'static str {
+        match self {
+            Self::DisabledBackgroundWork => "DISABLE_BACKGROUND_WORK",
+            Self::DisabledProfilingFallback { .. } => "DISABLE_PROFILING_BY_SYSTEM",
+            Self::Unsupported => "unsupported",
+            Self::Failed { .. } => "failed",
+        }
+    }
+}
+
+/// Tries `DISABLE_BACKGROUND_WORK` first; if rejected (e.g. `E_ACCESSDENIED` when
+/// Windows Developer Mode is off), falls back cleanly to `DISABLE_PROFILING_BY_SYSTEM`.
+fn disable_background_processing_with<F>(mut set_mode: F) -> BackgroundProcessingOutcome
+where
+    F: FnMut(D3D12_BACKGROUND_PROCESSING_MODE) -> windows::core::Result<()>,
+{
+    match set_mode(D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK) {
+        Ok(()) => BackgroundProcessingOutcome::DisabledBackgroundWork,
+        Err(first) => {
+            let first_hr = first.code().0;
+            match set_mode(D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_PROFILING_BY_SYSTEM) {
+                Ok(()) => BackgroundProcessingOutcome::DisabledProfilingFallback { first_hr },
+                Err(fallback) => BackgroundProcessingOutcome::Failed {
+                    first_hr,
+                    fallback_hr: Some(fallback.code().0),
+                },
+            }
+        }
+    }
+}
+
+/// Whether a discrete native Windows Intel Arc adapter appears to lack Resizable BAR
+/// (`GPUUploadHeapSupported == FALSE`). Always `false` on UMA, pre-init, or non-Intel hosts.
+fn intel_discrete_lacks_rebar(is_intel: bool, uma: Option<bool>, gpu_upload_supported: bool) -> bool {
+    is_intel && uma == Some(false) && !gpu_upload_supported
 }
 
 /// Whether the host is a native Windows Intel GPU lacking hardware
@@ -3757,16 +3816,93 @@ fn require_shader_caps(device: &ID3D12Device) {
 fn intel_xe_hpg_is_isolated_from_battlemage_xe2() {
     for alchemist in [0x56a0u32, 0x56a1, 0x56a2, 0x56a5, 0x5690] {
         assert!(is_xe_hpg_device(INTEL, alchemist), "{alchemist:#06x} should be Xe-HPG");
+        assert!(!is_xe_lpg_uma_device(INTEL, alchemist), "{alchemist:#06x} must NOT be Xe-LPG UMA");
+    }
+    for meteor_lake in [0x7d40u32, 0x7d45, 0x7d55, 0x7dd5] {
+        assert!(!is_xe_hpg_device(INTEL, meteor_lake), "{meteor_lake:#06x} (MTL UMA) must NOT be Xe-HPG");
+        assert!(is_xe_lpg_uma_device(INTEL, meteor_lake), "{meteor_lake:#06x} should be Xe-LPG UMA");
     }
     for battlemage in [0xe20bu32, 0xe20c, 0xe212] {
         assert!(!is_xe_hpg_device(INTEL, battlemage), "{battlemage:#06x} (Xe2) must NOT be Xe-HPG");
+        assert!(!is_xe_lpg_uma_device(INTEL, battlemage), "{battlemage:#06x} must NOT be Xe-LPG UMA");
+    }
+    for other_uma in [0x64a0u32, 0xb080] {
+        assert!(!is_xe_hpg_device(INTEL, other_uma), "{other_uma:#06x} UMA must NOT be Xe-HPG");
+        assert!(!is_xe_lpg_uma_device(INTEL, other_uma), "{other_uma:#06x} must NOT be Xe-LPG UMA");
     }
     assert!(!is_xe_hpg_device(0x10de, 0x56a0), "non-Intel vendor must NOT be Xe-HPG");
     assert!(!is_xe_hpg_device(0x1002, 0x56a0), "AMD vendor must NOT be Xe-HPG");
+    assert!(!is_xe_lpg_uma_device(0x10de, 0x7d55), "non-Intel vendor must NOT be Xe-LPG UMA");
     assert!(is_intel_alchemist_for(true, true));
     assert!(!is_intel_alchemist_for(true, false));
     assert!(!is_intel_alchemist_for(false, true));
     assert!(!is_intel_alchemist_for(false, false));
+}
+
+#[cfg(test)]
+#[test]
+fn background_processing_mode_falls_back_cleanly_on_access_denied() {
+    use windows::Win32::Foundation::{E_ACCESSDENIED, E_FAIL};
+
+    // 1. Primary succeeds -> stops after 1 call without invoking fallback.
+    let mut seen = Vec::new();
+    let ok = disable_background_processing_with(|mode| {
+        seen.push(mode);
+        Ok(())
+    });
+    assert_eq!(ok, BackgroundProcessingOutcome::DisabledBackgroundWork);
+    assert_eq!(ok.label(), "DISABLE_BACKGROUND_WORK");
+    assert_eq!(seen, vec![D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK]);
+
+    // 2. Primary fails with E_ACCESSDENIED (Dev Mode OFF) -> falls back to DISABLE_PROFILING_BY_SYSTEM.
+    let mut seen = Vec::new();
+    let fallback = disable_background_processing_with(|mode| {
+        seen.push(mode);
+        if mode == D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK {
+            Err(windows::core::Error::from(E_ACCESSDENIED))
+        } else {
+            Ok(())
+        }
+    });
+    assert_eq!(
+        fallback,
+        BackgroundProcessingOutcome::DisabledProfilingFallback { first_hr: E_ACCESSDENIED.0 }
+    );
+    assert_eq!(fallback.label(), "DISABLE_PROFILING_BY_SYSTEM");
+    assert_eq!(
+        seen,
+        vec![
+            D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK,
+            D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_PROFILING_BY_SYSTEM,
+        ]
+    );
+
+    // 3. Both fail -> reports honest Failed outcome with both HRESULTs.
+    let both_fail = disable_background_processing_with(|mode| {
+        if mode == D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK {
+            Err(windows::core::Error::from(E_ACCESSDENIED))
+        } else {
+            Err(windows::core::Error::from(E_FAIL))
+        }
+    });
+    assert_eq!(
+        both_fail,
+        BackgroundProcessingOutcome::Failed {
+            first_hr: E_ACCESSDENIED.0,
+            fallback_hr: Some(E_FAIL.0),
+        }
+    );
+    assert_eq!(both_fail.label(), "failed");
+}
+
+#[cfg(test)]
+#[test]
+fn rebar_off_warning_only_fires_for_confirmed_discrete_intel() {
+    assert!(intel_discrete_lacks_rebar(true, Some(false), false));
+    assert!(!intel_discrete_lacks_rebar(true, Some(false), true));
+    assert!(!intel_discrete_lacks_rebar(true, Some(true), false));
+    assert!(!intel_discrete_lacks_rebar(true, None, false));
+    assert!(!intel_discrete_lacks_rebar(false, Some(false), false));
 }
 
 #[cfg(test)]
@@ -4277,6 +4413,19 @@ fn create() -> windows::core::Result<Host> {
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
+        // Resolve adapter identity and UMA status BEFORE querying queue-type or
+        // copy-engine defaults so neither path latches a pre-init fallback.
+        let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+            .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
+            .ok();
+        // The vendor of the adapter the device is on, by the device's own LUID: the same
+        // on every path `create_host_device` makes it by (an adapter it picked, or the
+        // default one when none was picked). Where that cannot be asked, what the pick
+        // stored stays.
+        let adapter_desc = adapter.as_ref().and_then(|a| crate::adapter_ids::desc(a).ok());
+        let (desc_vendor, desc_device) = adapter_desc.as_ref().map_or((0, 0), |d| (d.VendorId, d.DeviceId));
+        record_host_device(desc_vendor, desc_device);
+        let _ = resolve_uma(&device);
         // With Streamline's frame generation the direct queue is made through
         // its device proxy (the native queue behind it is ours to submit on).
         let queue: ID3D12CommandQueue = match crate::slfg::device_made(&device) {
@@ -4298,24 +4447,12 @@ fn create() -> windows::core::Result<Host> {
         })?;
         let copy_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let early_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
-        // Resolve UMA before querying copy-engine defaults or building optional queues.
-        let _ = resolve_uma(&device);
         let back_queue = crate::perf_flags::copy_engine_back()
             .then(|| crate::copyengine::queue_made(&device))
             .flatten();
         let tiles_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let event = CreateEventW(None, false, false, None)?;
         let rtv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
-        let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
-            .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
-            .ok();
-        // The vendor of the adapter the device is on, by the device's own LUID: the same
-        // on every path `create_host_device` makes it by (an adapter it picked, or the
-        // default one when none was picked). Where that cannot be asked, what the pick
-        // stored stays.
-        let adapter_desc = adapter.as_ref().and_then(|a| crate::adapter_ids::desc(a).ok());
-        let (desc_vendor, desc_device) = adapter_desc.as_ref().map_or((0, 0), |d| (d.VendorId, d.DeviceId));
-        record_host_device(desc_vendor, desc_device);
         let vendor = host_vendor();
         let device_id = host_device_id();
         // Before the translator is asked for anything (`no_live_quads_key` below, the
@@ -4390,23 +4527,73 @@ fn create() -> windows::core::Result<Host> {
             "host device: adapter vendor"
         );
         if is_intel() {
-            let background_work_disabled = if let Ok(dev6) = device.cast::<ID3D12Device6>() {
-                dev6.SetBackgroundProcessingMode(
-                    D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK,
-                    D3D12_MEASUREMENTS_ACTION_KEEP_ALL,
-                    None,
-                    None,
+            let bg_outcome = if let Ok(dev6) = device.cast::<ID3D12Device6>() {
+                disable_background_processing_with(|mode| {
+                    dev6.SetBackgroundProcessingMode(
+                        mode,
+                        D3D12_MEASUREMENTS_ACTION_KEEP_ALL,
+                        None,
+                        None,
+                    )
+                })
+            } else {
+                BackgroundProcessingOutcome::Unsupported
+            };
+            static BG_LOGGED: std::sync::Once = std::sync::Once::new();
+            BG_LOGGED.call_once(|| match bg_outcome {
+                BackgroundProcessingOutcome::DisabledBackgroundWork => {
+                    tracing::info!(
+                        mode = bg_outcome.label(),
+                        "host device: D3D12 runtime background shader work disabled"
+                    );
+                }
+                BackgroundProcessingOutcome::DisabledProfilingFallback { first_hr } => {
+                    tracing::info!(
+                        mode = bg_outcome.label(),
+                        first_hr = format_args!("{first_hr:#010x}"),
+                        "host device: DISABLE_BACKGROUND_WORK rejected (Windows Developer Mode off); fell back to DISABLE_PROFILING_BY_SYSTEM"
+                    );
+                }
+                BackgroundProcessingOutcome::Unsupported => {
+                    tracing::warn!(
+                        "host device: ID3D12Device6 unavailable; D3D12 background shader work left enabled"
+                    );
+                }
+                BackgroundProcessingOutcome::Failed { first_hr, fallback_hr } => {
+                    tracing::warn!(
+                        first_hr = format_args!("{first_hr:#010x}"),
+                        fallback_hr = ?fallback_hr.map(|hr| format!("{hr:#010x}")),
+                        "host device: SetBackgroundProcessingMode failed; D3D12 background shader work left enabled"
+                    );
+                }
+            });
+            let mut o16 = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
+            let gpu_upload_supported = device
+                .CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS16,
+                    (&raw mut o16).cast(),
+                    size_of_val(&o16) as u32,
                 )
                 .is_ok()
-            } else {
-                false
-            };
+                && o16.GPUUploadHeapSupported.as_bool();
+            if intel_discrete_lacks_rebar(true, uma_known(), gpu_upload_supported) {
+                static REBAR_WARNED: std::sync::Once = std::sync::Once::new();
+                REBAR_WARNED.call_once(|| {
+                    tracing::warn!(
+                        vendor = format_args!("{vendor:#06x}"),
+                        device = format_args!("{device_id:#06x}"),
+                        "host device: discrete Intel Arc GPU without D3D12 GPU_UPLOAD heaps — Resizable BAR (ReBAR) \
+                         appears to be OFF (or Windows is older than 11 24H2); enable Above 4G Decoding and Resizable \
+                         BAR in BIOS for Intel Arc stability and performance"
+                    );
+                });
+            }
             tracing::info!(
                 intel_forms = larp_shader::emit::intel_forms(),
-                background_work_disabled,
+                background_mode = bg_outcome.label(),
+                rebar_gpu_upload = gpu_upload_supported,
                 "host device: Intel GPU on Windows detected (Intel Arc workarounds active: LARP_NO_LIVE_QUADS \
-                 default, no-op blend on targets with write mask 0, the translator's Intel forms, background \
-                 shader work disabled; NVIDIA and AMD unaffected)"
+                 default, no-op blend on targets with write mask 0, the translator's Intel forms; NVIDIA and AMD unaffected)"
             );
         }
         let is_amd = adapter_desc.as_ref().is_some_and(desc_amd);

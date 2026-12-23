@@ -176,11 +176,11 @@ const NARROW_SEARCH: u32 = 2;
 const ASIDE_OFF: u32 = 4;
 const ASIDE_ON: u32 = 8;
 
-fn aside_flag_for(mode: AsideMode, small: bool) -> u32 {
+fn aside_flag_for(mode: AsideMode, small: bool, uma: bool) -> u32 {
     match mode {
         AsideMode::Off => ASIDE_OFF,
         AsideMode::On => ASIDE_ON,
-        AsideMode::Auto => if small { 0 } else { ASIDE_OFF },
+        AsideMode::Auto => if small && !uma { 0 } else { ASIDE_OFF },
     }
 }
 
@@ -197,7 +197,8 @@ static ALLOCATOR: OnceLock<Option<Allocator>> = OnceLock::new();
 fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
     ALLOCATOR
         .get_or_init(|| {
-            let small = crate::cardmem::small_card_for(host.adapter_memory());
+            let small = crate::cardmem::small_card_for_host(host);
+            let uma = crate::cardmem::is_uma_adapter(host);
             let block = resolve_block_bytes(small, std::env::var_os("LARP_TEX_BLOCK_MB").as_deref());
             // SAFETY: plain queries and object creation; the allocator
             // holds the device and the adapter it is given.
@@ -206,10 +207,10 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
                         .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
                     let mut allocator = std::ptr::null_mut();
-                    // Keep INFO_CACHE everywhere; keep NARROW_SEARCH on >= 10 GiB (B580 untouched)
+                    // Keep INFO_CACHE everywhere; keep NARROW_SEARCH on > 10 GiB (B580 untouched)
                     // and disable it on small_card() so tight 4 MiB packing searches exhaustively.
                     let aside_mode = parse_aside_mode(std::env::var_os("LARP_ASIDE").as_deref());
-                    let aside_flag = aside_flag_for(aside_mode, small);
+                    let aside_flag = aside_flag_for(aside_mode, small, uma);
                     let flags = (if small { INFO_CACHE } else { INFO_CACHE | NARROW_SEARCH }) | aside_flag;
                     larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block, flags, &mut allocator).ok()?;
                     Ok(Allocator(allocator))
@@ -278,7 +279,7 @@ pub(crate) fn texture(
     let may_grow = crate::cardmem::may_grow(block_bytes());
     let grow = if may_grow {
         1
-    } else if crate::cardmem::small_card_for(host.adapter_memory()) && has_aside() {
+    } else if crate::cardmem::small_card_for_host(host) && has_aside() {
         2
     } else {
         0
@@ -592,13 +593,20 @@ mod tests {
     }
 
     #[test]
-    fn aside_flag_disables_auto_on_large_cards_and_honors_explicit_overrides() {
-        assert_eq!(aside_flag_for(AsideMode::Auto, false), ASIDE_OFF);
-        assert_eq!(aside_flag_for(AsideMode::Auto, true), 0);
-        assert_eq!(aside_flag_for(AsideMode::On, false), ASIDE_ON);
-        assert_eq!(aside_flag_for(AsideMode::On, true), ASIDE_ON);
-        assert_eq!(aside_flag_for(AsideMode::Off, false), ASIDE_OFF);
-        assert_eq!(aside_flag_for(AsideMode::Off, true), ASIDE_OFF);
+    fn aside_flag_disables_auto_on_large_cards_and_uma_and_honors_explicit_overrides() {
+        // Discrete: Auto enables aside probe only on small cards, off on large cards.
+        assert_eq!(aside_flag_for(AsideMode::Auto, false, false), ASIDE_OFF);
+        assert_eq!(aside_flag_for(AsideMode::Auto, true, false), 0);
+        // UMA (e.g. Intel 155H / 130V / B390): Auto always defaults to ASIDE_OFF.
+        assert_eq!(aside_flag_for(AsideMode::Auto, false, true), ASIDE_OFF);
+        assert_eq!(aside_flag_for(AsideMode::Auto, true, true), ASIDE_OFF);
+        // Explicit overrides win everywhere.
+        for uma in [false, true] {
+            assert_eq!(aside_flag_for(AsideMode::On, false, uma), ASIDE_ON);
+            assert_eq!(aside_flag_for(AsideMode::On, true, uma), ASIDE_ON);
+            assert_eq!(aside_flag_for(AsideMode::Off, false, uma), ASIDE_OFF);
+            assert_eq!(aside_flag_for(AsideMode::Off, true, uma), ASIDE_OFF);
+        }
     }
 
     #[test]

@@ -512,6 +512,7 @@ pub(crate) fn keep_command_memory() -> bool {
 }
 
 const INTEL_LIST_CUT_MAX: u32 = 192;
+const INTEL_ALCHEMIST_LIST_CUT: u32 = 512;
 const INTEL_BUDGET_BYTES: u64 = 65_536;
 const ESTIMATED_BYTES_PER_UNIT: u64 = 340;
 const INTEL_REPLAY_OVERHEAD: u32 = 8;
@@ -529,17 +530,18 @@ fn list_cut_for(asked: Option<&str>, is_intel: bool, is_xe_hpg: bool) -> u32 {
             }
         }
         None if clamp_intel => INTEL_LIST_CUT_MAX,
+        None if is_intel && is_xe_hpg => INTEL_ALCHEMIST_LIST_CUT,
         None => 0,
     }
 }
 
 /// Work-unit cap per host list (`LARP_LIST_CUT`, default `192` on Intel Arc Battlemage
-/// Xe2 under Windows, `is_intel && !is_xe_hpg`, `0` = no cut on Alchemist Xe-HPG and
-/// every other host) so no Battlemage host list / allocator runs past the first 64 KiB
-/// piece of its command memory (the fork's `ed0a635e`, as [`keep_command_memory`]). On
-/// Battlemage, an explicit override above `192` is clamped down to `192` (`0` still
-/// disables). With 0, [`maybe_cut`] returns at once: a title's list is recorded into the
-/// host lists it was before.
+/// Xe2 and Meteor Lake UMA under Windows (`is_intel && !is_xe_hpg`), `512` on discrete
+/// Intel Arc Alchemist Xe-HPG (`0x56xx`), `0` = no cut on every other host) so no
+/// Battlemage host list / allocator runs past the first 64 KiB piece of its command
+/// memory (the fork's `ed0a635e`, as [`keep_command_memory`]). On Battlemage, an explicit
+/// override above `192` is clamped down to `192` (`0` still disables). With 0, [`maybe_cut`]
+/// returns at once: a title's list is recorded into the host lists it was before.
 fn list_cut() -> u32 {
     static UNITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *UNITS.get_or_init(|| {
@@ -5237,14 +5239,21 @@ mod list_cut_tests {
 
     #[test]
     fn list_cut_defaults_and_overrides() {
+        use crate::host::{INTEL, is_xe_hpg_device};
+
         // AMD / NVIDIA stay disabled.
         assert_eq!(list_cut_for(None, false, false), 0);
-        // Alchemist (Xe-HPG) defaults to 0 and honors explicit numeric overrides.
-        assert_eq!(list_cut_for(None, true, true), 0);
+        // Discrete Alchemist (0x56xx) defaults to 512 and honors explicit numeric overrides unclamped.
+        assert_eq!(list_cut_for(None, true, is_xe_hpg_device(INTEL, 0x56a0)), 512);
+        assert_eq!(list_cut_for(None, true, is_xe_hpg_device(INTEL, 0x56a1)), 512);
         assert_eq!(list_cut_for(Some("128"), true, true), 128);
         assert_eq!(list_cut_for(Some("256"), true, true), 256);
+        assert_eq!(list_cut_for(Some("768"), true, true), 768);
         assert_eq!(list_cut_for(Some("0"), true, true), 0);
-        // Battlemage (Xe2) locks in 192 (its 64 KiB command-memory budget).
+        // Meteor Lake UMA (0x7dxx) is NOT Xe-HPG and stays at 192.
+        assert_eq!(list_cut_for(None, true, is_xe_hpg_device(INTEL, 0x7d55)), 192);
+        // Battlemage (Xe2, 0xe20b) locks in 192 (its 64 KiB command-memory budget).
+        assert_eq!(list_cut_for(None, true, is_xe_hpg_device(INTEL, 0xe20b)), 192);
         assert_eq!(list_cut_for(None, true, false), 192);
         // An asked value is cut down to Battlemage's ceiling; 0 still disables.
         assert_eq!(list_cut_for(Some("0"), true, false), 0);

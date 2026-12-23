@@ -28,20 +28,20 @@ use windows::Win32::Graphics::Direct3D12::*;
 
 /// Whether each opened host list takes its own dedicated allocator instead of
 /// sharing one per thread/frame (`LARP_ALLOCATOR_PER_LIST`; on by default on
-/// Intel Arc Battlemage Xe2 under Windows, `is_intel && !is_xe_hpg`, off on
-/// Alchemist Xe-HPG and every other host, whose lists take their allocators as
-/// before). From MaxiMaster3557's cnf-larp-arc-b580 (`ed0a635e`, #2246).
+/// native Windows Intel Arc — both Battlemage Xe2 and discrete Alchemist Xe-HPG —
+/// off on NVIDIA, AMD, and Wine, whose lists take their allocators as before).
+/// From MaxiMaster3557's cnf-larp-arc-b580 (`ed0a635e`, #2246).
 ///
-/// On Intel Arc Battlemage (`32.0.101.9175`), sharing one allocator across many
-/// lists grows its command memory past the first 64 KiB piece (`0x8000_xxxx_f000`),
+/// On Intel Arc (`32.0.101.9175`), sharing one allocator across many lists
+/// grows its command memory past the first 64 KiB piece (`0x8000_xxxx_f000`),
 /// triggering `DXGI_ERROR_DEVICE_HUNG` GPU page faults; paired with
 /// `LARP_LIST_CUT`, one allocator per list keeps every allocator within its
 /// first piece and `FREE` keeps all allocators alive for reuse.
-fn per_list_for(asked: Option<&str>, is_intel: bool, is_xe_hpg: bool) -> bool {
+fn per_list_for(asked: Option<&str>, is_intel: bool, _is_xe_hpg: bool) -> bool {
     match asked.map(str::trim) {
         Some("0" | "off" | "false") => false,
         Some("1" | "on" | "true") => true,
-        _ => is_intel && !is_xe_hpg,
+        _ => is_intel,
     }
 }
 
@@ -315,11 +315,10 @@ mod tests {
 
     #[test]
     fn per_list_defaults_and_overrides() {
-        // Battlemage (Xe2) keeps one allocator per host list by default.
+        // Battlemage (Xe2) and discrete Alchemist (Xe-HPG) both default to one allocator per host list.
         assert!(per_list_for(None, true, false));
-        // Alchemist (Xe-HPG) defaults to shared allocators.
-        assert!(!per_list_for(None, true, true));
-        // NVIDIA / AMD stay shared by default.
+        assert!(per_list_for(None, true, true));
+        // NVIDIA / AMD / Wine stay shared by default.
         assert!(!per_list_for(None, false, false));
 
         // Explicit env overrides always win on both Battlemage and Alchemist.
@@ -335,7 +334,8 @@ mod tests {
         }
         // Unrecognized values fall back to hardware defaults.
         assert!(per_list_for(Some("maybe"), true, false));
-        assert!(!per_list_for(Some("maybe"), true, true));
+        assert!(per_list_for(Some("maybe"), true, true));
+        assert!(!per_list_for(Some("maybe"), false, false));
     }
 
     #[test]

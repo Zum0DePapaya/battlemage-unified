@@ -41,7 +41,7 @@
 //! line ([`line`]).
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 use std::time::{Duration, Instant};
 
 use crate::hostmem::Pool;
@@ -139,15 +139,44 @@ const RESERVE_MOST: u64 = 1 << 30;
 const HELD: Duration = Duration::from_millis(50);
 
 /// The last look at the system: the frame and the time of it, what it
-/// gave, and the bytes of the streamed textures' heaps then.
+/// gave, whether non-local shared memory is tight, and the bytes of the
+/// streamed textures' heaps then.
 struct Look {
     frame: u64,
     at: Option<Instant>,
     figures: Option<Figures>,
+    non_local_tight: bool,
     heaps: u64,
 }
 
-static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0 });
+static LOOK: Mutex<Look> = Mutex::new(Look {
+    frame: 0,
+    at: None,
+    figures: None,
+    non_local_tight: false,
+    heaps: 0,
+});
+
+/// Dynamic non-local (shared system RAM) pressure telemetry from the last look.
+/// Always `false` on UMA or unknown architecture; updated dynamically per look on discrete GPUs.
+static NON_LOCAL_TIGHT: AtomicBool = AtomicBool::new(false);
+
+/// Margin divisor for non-local shared memory pressure (last 1/20th of shared budget).
+const NON_LOCAL_MARGIN_DIVISOR: u64 = 20;
+
+/// Whether non-local shared memory is tight for a discrete adapter:
+/// always `false` on UMA (`Some(true)`), unknown (`None`), or zero shared budget.
+pub(crate) fn is_non_local_tight_for(shared_budget: u64, shared_used: u64, uma: Option<bool>) -> bool {
+    uma == Some(false)
+        && shared_budget != 0
+        && shared_used >= shared_budget.saturating_sub(shared_budget / NON_LOCAL_MARGIN_DIVISOR)
+}
+
+/// Latest dynamic non-local shared memory pressure state (`false` on UMA or pre-init).
+#[allow(dead_code)]
+pub(crate) fn is_non_local_tight() -> bool {
+    NON_LOCAL_TIGHT.load(Relaxed)
+}
 
 /// The card's room under the target at the last look, with the count of
 /// looks it is from, in one word ([`room`]): the count in the high 32 bits,
@@ -212,11 +241,23 @@ fn look() -> (Option<Figures>, u64) {
         return (l.figures, l.heaps);
     }
     let asked = ASKED.load(Relaxed);
-    l.figures = host.video_memory().map(|[system, used, ..]| Figures {
-        budget: if asked == 0 { system } else { system.min(asked) },
-        system,
-        used,
+    let physical = host.adapter_memory();
+    let uma = match crate::host::uma_known() {
+        Some(true) => Some(true),
+        _ if is_uma_memory(physical, false) => Some(true),
+        other => other,
+    };
+    let mut non_local_tight = false;
+    l.figures = host.video_memory().map(|[system, used, shared_budget, shared_used]| {
+        non_local_tight = is_non_local_tight_for(shared_budget, shared_used, uma);
+        Figures {
+            budget: if asked == 0 { system } else { system.min(asked) },
+            system,
+            used,
+        }
     });
+    l.non_local_tight = non_local_tight;
+    NON_LOCAL_TIGHT.store(non_local_tight, Relaxed);
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     publish_room(&ROOM_LOOK, l.figures.map(|f| f.target().saturating_sub(f.used)));
     PLACED_SINCE.store(0, Relaxed);
@@ -228,27 +269,113 @@ fn look() -> (Option<Figures>, u64) {
     (l.figures, l.heaps)
 }
 
-/// Physical dedicated VRAM threshold below which small-card sizing applies.
-/// Strictly physical (`Host::adapter_memory()`), never dynamic DXGI `budget`.
-pub(crate) const SMALL_CARD_UNDER: u64 = 10 << 30;
+/// Physical dedicated VRAM / UMA process budget threshold at or below which
+/// small-card sizing applies (`<= 10 GiB`).
+pub(crate) const SMALL_CARD_MAX: u64 = 10 << 30;
+/// Maximum BIOS carve-out dedicated VRAM treated as Intel/system UMA (`<= 128 MiB`).
+pub(crate) const UMA_CARVEOUT_MAX: u64 = 128 << 20;
 
-/// Whether a physical dedicated VRAM size qualifies as a small card (`< 10 GiB`).
-/// Unknown (`0`) and `>= 10 GiB` (including 12 GB Arc B580) always return `false`.
-pub(crate) fn small_card_for(physical: u64) -> bool {
-    physical > 0 && physical < SMALL_CARD_UNDER
+/// Whether the adapter should be treated as UMA (`uma == true` or `0 < physical <= 128 MiB`).
+pub(crate) fn is_uma_memory(physical: u64, uma: bool) -> bool {
+    uma || (physical > 0 && physical <= UMA_CARVEOUT_MAX)
 }
 
-/// Whether the host adapter's physical dedicated VRAM is under 10 GiB.
-/// Always `false` before host init, on unknown size, and on >= 10 GiB cards (including 12 GB B580).
+/// Whether `host` is a UMA adapter (confirmed `ARCHITECTURE1::UMA` or `<= 128 MiB` carve-out).
+pub(crate) fn is_uma_adapter(host: &crate::host::Host) -> bool {
+    is_uma_memory(host.adapter_memory(), crate::host::is_uma_if_ready())
+}
+
+/// Pure small-card classification returning `None` when pre-init/unknown so
+/// callers never latch an uninitialized state:
+/// - Discrete GPUs (`!uma && physical > 128 MiB`): classify strictly from
+///   `physical` dedicated VRAM (`<= 10 GiB` -> `Some(true)`, `> 10 GiB` ->
+///   `Some(false)`), independent of dynamic DXGI budget.
+/// - UMA (`uma == true` or `0 < physical <= 128 MiB`): classify from the first
+///   valid non-zero `process_budget` (`<= 10 GiB` -> `Some(true)`, `> 10 GiB`
+///   -> `Some(false)`), returning `None` while budget is missing or zero.
+/// - Unknown (`!uma && physical == 0`): `None` (returns `false` without latching).
+pub(crate) fn classify_small_card(physical: u64, uma: bool, process_budget: Option<u64>) -> Option<bool> {
+    if is_uma_memory(physical, uma) {
+        let budget = process_budget.filter(|&b| b > 0)?;
+        Some(budget <= SMALL_CARD_MAX)
+    } else if physical > 0 {
+        Some(physical <= SMALL_CARD_MAX)
+    } else {
+        None
+    }
+}
+
+/// Latch-once small-card cell: returns `false` while unclassified without
+/// freezing pre-init state, and latches the first valid classification once
+/// across concurrent callers.
+pub(crate) struct SmallCardLatch {
+    /// `0` = unclassified, `1` = large (`false`), `2` = small (`true`).
+    state: AtomicU8,
+    init: Mutex<()>,
+}
+
+impl SmallCardLatch {
+    pub(crate) const fn new() -> Self {
+        Self {
+            state: AtomicU8::new(0),
+            init: Mutex::new(()),
+        }
+    }
+
+    pub(crate) fn get(&self) -> Option<bool> {
+        match self.state.load(Acquire) {
+            1 => Some(false),
+            2 => Some(true),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn resolve_with(&self, classify: impl FnOnce() -> Option<bool>) -> bool {
+        if let Some(small) = self.get() {
+            return small;
+        }
+        let _guard = self.init.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(small) = self.get() {
+            return small;
+        }
+        match classify() {
+            Some(small) => {
+                self.state.store(if small { 2 } else { 1 }, Release);
+                small
+            }
+            None => false,
+        }
+    }
+}
+
+static SMALL_CARD: SmallCardLatch = SmallCardLatch::new();
+
+/// Unified latch-once small-card classification for an initialized `Host`,
+/// shared by [`small_card`] and `crate::texheap`.
+pub(crate) fn small_card_for_host(host: &crate::host::Host) -> bool {
+    SMALL_CARD.resolve_with(|| {
+        let physical = host.adapter_memory();
+        let uma = crate::host::is_uma_if_ready();
+        let process_budget = if is_uma_memory(physical, uma) {
+            host.video_memory().map(|[system, ..]| system)
+        } else {
+            None
+        };
+        classify_small_card(physical, uma, process_budget)
+    })
+}
+
+/// Whether the host adapter classifies as a small card (`<= 10 GiB`).
+/// Always returns `false` before host init or while unknown without latching,
+/// then shares the single latched adapter classification across the crate.
 pub(crate) fn small_card() -> bool {
-    static SMALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if let Some(&small) = SMALL.get() {
+    if let Some(small) = SMALL_CARD.get() {
         return small;
     }
     let Some(host) = crate::host::host_if_initialized() else {
         return false;
     };
-    *SMALL.get_or_init(|| small_card_for(host.adapter_memory()))
+    small_card_for_host(host)
 }
 
 /// Whether the card's current usage exceeds its soft target (`used > target`).
@@ -831,15 +958,30 @@ mod tests {
     }
 
     #[test]
-    fn small_card_uses_physical_vram_under_10_gib_and_scales_spare_bytes() {
+    fn small_card_uses_physical_vram_at_or_below_10_gib_and_scales_spare_bytes() {
         let mb = |n: u64| n << 20;
         let gb = |n: u64| n << 30;
-        assert!(!small_card_for(0));
-        assert!(small_card_for(gb(8)));
-        assert!(small_card_for(gb(10) - 1));
-        assert!(!small_card_for(gb(10)));
-        assert!(!small_card_for(gb(12))); // Arc B580 12 GB is never small_card
-        assert!(!small_card_for(gb(16)));
+        // Unknown / pre-init does not classify (returns None -> false without latching).
+        assert_eq!(classify_small_card(0, false, None), None);
+        assert_eq!(classify_small_card(0, false, Some(gb(8))), None);
+        // Discrete GPUs: 0 / 9 / 10 / 12 GiB boundary (<= 10 GiB -> true, > 10 GiB -> false).
+        assert_eq!(classify_small_card(gb(8), false, None), Some(true));
+        assert_eq!(classify_small_card(gb(9), false, Some(gb(16))), Some(true));
+        assert_eq!(classify_small_card(gb(10), false, Some(gb(16))), Some(true));
+        assert_eq!(classify_small_card(gb(10) + 1, false, Some(gb(6))), Some(false));
+        assert_eq!(classify_small_card(gb(12), false, Some(gb(6))), Some(false)); // B580 stays large under falling budget
+        assert_eq!(classify_small_card(gb(16), false, Some(gb(7))), Some(false));
+
+        // UMA (uma == true or 0 < physical <= 128 MiB): classifies from first valid DXGI budget.
+        assert_eq!(classify_small_card(mb(128), true, None), None);
+        assert_eq!(classify_small_card(mb(128), true, Some(0)), None);
+        assert_eq!(classify_small_card(mb(128), true, Some(gb(9))), Some(true));
+        assert_eq!(classify_small_card(mb(128), true, Some(gb(10))), Some(true));
+        assert_eq!(classify_small_card(mb(128), true, Some(gb(12))), Some(false));
+        assert_eq!(classify_small_card(mb(128), true, Some(20_685 << 20)), Some(false)); // 32 GB B390 (~20.2 GiB)
+        assert_eq!(classify_small_card(mb(128), false, Some(20_685 << 20)), Some(false)); // 128 MiB carve-out fallback
+        assert_eq!(classify_small_card(mb(128), false, Some(gb(8))), Some(true)); // 16 GB UMA carve-out
+        assert_eq!(classify_small_card(0, true, Some(gb(8))), Some(true));
 
         let figs = |budget, used| Some(Figures { budget, system: budget, used });
         let over_8g = figs(gb(8), gb(8));
@@ -850,6 +992,78 @@ mod tests {
         // B580 64 MiB block remains untouched (128 MiB floor, 1 GiB cap).
         assert_eq!(spare_bytes_for(over_8g, 0, mb(64)), mb(128));
         assert_eq!(spare_bytes_for(figs(gb(12), gb(6)), 0, mb(64)), mb(1024));
+    }
+
+    #[test]
+    fn small_card_latch_does_not_freeze_pre_init_and_handles_moving_budgets_and_concurrency() {
+        let mb = |n: u64| n << 20;
+        let gb = |n: u64| n << 30;
+
+        // 1. Pre-init / unknown returns false WITHOUT latching, then latches first valid UMA budget.
+        let b390 = SmallCardLatch::new();
+        assert!(!b390.resolve_with(|| classify_small_card(0, false, None)));
+        assert_eq!(b390.get(), None);
+        assert!(!b390.resolve_with(|| classify_small_card(mb(128), true, Some(0))));
+        assert_eq!(b390.get(), None);
+        // First valid 32 GB B390 budget (~20.2 GiB) latches false; later dip to 7 GiB cannot flip it!
+        assert!(!b390.resolve_with(|| classify_small_card(mb(128), true, Some(20_685 << 20))));
+        assert_eq!(b390.get(), Some(false));
+        assert!(!b390.resolve_with(|| classify_small_card(mb(128), true, Some(gb(7)))));
+        assert_eq!(crate::texheap::resolve_block_bytes(b390.get().unwrap(), None), crate::texheap::BLOCK_LARGE);
+
+        // 2. 16 GB UMA (155H / 130V) latches true on first valid ~8 GiB budget; later bump cannot flip it!
+        let uma16 = SmallCardLatch::new();
+        assert!(!uma16.resolve_with(|| classify_small_card(mb(128), true, None)));
+        assert_eq!(uma16.get(), None);
+        assert!(uma16.resolve_with(|| classify_small_card(mb(128), true, Some(gb(8)))));
+        assert_eq!(uma16.get(), Some(true));
+        assert!(uma16.resolve_with(|| classify_small_card(mb(128), true, Some(gb(16)))));
+        assert_eq!(crate::texheap::resolve_block_bytes(uma16.get().unwrap(), None), crate::texheap::BLOCK_SMALL_CARD);
+
+        // 3. Discrete 12 GB Arc B580 stays false & 64 MiB even under falling DXGI budget.
+        let b580 = SmallCardLatch::new();
+        assert!(!b580.resolve_with(|| classify_small_card(gb(12), false, Some(gb(6)))));
+        assert_eq!(b580.get(), Some(false));
+        assert_eq!(crate::texheap::resolve_block_bytes(b580.get().unwrap(), None), crate::texheap::BLOCK_LARGE);
+
+        // 4. Concurrent initialization: 8 racing threads evaluate classify exactly once and agree.
+        let concurrent = SmallCardLatch::new();
+        let calls = AtomicUsize::new(0);
+        let barrier = std::sync::Barrier::new(8);
+        let results: Vec<bool> = std::thread::scope(|s| {
+            let concurrent = &concurrent;
+            let calls = &calls;
+            let barrier = &barrier;
+            let workers: Vec<_> = (0..8)
+                .map(|idx| {
+                    let budget = if idx % 2 == 0 { gb(20) } else { gb(8) };
+                    s.spawn(move || {
+                        barrier.wait();
+                        concurrent.resolve_with(|| {
+                            calls.fetch_add(1, Relaxed);
+                            classify_small_card(mb(128), true, Some(budget))
+                        })
+                    })
+                })
+                .collect();
+            workers.into_iter().map(|w| w.join().unwrap()).collect()
+        });
+        assert_eq!(calls.load(Relaxed), 1);
+        let latched = concurrent.get().expect("first concurrent caller must latch");
+        assert!(results.iter().all(|&r| r == latched));
+    }
+
+    #[test]
+    fn non_local_tight_is_dynamic_on_discrete_and_always_false_on_uma() {
+        let mb = |n: u64| n << 20;
+        // Discrete GPU: dynamic threshold at 95% (last 1/20th) of shared budget.
+        assert!(is_non_local_tight_for(mb(1000), mb(950), Some(false)));
+        assert!(!is_non_local_tight_for(mb(1000), mb(950) - 1, Some(false)));
+        assert!(!is_non_local_tight_for(0, u64::MAX, Some(false)));
+        // UMA and unknown: always false regardless of shared usage.
+        assert!(!is_non_local_tight_for(mb(1000), mb(1000), Some(true)));
+        assert!(!is_non_local_tight_for(mb(1000), mb(1200), Some(true)));
+        assert!(!is_non_local_tight_for(mb(1000), mb(1000), None));
     }
 
     #[test]
