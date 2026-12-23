@@ -48,8 +48,14 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::make::{Stage, blob_state, stage};
+use windows::Win32::Foundation::E_OUTOFMEMORY;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::{
+    DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
+    DXGI_ERROR_DRIVER_INTERNAL_ERROR,
+};
+use windows::core::HRESULT;
 
 #[cfg(test)]
 #[path = "blobs/hardware_test.rs"]
@@ -555,6 +561,7 @@ fn in_play_now() -> bool {
 /// Whether [`pipeline`] passed over the creation it was last asked for on
 /// this thread ([`unless_on_disk`]): not a failure, and not to be tried
 /// another way.
+#[allow(dead_code)]
 pub(crate) fn passed_over() -> bool {
     WARMING.get().1
 }
@@ -851,26 +858,154 @@ impl Drop for IgcPermit {
     }
 }
 
+/// `HRESULT_FROM_WIN32(ERROR_COMMITMENT_LIMIT)` (`0x800705AF`, Win32 error 1455).
+pub(crate) const ERROR_COMMITMENT_LIMIT_HR: HRESULT = HRESULT(0x8007_05AFu32 as i32);
+
+/// Whether an HRESULT directly indicates D3D12 device loss / removal.
+pub(crate) fn is_device_lost_code(code: HRESULT) -> bool {
+    matches!(
+        code,
+        DXGI_ERROR_DEVICE_REMOVED
+            | DXGI_ERROR_DEVICE_HUNG
+            | DXGI_ERROR_DEVICE_RESET
+            | DXGI_ERROR_DRIVER_INTERNAL_ERROR
+    )
+}
+
+/// Whether an HRESULT indicates transient/host memory or pagefile commitment exhaustion.
+pub(crate) fn is_oom_code(code: HRESULT) -> bool {
+    code == E_OUTOFMEMORY || code == ERROR_COMMITMENT_LIMIT_HR
+}
+
+/// Typed pipeline creation outcome separating device loss and OOM from generic refusal.
+#[derive(Debug)]
+pub(crate) enum CreateOutcome<T> {
+    Ok(T),
+    PassedOver,
+    DeviceRemoved(windows::core::Error),
+    OutOfMemory(windows::core::Error),
+    OtherError(windows::core::Error),
+}
+
+/// Classifies a D3D12 pipeline / root-signature creation error using `GetDeviceRemovedReason()`.
+/// On a removed device (`removed_reason() != S_OK`), even `E_OUTOFMEMORY` classifies as
+/// [`CreateOutcome::DeviceRemoved`] so callers never reclaim or retry on a dead device.
+pub(crate) fn classify_create_error<T>(
+    error: windows::core::Error,
+    removed_reason: impl FnOnce() -> windows::core::Result<()>,
+) -> CreateOutcome<T> {
+    if is_device_lost_code(error.code()) {
+        return CreateOutcome::DeviceRemoved(error);
+    }
+    match removed_reason() {
+        Ok(()) => {
+            if is_oom_code(error.code()) {
+                CreateOutcome::OutOfMemory(error)
+            } else {
+                CreateOutcome::OtherError(error)
+            }
+        }
+        Err(reason) if is_device_lost_code(reason.code()) => CreateOutcome::DeviceRemoved(reason),
+        Err(reason) => {
+            tracing::debug!(
+                creation_error = %error,
+                removal_reason = %reason,
+                "pipeline creation: reporting non-S_OK device removal reason as DXGI_ERROR_DEVICE_REMOVED"
+            );
+            CreateOutcome::DeviceRemoved(DXGI_ERROR_DEVICE_REMOVED.into())
+        }
+    }
+}
+
+thread_local! {
+    static IN_RECLAIM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct ReclaimGuard;
+
+impl Drop for ReclaimGuard {
+    fn drop(&mut self) {
+        IN_RECLAIM.with(|in_reclaim| in_reclaim.set(false));
+    }
+}
+
+/// Runs `reclaim` only when this thread is not already inside a reclaim pass.
+fn run_non_reentrant_reclaim(reclaim: impl FnOnce() -> u64) -> Option<u64> {
+    let entered = IN_RECLAIM.with(|in_reclaim| {
+        if in_reclaim.get() {
+            false
+        } else {
+            in_reclaim.set(true);
+            true
+        }
+    });
+    if !entered {
+        return None;
+    }
+    let _guard = ReclaimGuard;
+    Some(reclaim())
+}
+
+/// Non-reentrant emergency reclaim pass executed at most once per creation
+/// request after healthy-device OOM (`0x8007000E` / `0x800705AF`).
+/// Trims empty card heaps, drains already-completed retired resources (`#2246`
+/// in-flight items untouched), reaps evicted held resources, and trims idle
+/// upload staging arenas. Never touches `keep_command_memory` or holds any pool
+/// mutex across drops.
+fn emergency_reclaim() {
+    static RECLAIM_LOCK: Mutex<Option<Instant>> = Mutex::new(None);
+    const MIN_GAP: Duration = Duration::from_millis(50);
+    let _ = run_non_reentrant_reclaim(|| {
+        let mut last = RECLAIM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_some_and(|at| at.elapsed() < MIN_GAP) {
+            return 0;
+        }
+        let heaps = crate::heaps::trim_for_watch();
+        crate::host::drain_retired();
+        crate::resource::reap_evicted_held();
+        let finished = crate::host::finished();
+        let now = crate::host::now_ms();
+        crate::shadow::trim_uploads(finished, now);
+        crate::heapfeed::trim_uploads(finished, now);
+        *last = Some(Instant::now());
+        tracing::warn!(
+            freed_empty_heaps = heaps,
+            "pipeline blobs: emergency OOM reclaim completed before bounded retry"
+        );
+        heaps
+    });
+}
+
 /// The pipeline named `name`, of `kind`: by `create` with its cached blob
 /// if there is one, else (or if the host refuses it) by `create(None)`,
-/// its blob then queued for the writer. Returned at once in every case.
-pub(crate) fn pipeline(
+/// carrying typed creation outcomes (`Ok` / `PassedOver` / `DeviceRemoved` /
+/// `OutOfMemory` / `OtherError`) and sharing at most one bounded OOM reclaim +
+/// retry across the entire creation request (`reclaimed`).
+pub(crate) fn pipeline_outcome(
     name: &str,
     kind: &str,
+    device: &ID3D12Device,
+    reclaimed: &mut bool,
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
-) -> windows::core::Result<ID3D12PipelineState> {
-    pipeline_in(
+) -> CreateOutcome<ID3D12PipelineState> {
+    pipeline_in_outcome(
         store(),
         name,
         kind,
+        reclaimed,
         |cached| {
             let _igc = IgcPermit::acquire();
             super::warm::driver_call(|| create(cached))
         },
         cached_blob,
+        // SAFETY: plain query on a live D3D12 device.
+        || unsafe { device.GetDeviceRemovedReason() },
+        emergency_reclaim,
     )
 }
 
+/// Legacy `Result` adapter over [`pipeline_in_outcome`] used by existing tests.
+#[cfg(test)]
 fn pipeline_in<T>(
     store: Option<&Store>,
     name: &str,
@@ -878,6 +1013,35 @@ fn pipeline_in<T>(
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<T>,
     cached_blob: impl FnOnce(&T) -> windows::core::Result<Arc<[u8]>>,
 ) -> windows::core::Result<T> {
+    let mut reclaimed = false;
+    match pipeline_in_outcome(
+        store,
+        name,
+        kind,
+        &mut reclaimed,
+        create,
+        cached_blob,
+        || Ok(()),
+        || {},
+    ) {
+        CreateOutcome::Ok(pso) => Ok(pso),
+        CreateOutcome::PassedOver => Err(windows::Win32::Foundation::E_ABORT.into()),
+        CreateOutcome::DeviceRemoved(e)
+        | CreateOutcome::OutOfMemory(e)
+        | CreateOutcome::OtherError(e) => Err(e),
+    }
+}
+
+fn pipeline_in_outcome<T>(
+    store: Option<&Store>,
+    name: &str,
+    kind: &str,
+    reclaimed: &mut bool,
+    create: impl Fn(Option<&[u8]>) -> windows::core::Result<T>,
+    cached_blob: impl FnOnce(&T) -> windows::core::Result<Arc<[u8]>>,
+    removed_reason: impl Fn() -> windows::core::Result<()>,
+    mut reclaim: impl FnMut(),
+) -> CreateOutcome<T> {
     LAST_NAME.with(|last| *last.borrow_mut() = Some(name.to_owned()));
     let scope = WARMING.get().0;
     let skip_on_disk = match scope {
@@ -887,10 +1051,42 @@ fn pipeline_in<T>(
     };
     if skip_on_disk && store.is_some_and(|store| store.on_disk(name)) {
         WARMING.set((scope, true));
-        return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
+        return CreateOutcome::PassedOver;
     }
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
     let began = Instant::now();
+    let record_loaded = |created: Instant, blob_len: usize| {
+        let driver = created.elapsed();
+        COUNTS.with_blob[kind].add(driver);
+        note_in_play(true, driver);
+        COUNTS.blob_bytes[kind].fetch_add(blob_len as u64, Relaxed);
+        LOADED.fetch_add(1, Relaxed);
+        crate::host::trail(|| {
+            format!(
+                "pipeline blobs: created {} from its blob in {:.1} ms",
+                label_now(),
+                began.elapsed().as_secs_f64() * 1e3
+            )
+        });
+    };
+    let record_refused = |e: &windows::core::Error| {
+        blob_state("refused", Some(e.code().0));
+        let first = {
+            let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
+            let first = refused.is_empty();
+            *refused.entry(e.code().0).or_default() += 1;
+            first
+        };
+        if first {
+            tracing::debug!(
+                error = %e,
+                "pipeline blobs: the host refused a cached blob (another driver, adapter or vkd3d-proton \
+                 build, or a damaged blob), the pipeline is made without it and its entry replaced; the \
+                 counts line has them by code"
+            );
+        }
+        (format!("its blob refused: {e}"), true)
+    };
     let (found, replace) = match store.map_or(Found::Absent, |store| read(store, name)) {
         Found::Blob(blob) => {
             let created = Instant::now();
@@ -901,38 +1097,44 @@ fn pipeline_in<T>(
             };
             match made {
                 Ok(pso) => {
-                    let driver = created.elapsed();
-                    COUNTS.with_blob[kind].add(driver);
-                    note_in_play(true, driver);
-                    COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
-                    LOADED.fetch_add(1, Relaxed);
-                    crate::host::trail(|| {
-                        format!(
-                            "pipeline blobs: created {} from its blob in {:.1} ms",
-                            label_now(),
-                            began.elapsed().as_secs_f64() * 1e3
-                        )
-                    });
-                    return Ok(pso);
+                    record_loaded(created, blob.len());
+                    return CreateOutcome::Ok(pso);
                 }
-                Err(e) => {
-                    blob_state("refused", Some(e.code().0));
-                    let first = {
-                        let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
-                        let first = refused.is_empty();
-                        *refused.entry(e.code().0).or_default() += 1;
-                        first
-                    };
-                    if first {
-                        tracing::debug!(
-                            error = %e,
-                            "pipeline blobs: the host refused a cached blob (another driver, adapter or vkd3d-proton \
-                             build, or a damaged blob), the pipeline is made without it and its entry replaced; the \
-                             counts line has them by code"
-                        );
+                Err(e) => match classify_create_error::<T>(e, &removed_reason) {
+                    CreateOutcome::DeviceRemoved(err) => {
+                        // Device lost: blob is not at fault; preserve it and never retry.
+                        return CreateOutcome::DeviceRemoved(err);
                     }
-                    (format!("its blob refused: {e}"), true)
-                }
+                    CreateOutcome::OutOfMemory(err) => {
+                        // Healthy-device OOM: preserve valid cached disk blob (do not count
+                        // refused or overwrite) and allow at most ONE shared reclaim+retry.
+                        if *reclaimed {
+                            return CreateOutcome::OutOfMemory(err);
+                        }
+                        *reclaimed = true;
+                        reclaim();
+                        let retried = Instant::now();
+                        let second = {
+                            let _cached = stage(Stage::Cached);
+                            let _call = call("load", name);
+                            create(Some(&blob))
+                        };
+                        match second {
+                            Ok(pso) => {
+                                record_loaded(retried, blob.len());
+                                return CreateOutcome::Ok(pso);
+                            }
+                            Err(e2) => match classify_create_error::<T>(e2, &removed_reason) {
+                                CreateOutcome::DeviceRemoved(err2) => return CreateOutcome::DeviceRemoved(err2),
+                                CreateOutcome::OutOfMemory(err2) => return CreateOutcome::OutOfMemory(err2),
+                                CreateOutcome::OtherError(err2) => record_refused(&err2),
+                                CreateOutcome::Ok(_) | CreateOutcome::PassedOver => unreachable!(),
+                            },
+                        }
+                    }
+                    CreateOutcome::OtherError(err) => record_refused(&err),
+                    CreateOutcome::Ok(_) | CreateOutcome::PassedOver => unreachable!(),
+                },
             }
         }
         Found::Absent => {
@@ -946,11 +1148,38 @@ fn pipeline_in<T>(
             ("its blob damaged".to_owned(), true)
         }
     };
-    let created = Instant::now();
+    let mut created = Instant::now();
     let pso = {
-        let _uncached = stage(Stage::Uncached);
-        let _call = call("make", name);
-        create(None)?
+        let first = {
+            let _uncached = stage(Stage::Uncached);
+            let _call = call("make", name);
+            create(None)
+        };
+        match first {
+            Ok(pso) => pso,
+            Err(e) => match classify_create_error::<T>(e, &removed_reason) {
+                CreateOutcome::DeviceRemoved(err) => return CreateOutcome::DeviceRemoved(err),
+                CreateOutcome::OutOfMemory(err) => {
+                    if *reclaimed {
+                        return CreateOutcome::OutOfMemory(err);
+                    }
+                    *reclaimed = true;
+                    reclaim();
+                    created = Instant::now();
+                    let second = {
+                        let _uncached = stage(Stage::Uncached);
+                        let _call = call("make", name);
+                        create(None)
+                    };
+                    match second {
+                        Ok(pso) => pso,
+                        Err(e2) => return classify_create_error(e2, &removed_reason),
+                    }
+                }
+                CreateOutcome::OtherError(err) => return CreateOutcome::OtherError(err),
+                CreateOutcome::Ok(_) | CreateOutcome::PassedOver => unreachable!(),
+            },
+        }
     };
     let driver = created.elapsed();
     COUNTS.without[kind].add(driver);
@@ -963,7 +1192,7 @@ fn pipeline_in<T>(
             began.elapsed().as_secs_f64() * 1e3
         )
     });
-    let Some(store) = store else { return Ok(pso) };
+    let Some(store) = store else { return CreateOutcome::Ok(pso) };
     let _persist = stage(Stage::Persist);
     let asked = Instant::now();
     let getting = larp_tracy::zone!("pipeline blob: get from the host");
@@ -981,7 +1210,7 @@ fn pipeline_in<T>(
             }
         }
     }
-    Ok(pso)
+    CreateOutcome::Ok(pso)
 }
 
 #[cfg(test)]

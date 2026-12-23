@@ -2271,6 +2271,15 @@ fn bury(finished: u64) {
     drop(release_done);
 }
 
+/// Drains already-completed retired objects (`<= finished()`) without touching
+/// anything still in flight (`#2246`) or `keep_command_memory`.
+pub(crate) fn drain_retired() {
+    let done = finished();
+    if done > 0 {
+        bury(done);
+    }
+}
+
 /// Immediately offloads an already-settled release-only object to `larp-reaper`
 /// when `LARP_OPT_RELEASE_HELD` is active and within budget; else drops inline.
 pub(crate) fn reap_now<T: Send + 'static>(bytes: usize, object: T) {

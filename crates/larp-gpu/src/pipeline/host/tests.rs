@@ -140,6 +140,59 @@ fn without_a_geometry_stage_a_refusal_is_not_retried() {
 }
 
 #[test]
+fn device_removed_and_oom_skip_geometry_fallbacks() {
+    use super::super::blobs::CreateOutcome;
+    use super::{with_rect_fallback_outcome, with_tri_gs_standin_fallback_outcome};
+    use windows::Win32::Foundation::E_OUTOFMEMORY;
+    use windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED;
+
+    let calls = Cell::new(0usize);
+    let retries = Cell::new(0usize);
+    let oom = with_rect_fallback_outcome::<u32>(
+        true,
+        |with_gs| {
+            assert!(with_gs);
+            calls.set(calls.get() + 1);
+            CreateOutcome::OutOfMemory(E_OUTOFMEMORY.into())
+        },
+        || retries.set(retries.get() + 1),
+    );
+    assert!(matches!(oom, Fallback::OutOfMemory(ref e) if e.code() == E_OUTOFMEMORY));
+    assert_eq!((calls.get(), retries.get()), (1, 0));
+
+    let tri_oom = with_tri_gs_standin_fallback_outcome::<u32, ()>(
+        oom,
+        true,
+        || panic!("OOM must not translate standin PS"),
+        |_| panic!("OOM must not retry standin PS"),
+        |_| panic!("OOM must not log tri-GS retry"),
+    );
+    assert!(matches!(tri_oom, Fallback::OutOfMemory(_)));
+
+    let calls = Cell::new(0usize);
+    let retries = Cell::new(0usize);
+    let lost = with_rect_fallback_outcome::<u32>(
+        true,
+        |_| {
+            calls.set(calls.get() + 1);
+            CreateOutcome::DeviceRemoved(DXGI_ERROR_DEVICE_REMOVED.into())
+        },
+        || retries.set(retries.get() + 1),
+    );
+    assert!(matches!(lost, Fallback::DeviceRemoved(ref e) if e.code() == DXGI_ERROR_DEVICE_REMOVED));
+    assert_eq!((calls.get(), retries.get()), (1, 0));
+
+    let tri_lost = with_tri_gs_standin_fallback_outcome::<u32, ()>(
+        lost,
+        true,
+        || panic!("DeviceRemoved must not translate standin PS"),
+        |_| panic!("DeviceRemoved must not retry standin PS"),
+        |_| panic!("DeviceRemoved must not log tri-GS retry"),
+    );
+    assert!(matches!(tri_lost, Fallback::DeviceRemoved(_)));
+}
+
+#[test]
 fn amd_root_optimizations_stay_off_for_non_amd() {
     assert!(!super::constants_first(false));
     assert!(!super::deny_unused_stages(false));

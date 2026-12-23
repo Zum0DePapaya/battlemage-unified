@@ -697,3 +697,237 @@ fn writer_exit_wakes_full_queue() {
     });
     assert_eq!(queued.load(Relaxed), 1);
 }
+
+#[test]
+fn golden_key_and_pr376_scope_stability() {
+    // Golden key stability: `name()` framing and blake3 digest must never drift.
+    let key = name("mesh triangles", b"root-sig-v1", &[b"ms-dxil", b"ps-dxil"], "state-v1");
+    let expected = {
+        let mut h = blake3::Hasher::new();
+        for part in [
+            b"mesh triangles".as_slice(),
+            b"root-sig-v1".as_slice(),
+            b"ms-dxil".as_slice(),
+            b"ps-dxil".as_slice(),
+            b"state-v1".as_slice(),
+        ] {
+            h.update(&(part.len() as u64).to_le_bytes());
+            h.update(part);
+        }
+        h.finalize().to_hex()[..32].to_owned()
+    };
+    assert_eq!(key, expected);
+    assert_eq!(key.len(), 32);
+    // Changing any component changes the key; PR #376 scoping isolates adapter/driver/PIX.
+    assert_ne!(
+        key,
+        name("mesh triangles", b"root-sig-v1", &[b"ms-dxil", b"ps-dxil"], "state-v2")
+    );
+    let scratch = Scratch::new();
+    let base = disk(&scratch.0, A);
+    let other_adapter = disk(&scratch.0, WindowsIdentity { adapter: [0xB2; 32], ..A });
+    let other_driver = disk(&scratch.0, WindowsIdentity { driver: 20, ..A });
+    let with_pix = disk(&scratch.0, WindowsIdentity { pix: true, ..A });
+    assert_ne!(base.entries, other_adapter.entries);
+    assert_ne!(base.entries, other_driver.entries);
+    assert_ne!(base.entries, with_pix.entries);
+}
+
+#[test]
+fn transient_oom_reclaims_once_retries_and_preserves_disk_blob() {
+    use std::cell::Cell;
+
+    for oom_hr in [E_OUTOFMEMORY, ERROR_COMMITMENT_LIMIT_HR] {
+        let scratch = Scratch::new();
+        let store = disk(&scratch.0, A);
+        write(store.entries.as_deref().unwrap(), PSO, BLOB_A, true);
+        let blob_path = entry(&store);
+        let original_bytes = fs::read(&blob_path).unwrap();
+
+        let calls = Cell::new(0usize);
+        let reclaims = Cell::new(0usize);
+        let mut reclaimed = false;
+        let outcome = pipeline_in_outcome(
+            Some(&store),
+            PSO,
+            "mesh",
+            &mut reclaimed,
+            |cached| {
+                let n = calls.get() + 1;
+                calls.set(n);
+                assert_eq!(cached, Some(BLOB_A), "retry must reuse the valid cached disk blob");
+                if n == 1 {
+                    Err(oom_hr.into())
+                } else {
+                    Ok(Arc::<[u8]>::from(BLOB_A))
+                }
+            },
+            |pso| Ok(pso.clone()),
+            || Ok(()),
+            || reclaims.set(reclaims.get() + 1),
+        );
+
+        assert!(matches!(outcome, CreateOutcome::Ok(ref b) if &**b == BLOB_A));
+        assert_eq!(calls.get(), 2, "exact call count must be 2 on transient OOM ({oom_hr:?})");
+        assert_eq!(reclaims.get(), 1, "reclaim must run exactly once ({oom_hr:?})");
+        assert!(reclaimed);
+        assert_eq!(
+            fs::read(&blob_path).unwrap(),
+            original_bytes,
+            "valid disk blob must remain untouched on OOM"
+        );
+    }
+
+    // Absent blob: transient OOM -> 1x reclaim -> retry succeeds (2 calls total) and persists blob.
+    let scratch = Scratch::new();
+    let store = disk(&scratch.0, A);
+    let calls = Cell::new(0usize);
+    let reclaims = Cell::new(0usize);
+    let mut reclaimed = false;
+    let outcome = pipeline_in_outcome(
+        Some(&store),
+        PSO,
+        "mesh",
+        &mut reclaimed,
+        |cached| {
+            let n = calls.get() + 1;
+            calls.set(n);
+            assert!(cached.is_none());
+            if n == 1 {
+                Err(E_OUTOFMEMORY.into())
+            } else {
+                Ok(Arc::<[u8]>::from(BLOB_A))
+            }
+        },
+        |pso| Ok(pso.clone()),
+        || Ok(()),
+        || reclaims.set(reclaims.get() + 1),
+    );
+    assert!(matches!(outcome, CreateOutcome::Ok(ref b) if &**b == BLOB_A));
+    assert_eq!(calls.get(), 2);
+    assert_eq!(reclaims.get(), 1);
+    await_persistence(&store, BLOB_A);
+
+    // Non-reentrant TLS reclaim guard suppresses nested reclaim calls on the same thread.
+    let nested = Cell::new(0usize);
+    let outer = run_non_reentrant_reclaim(|| {
+        let inner = run_non_reentrant_reclaim(|| {
+            nested.set(nested.get() + 1);
+            99
+        });
+        assert_eq!(inner, None, "nested reclaim on same thread must be skipped");
+        7
+    });
+    assert_eq!(outer, Some(7));
+    assert_eq!(nested.get(), 0);
+}
+
+#[test]
+fn permanent_oom_reclaims_once_fails_after_two_calls_and_preserves_disk_blob() {
+    use std::cell::Cell;
+
+    let scratch = Scratch::new();
+    let store = disk(&scratch.0, A);
+    write(store.entries.as_deref().unwrap(), PSO, BLOB_A, true);
+    let blob_path = entry(&store);
+    let original_bytes = fs::read(&blob_path).unwrap();
+
+    let calls = Cell::new(0usize);
+    let reclaims = Cell::new(0usize);
+    let mut reclaimed = false;
+    let outcome: CreateOutcome<Arc<[u8]>> = pipeline_in_outcome(
+        Some(&store),
+        PSO,
+        "mesh",
+        &mut reclaimed,
+        |cached| {
+            calls.set(calls.get() + 1);
+            assert_eq!(cached, Some(BLOB_A));
+            Err(E_OUTOFMEMORY.into())
+        },
+        |pso: &Arc<[u8]>| Ok(pso.clone()),
+        || Ok(()),
+        || reclaims.set(reclaims.get() + 1),
+    );
+
+    assert!(
+        matches!(outcome, CreateOutcome::OutOfMemory(ref e) if e.code() == E_OUTOFMEMORY),
+        "{outcome:?}"
+    );
+    assert_eq!(calls.get(), 2, "permanent OOM must attempt initial + 1 retry only");
+    assert_eq!(reclaims.get(), 1, "reclaim must run at most once");
+    assert_eq!(
+        fs::read(&blob_path).unwrap(),
+        original_bytes,
+        "valid disk blob must remain preserved after permanent OOM"
+    );
+
+    // If a shared request already spent its reclaim budget, a second call gets 0 reclaims and 1 attempt.
+    let second_calls = Cell::new(0usize);
+    let second_reclaims = Cell::new(0usize);
+    let second: CreateOutcome<Arc<[u8]>> = pipeline_in_outcome(
+        Some(&store),
+        PSO,
+        "mesh",
+        &mut reclaimed,
+        |_| {
+            second_calls.set(second_calls.get() + 1);
+            Err(E_OUTOFMEMORY.into())
+        },
+        |pso: &Arc<[u8]>| Ok(pso.clone()),
+        || Ok(()),
+        || second_reclaims.set(second_reclaims.get() + 1),
+    );
+    assert!(matches!(second, CreateOutcome::OutOfMemory(_)));
+    assert_eq!(second_calls.get(), 1);
+    assert_eq!(second_reclaims.get(), 0);
+}
+
+#[test]
+fn device_removed_oom_does_not_reclaim_or_retry_and_preserves_disk_blob() {
+    use std::cell::Cell;
+
+    for (err_hr, removed_hr) in [
+        (E_OUTOFMEMORY, DXGI_ERROR_DEVICE_REMOVED),
+        (E_OUTOFMEMORY, DXGI_ERROR_DEVICE_RESET),
+        (DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_REMOVED),
+        (DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_DEVICE_RESET),
+    ] {
+        let scratch = Scratch::new();
+        let store = disk(&scratch.0, A);
+        write(store.entries.as_deref().unwrap(), PSO, BLOB_A, true);
+        let blob_path = entry(&store);
+        let original_bytes = fs::read(&blob_path).unwrap();
+
+        let calls = Cell::new(0usize);
+        let reclaims = Cell::new(0usize);
+        let mut reclaimed = false;
+        let outcome: CreateOutcome<Arc<[u8]>> = pipeline_in_outcome(
+            Some(&store),
+            PSO,
+            "mesh",
+            &mut reclaimed,
+            |cached| {
+                calls.set(calls.get() + 1);
+                assert_eq!(cached, Some(BLOB_A));
+                Err(err_hr.into())
+            },
+            |pso: &Arc<[u8]>| Ok(pso.clone()),
+            || Err(removed_hr.into()),
+            || reclaims.set(reclaims.get() + 1),
+        );
+
+        assert!(
+            matches!(outcome, CreateOutcome::DeviceRemoved(ref e) if e.code() == removed_hr),
+            "expected DeviceRemoved({removed_hr:?}), got {outcome:?}"
+        );
+        assert_eq!(calls.get(), 1, "device-removed error must NEVER retry ({err_hr:?})");
+        assert_eq!(reclaims.get(), 0, "device-removed error must NEVER reclaim ({err_hr:?})");
+        assert!(!reclaimed);
+        assert_eq!(
+            fs::read(&blob_path).unwrap(),
+            original_bytes,
+            "valid disk blob must remain preserved on device removal"
+        );
+    }
+}

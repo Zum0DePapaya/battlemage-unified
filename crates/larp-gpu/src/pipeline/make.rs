@@ -38,7 +38,17 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::Shader;
-use super::host::{GraphicsState, HostPipeline};
+use super::host::{GraphicsState, HostCreateOutcome, HostPipeline};
+
+/// Maximum later readmissions permitted after an initial transient OOM failure
+/// (initial attempt + up to 3 readmissions = 4 total attempts before latching terminal `None`).
+const MAX_OOM_READMISSIONS: u32 = 3;
+/// Base cooldown before readmitting a pipeline after transient OOM (doubles each failure: 2s, 4s, 8s).
+const OOM_COOLDOWN_BASE_MS: u64 = 2_000;
+
+fn oom_cooldown_ms(failures: u32) -> u64 {
+    OOM_COOLDOWN_BASE_MS.saturating_mul(1u64 << failures.saturating_sub(1).min(4))
+}
 
 /// Exclusive intervals on the maker thread. Nested stages (notably a quad
 /// translation initializing its base shader) suspend their parent.
@@ -279,6 +289,13 @@ pub(crate) struct Pending {
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
+    /// Monotonic counter incremented whenever an attempt completes (terminal,
+    /// released unasked, or transient OOM) so concurrent waiters never hang.
+    completed_epoch: AtomicU64,
+    /// Number of OOM failures recorded so far (bounded by [`MAX_OOM_READMISSIONS`]).
+    oom_failures: AtomicU32,
+    /// Earliest host timestamp (ms) at which a transient-OOM pipeline may be readmitted (0: none).
+    oom_retry_after_ms: AtomicU64,
     /// Last draw timestamp in ms for `LARP_PIPELINE_TRIM` (opt-in on Alchemist).
     used_ms: AtomicU64,
     /// Serializes recreation and eviction, and counts draws still binding this PSO.
@@ -337,6 +354,84 @@ impl Pending {
         }
     }
 
+    fn finish_attempt_trace(&self) {
+        let mut attempt = self.attempt();
+        if let Some(mut r) = RECORDING.take() {
+            r.close_interval();
+            attempt.trace = r.trace;
+        }
+        attempt.published = Some(Instant::now());
+    }
+
+    fn notify_done(&self) {
+        let (lock, done) = &DONE;
+        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        done.notify_all();
+    }
+
+    /// Publishes terminal completion (`Some(pso)` or permanent `None`), advances
+    /// `completed_epoch`, and wakes every concurrent waiter.
+    fn finish_terminal(&self, made: Option<HostPipeline>) {
+        self.publish(made);
+        self.completed_epoch.fetch_add(1, Ordering::Release);
+        self.notify_done();
+    }
+
+    /// Completes an attempt that hit OOM on a healthy device:
+    /// - While within [`MAX_OOM_READMISSIONS`], does NOT permanently latch `None`;
+    ///   resets `queue_state` to `NOT_QUEUED` with exponential cooldown under `QUEUE`,
+    ///   advances `completed_epoch`, and wakes every concurrent waiter.
+    /// - Once the bounded readmission cap is exhausted, latches terminal `None`
+    ///   and wakes every concurrent waiter so permanent OOM cannot spin forever.
+    /// Returns `true` if deferred for bounded readmission, `false` if terminal `None` latched.
+    fn finish_oom(&self, now_ms: u64) -> bool {
+        let failures = self.oom_failures.fetch_add(1, Ordering::AcqRel) + 1;
+        if failures > MAX_OOM_READMISSIONS {
+            tracing::warn!(
+                pipeline = %self.key,
+                failures,
+                shaders = ?self.shaders,
+                "pipeline: permanent OOM after bounded readmissions; latching terminal none"
+            );
+            self.finish_terminal(None);
+            return false;
+        }
+        let cooldown_ms = oom_cooldown_ms(failures);
+        let retry_after = now_ms.saturating_add(cooldown_ms).max(1);
+        self.finish_attempt_trace();
+        {
+            let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            self.oom_retry_after_ms.store(retry_after, Ordering::Release);
+            self.queue_state.store(NOT_QUEUED, Ordering::Release);
+            self.completed_epoch.fetch_add(1, Ordering::Release);
+        }
+        self.notify_done();
+        tracing::warn!(
+            pipeline = %self.key,
+            attempt = failures,
+            max_readmissions = MAX_OOM_READMISSIONS,
+            cooldown_ms,
+            shaders = ?self.shaders,
+            "pipeline: transient OOM; deferring readmission until cooldown expires"
+        );
+        true
+    }
+
+    /// Whether a previously transient-OOM pipeline is eligible for readmission at `now_ms`.
+    fn can_readmit_oom(&self, now_ms: u64) -> bool {
+        if self.made.get().is_some() {
+            return false;
+        }
+        let retry_after = self.oom_retry_after_ms.load(Ordering::Acquire);
+        retry_after == 0 || now_ms >= retry_after
+    }
+
+    /// Whether the attempt snapshotted at `start_epoch` has finished (either
+    /// terminally or via transient OOM / unasked release).
+    fn attempt_completed(&self, start_epoch: u64) -> bool {
+        self.made.get().is_some() || self.completed_epoch.load(Ordering::Acquire) != start_epoch
+    }
+
     pub(crate) fn new(shaders: Vec<Arc<Shader>>, graphics: Option<Arc<GraphicsState>>) -> Pending {
         let described = graphics.as_deref().map(GraphicsState::describe);
         Self::new_described(shaders, graphics, described.as_deref().unwrap_or(""))
@@ -363,6 +458,9 @@ impl Pending {
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
             base: None,
+            completed_epoch: AtomicU64::new(0),
+            oom_failures: AtomicU32::new(0),
+            oom_retry_after_ms: AtomicU64::new(0),
             used_ms: AtomicU64::new(0),
             trim_lock: Mutex::new(0),
             trim_listed: AtomicBool::new(false),
@@ -388,24 +486,27 @@ impl Pending {
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
             base: Some(base.clone()),
+            completed_epoch: AtomicU64::new(0),
+            oom_failures: AtomicU32::new(0),
+            oom_retry_after_ms: AtomicU64::new(0),
             used_ms: AtomicU64::new(0),
             trim_lock: Mutex::new(0),
             trim_listed: AtomicBool::new(false),
         }
     }
 
-    /// Builds a fresh host pipeline (PR #376-scoped via `blobs::` inside `HostPipeline::new`).
-    fn host(&self) -> Option<HostPipeline> {
+    /// Builds a fresh host pipeline (PR #376-scoped via `blobs::` inside `HostPipeline::create`).
+    fn host(&self) -> HostCreateOutcome {
         match &self.base {
-            None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
+            None => HostPipeline::create(&self.shaders, self.graphics.as_deref(), false),
             Some(base) => {
-                let made = HostPipeline::new(&self.shaders, base.graphics.as_deref(), true);
-                if let Some(p) = &made {
+                let outcome = HostPipeline::create(&self.shaders, base.graphics.as_deref(), true);
+                if let HostCreateOutcome::Made(p) = &outcome {
                     tracing::debug!(shaders = ?self.shaders, pixel_stage_added = p.quad_stage, "quad mask variant: made");
                     #[cfg(feature = "diagnostics")]
                     crate::draw::quad_variant_made(p.quad_stage);
                 }
-                made
+                outcome
             }
         }
     }
@@ -443,18 +544,12 @@ impl Pending {
         if is_bad_key(&self.key) {
             SKIPPED_BAD.fetch_add(1, Ordering::Relaxed);
             tracing::warn!(pipeline = %self.key, shaders = ?self.shaders, "pipeline: not made, the driver's compiler crashed on it before (LARP_WARM_BAD=0: the list is unread)");
-            self.publish(None);
-            let (lock, done) = &DONE;
-            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-            done.notify_all();
+            self.finish_terminal(None);
             return;
         }
         if let Some(why) = left_out(&self.shaders) {
             tracing::info!(pipeline = %self.key, reason = why, "pipeline: left out");
-            self.publish(None);
-            let (lock, done) = &DONE;
-            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-            done.notify_all();
+            self.finish_terminal(None);
             return;
         }
         let host = || self.host();
@@ -511,30 +606,35 @@ impl Pending {
             skip,
             || {
                 forget_described();
-                let (made, passed) = super::blobs::unless_on_disk(warming, host);
+                let (outcome, passed) = super::blobs::unless_on_disk(warming, host);
                 let name = super::blobs::take_last_name();
+                let made_ok = matches!(outcome, HostCreateOutcome::Made(_));
                 let checked = match (decision, expected.as_deref()) {
                     (super::manifest::Warm::Verify, Some(expected)) => {
                         super::manifest::verified(&self.key, expected, name.as_deref())
                     }
                     _ => true,
                 };
-                if made.is_some() || passed {
+                if made_ok || passed {
                     super::manifest::note(&self.key, name, super::samplers::take_run_own());
                 } else if !checked {
                     super::manifest::forget(&self.key);
                 }
-                (made, passed)
+                if passed {
+                    (None, true)
+                } else {
+                    (Some(outcome), false)
+                }
             },
             || self.release_if_unasked(keep_resident),
             || {
                 forget_described();
-                let made = host();
-                if made.is_some() {
+                let outcome = host();
+                if matches!(outcome, HostCreateOutcome::Made(_)) {
                     let name = super::blobs::take_last_name();
                     super::manifest::note(&self.key, name, super::samplers::take_run_own());
                 }
-                made
+                Some(outcome)
             },
         );
         // Passed over and released: only now is it not made.
@@ -545,11 +645,26 @@ impl Pending {
         if skipped {
             super::manifest::SKIPPED.fetch_add(1, Ordering::Relaxed);
         }
-        let Some(made) = warmed else {
-            let (lock, done) = &DONE;
-            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-            done.notify_all();
+        let Some(outcome) = warmed else {
+            self.notify_done();
             return;
+        };
+        let made = match outcome {
+            Some(HostCreateOutcome::Made(pso)) => Some(pso),
+            Some(HostCreateOutcome::OutOfMemory(e)) => {
+                // Transient OOM: never permanently latch `None` on first failure;
+                // always wake concurrent waiters and bound later readmission.
+                tracing::debug!(pipeline = %self.key, error = %e, "pipeline: handling OOM creation outcome");
+                self.finish_oom(crate::host::now_ms());
+                return;
+            }
+            Some(HostCreateOutcome::DeviceRemoved(e)) => {
+                tracing::warn!(pipeline = %self.key, error = %e, "pipeline: device removed; publishing terminal none");
+                None
+            }
+            Some(HostCreateOutcome::OtherError)
+            | Some(HostCreateOutcome::PassedOver)
+            | None => None,
         };
         // A worker or the progress thread can pause retention while the driver builds.
         // A draw that asked meanwhile still wins under the queue lock in release_if_unasked.
@@ -562,7 +677,7 @@ impl Pending {
             }
             let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
             kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
-            self.publish(made);
+            self.finish_terminal(made);
         } else {
             RELEASED.fetch_add(1, Ordering::Relaxed);
             // On an Intel card under Windows the pipeline nobody took goes once the
@@ -573,11 +688,7 @@ impl Pending {
             } else {
                 drop(made);
             }
-        }
-        {
-            let (lock, done) = &DONE;
-            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-            done.notify_all();
+            self.notify_done();
         }
         #[cfg(feature = "diagnostics")]
         if let Some((count, first, last)) = self.dropped.lock().unwrap_or_else(|e| e.into_inner()).take() {
@@ -602,7 +713,8 @@ impl Pending {
             return false;
         }
         self.warmed.store(true, Ordering::Relaxed);
-        self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+        self.queue_state.store(NOT_QUEUED, Ordering::Release);
+        self.completed_epoch.fetch_add(1, Ordering::Release);
         true
     }
 
@@ -1274,36 +1386,37 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
     }
     if p.made.get().is_none() {
-        start(p, REQUESTED);
-        match budgeted_wait(
-            p.lasting(),
-            p.base.is_some(),
-            p.dropped_once.load(Ordering::Relaxed),
-            pipeline_wait_budget(),
-            quad_variant_waits(),
-        ) {
-            BudgetedWait::SkipQuadVariant => {
-                // `quad_mask` variant: `draw::State::quad_pipeline` seamlessly falls
-                // back to the already-compiled `base` pipeline while workers compile
-                // this variant in the background. Spend 0 ms of the frame's wait
-                // budget so normal pipelines keep the full budget.
-            }
-            BudgetedWait::Wait(budget) => {
-                wait_budgeted(p, frame, budget);
-                if p.made.get().is_none() {
-                    // This pipeline has now lost a draw to the budget once;
-                    // the next ask waits in full (below), so an unknown
-                    // one-time draw can only be lost once, never forever.
-                    p.dropped_once.store(true, Ordering::Relaxed);
+        if let StartOutcome::InFlight(epoch) = start_request(p, REQUESTED, crate::host::now_ms()) {
+            match budgeted_wait(
+                p.lasting(),
+                p.base.is_some(),
+                p.dropped_once.load(Ordering::Relaxed),
+                pipeline_wait_budget(),
+                quad_variant_waits(),
+            ) {
+                BudgetedWait::SkipQuadVariant => {
+                    // `quad_mask` variant: `draw::State::quad_pipeline` seamlessly falls
+                    // back to the already-compiled `base` pipeline while workers compile
+                    // this variant in the background. Spend 0 ms of the frame's wait
+                    // budget so normal pipelines keep the full budget.
                 }
-            }
-            BudgetedWait::DefaultPath => {
-                if waits_for_all() {
-                    wait_for(p, frame);
-                } else {
-                    wait(p, frame);
-                    if p.made.get().is_none() && p.lasting() && p.asked.load(Ordering::Relaxed) == frame {
-                        wait_lasting(p, frame);
+                BudgetedWait::Wait(budget) => {
+                    wait_budgeted(p, frame, budget, epoch);
+                    if !p.attempt_completed(epoch) {
+                        // This pipeline has now lost a draw to the budget once;
+                        // the next ask waits in full (below), so an unknown
+                        // one-time draw can only be lost once, never forever.
+                        p.dropped_once.store(true, Ordering::Relaxed);
+                    }
+                }
+                BudgetedWait::DefaultPath => {
+                    if waits_for_all() {
+                        wait_for(p, frame, epoch);
+                    } else {
+                        wait(p, frame, epoch);
+                        if !p.attempt_completed(epoch) && p.lasting() && p.asked.load(Ordering::Relaxed) == frame {
+                            wait_lasting(p, frame, epoch);
+                        }
                     }
                 }
             }
@@ -1372,7 +1485,9 @@ fn ensure_trimmed_pso<'a>(p: &'a Arc<Pending>, made: &HostPipeline) -> Option<Tr
     }
     pin_for_bind(p, || {
         if !made.pso.is_present() {
-            let again = p.host()?;
+            let HostCreateOutcome::Made(again) = p.host() else {
+                return None;
+            };
             made.pso.put(again.pso.into_pso());
             MADE_AGAIN.fetch_add(1, Ordering::Relaxed);
         }
@@ -1703,8 +1818,11 @@ fn blocked_ms() -> f64 {
 /// here, the title's next need is a compiler of its own beside the
 /// workers. (The budgeted waits leave compute to the workers: a compile
 /// can take many seconds, and those waits can end.)
-fn wait_for(p: &Arc<Pending>, frame: u64) {
+fn wait_for(p: &Arc<Pending>, frame: u64, epoch: u64) {
     let _zone = larp_tracy::zone!("pipeline: wait until made");
+    if p.attempt_completed(epoch) {
+        return;
+    }
     feeder();
     if IN_WAIT.fetch_add(1, Ordering::Relaxed) == 0 {
         let mut episode = EPISODE.lock().unwrap_or_else(|e| e.into_inner());
@@ -1725,7 +1843,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         }
     }
     let started = Instant::now();
-    let here = claim(p);
+    let here = !p.attempt_completed(epoch) && claim(p);
     if here {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineMake, frame);
         make_here(p);
@@ -1738,7 +1856,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         let (lock, done) = &DONE;
         let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut said = Duration::from_secs(60);
-        while p.made.get().is_none() {
+        while !p.attempt_completed(epoch) {
             held = done.wait_timeout(held, Duration::from_secs(1)).unwrap_or_else(|e| e.into_inner()).0;
             if started.elapsed() >= said {
                 said *= 2;
@@ -2030,8 +2148,11 @@ const LASTING_FRAME: Duration = Duration::from_secs(4);
 /// without its main thread advancing, `larp-loader` `hooks`). A compute
 /// pipeline is waited for, not made here: one can take a driver many
 /// seconds, and a wait can end.
-fn wait_lasting(p: &Arc<Pending>, frame: u64) {
+fn wait_lasting(p: &Arc<Pending>, frame: u64, epoch: u64) {
     let _zone = larp_tracy::zone!("pipeline: wait past the frame's budget");
+    if p.attempt_completed(epoch) {
+        return;
+    }
     /// The frame `frame_spent` is of; what was taken of it; what is
     /// banked ([`LASTING_BANK`]) and when that was last counted.
     struct Spent {
@@ -2064,11 +2185,11 @@ fn wait_lasting(p: &Arc<Pending>, frame: u64) {
         return;
     }
     let started = Instant::now();
-    if !p.computes() && claim(p) {
+    if !p.attempt_completed(epoch) && !p.computes() && claim(p) {
         make_here(p);
     } else {
         bump(p);
-        until_made(p, left);
+        until_made(p, left, epoch);
     }
     let whole = started.elapsed();
     BLOCKED_US.fetch_add(whole.as_micros() as u64, Ordering::Relaxed);
@@ -2109,13 +2230,13 @@ static KEPT_MS: AtomicU64 = AtomicU64::new(0);
 /// no maker to raise, and the next wake may be its own completion: the
 /// worker that takes it raises itself then, the ask being made before
 /// ([`boost_on_pop`]).
-fn until_made(p: &Pending, left: Duration) {
+fn until_made(p: &Pending, left: Duration, epoch: u64) {
     let started = Instant::now();
     let (lock, done) = &DONE;
     loop {
         boost_maker(p);
         let held = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if p.made.get().is_some() {
+        if p.attempt_completed(epoch) {
             break;
         }
         let rest = left.saturating_sub(started.elapsed());
@@ -2736,7 +2857,7 @@ fn run_with_frame_budget(
     crate::copystat::add(crate::copystat::C::PipelineWaitUs, whole.as_micros() as u64);
 }
 
-fn wait(p: &Pending, frame: u64) {
+fn wait(p: &Pending, frame: u64, epoch: u64) {
     let _zone = larp_tracy::zone!("pipeline: wait in the frame's budget");
     // The frame the budget belongs to, and what was waited of it (or is
     // taken by a thread waiting now).
@@ -2744,21 +2865,21 @@ fn wait(p: &Pending, frame: u64) {
     run_with_frame_budget(&SPENT, WAIT_BUDGET, frame, |left| {
         // (A graphics pipeline takes a driver well under the budget mostly;
         // one made here can take longer, and the frame's budget is spent then.)
-        if !p.computes() && claim(p) {
+        if !p.attempt_completed(epoch) && !p.computes() && claim(p) {
             make_here(p);
         } else {
-            until_made(p, left);
+            until_made(p, left, epoch);
         }
     });
 }
 
 /// Waits up to `budget` per title frame (shared across all threads) for a
 /// worker to finish `p`, never calling `make_here()` on the title thread.
-fn wait_budgeted(p: &Pending, frame: u64, budget: Duration) {
+fn wait_budgeted(p: &Pending, frame: u64, budget: Duration, epoch: u64) {
     let _zone = larp_tracy::zone!("pipeline: budgeted worker wait");
     static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
     run_with_frame_budget(&SPENT, budget, frame, |left| {
-        until_made(p, left);
+        until_made(p, left, epoch);
     });
 }
 
@@ -2892,22 +3013,44 @@ impl Queue {
 static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
 static AVAILABLE: Condvar = Condvar::new();
 
-/// Queues `p`, or puts it ahead of the queued for a draw that asks. Queue
-/// changes and worker claims happen under the same lock.
-fn start(p: &Arc<Pending>, priority: u8) {
-    // An ask looks under the lock ([`Queue::push`]): a worker may be about
-    // to release the pipeline it is making ([`Pending::make`]).
-    if priority != REQUESTED && p.queue_state.load(Ordering::Relaxed) >= priority {
-        return;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StartOutcome {
+    /// Already terminally published (`p.made.get().is_some()` or completed inline).
+    Ready,
+    /// Deferred by transient-OOM cooldown; caller must not block or spin.
+    Cooldown,
+    /// Queued or actively being made; `epoch` is linearized under `QUEUE`.
+    InFlight(u64),
+}
+
+/// Queues `p`, or puts it ahead of the queued for a draw that asks, returning
+/// the linearized attempt epoch for waiters or [`StartOutcome::Cooldown`] while
+/// transient-OOM backoff is active.
+fn start_request(p: &Arc<Pending>, priority: u8, now_ms: u64) -> StartOutcome {
+    if p.made.get().is_some() {
+        return StartOutcome::Ready;
     }
     if !workers() {
-        if p.queue_state.swap(MAKING, Ordering::Relaxed) == NOT_QUEUED {
+        if !p.can_readmit_oom(now_ms) {
+            return StartOutcome::Cooldown;
+        }
+        if p.queue_state
+            .compare_exchange(NOT_QUEUED, MAKING, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
             p.attempt().begin(None);
             p.make();
         }
-        return;
+        return StartOutcome::Ready;
     }
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    if p.made.get().is_some() {
+        return StartOutcome::Ready;
+    }
+    let prev = p.queue_state.load(Ordering::Acquire);
+    if prev == NOT_QUEUED && !p.can_readmit_oom(now_ms) {
+        return StartOutcome::Cooldown;
+    }
     if let Some(new) = queue.push(p, priority) {
         if new {
             let waiting = WAITING.fetch_add(1, Ordering::Relaxed) + 1;
@@ -2916,6 +3059,18 @@ fn start(p: &Arc<Pending>, priority: u8) {
         }
         AVAILABLE.notify_one();
     }
+    StartOutcome::InFlight(p.completed_epoch.load(Ordering::Acquire))
+}
+
+/// Queues `p`, or puts it ahead of the queued for a draw that asks. Queue
+/// changes and worker claims happen under the same lock.
+fn start(p: &Arc<Pending>, priority: u8) {
+    // An ask looks under the lock ([`Queue::push`]): a worker may be about
+    // to release the pipeline it is making ([`Pending::make`]).
+    if priority != REQUESTED && p.queue_state.load(Ordering::Relaxed) >= priority {
+        return;
+    }
+    let _ = start_request(p, priority, crate::host::now_ms());
 }
 
 fn next(worker: usize) -> Arc<Pending> {
@@ -5631,6 +5786,128 @@ mod tests {
         assert!(waited, "worker 2 must wait while commit headroom is low");
         assert_eq!(sleeps, 1, "worker 2 wakes as soon as the hold ends");
         assert!(!waiting.load(Ordering::Relaxed), "waiting flag clears after wait ends");
+    }
+}
+
+#[cfg(test)]
+mod oom_readmission_tests {
+    use super::*;
+
+    fn test_pending(name: &str) -> Arc<Pending> {
+        Arc::new(Pending::new_described(Vec::new(), None, name))
+    }
+
+    #[test]
+    fn transient_oom_wakes_all_concurrent_waiters_and_allows_bounded_readmission_after_cooldown() {
+        let p = test_pending("transient-oom-waiters");
+        p.queue_state.store(MAKING, Ordering::Release);
+        let epoch0 = p.completed_epoch.load(Ordering::Acquire);
+        assert!(!p.attempt_completed(epoch0));
+
+        // 4 concurrent waiters block on `DONE` waiting for attempt `epoch0`.
+        let ready = std::sync::Barrier::new(5);
+        let woken = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                let p = &p;
+                let ready = &ready;
+                let woken = &woken;
+                s.spawn(move || {
+                    ready.wait();
+                    until_made(p, Duration::from_secs(5), epoch0);
+                    assert!(p.attempt_completed(epoch0));
+                    woken.fetch_add(1, Ordering::Relaxed);
+                });
+            }
+            ready.wait();
+            std::thread::sleep(Duration::from_millis(20));
+            // Transient OOM at t = 10_000 ms: does NOT latch permanent None, resets queue_state, wakes all waiters.
+            assert!(p.finish_oom(10_000));
+        });
+
+        assert_eq!(woken.load(Ordering::Relaxed), 4);
+        assert!(p.made.get().is_none(), "transient OOM must not permanently latch None");
+        assert_eq!(p.queue_state.load(Ordering::Acquire), NOT_QUEUED);
+        assert_eq!(p.oom_failures.load(Ordering::Acquire), 1);
+        assert_ne!(p.completed_epoch.load(Ordering::Acquire), epoch0);
+
+        // Cooldown (2_000 ms) blocks immediate spin; expires cleanly at t = 12_000 ms.
+        assert!(!p.can_readmit_oom(10_000));
+        assert!(!p.can_readmit_oom(11_999));
+        assert!(p.can_readmit_oom(12_000));
+    }
+
+    #[test]
+    fn permanent_oom_wakes_concurrent_waiters_and_latches_terminal_none_at_cap() {
+        let p = test_pending("permanent-oom-cap");
+        let mut now = 1_000u64;
+        // First MAX_OOM_READMISSIONS failures defer with exponential cooldowns (2s, 4s, 8s).
+        for attempt in 1..=MAX_OOM_READMISSIONS {
+            p.queue_state.store(MAKING, Ordering::Release);
+            let epoch = p.completed_epoch.load(Ordering::Acquire);
+            assert!(p.finish_oom(now), "attempt {attempt} should stay readmittable");
+            assert!(p.made.get().is_none());
+            assert!(p.attempt_completed(epoch));
+            let expected_cd = oom_cooldown_ms(attempt);
+            assert!(!p.can_readmit_oom(now + expected_cd - 1));
+            assert!(p.can_readmit_oom(now + expected_cd));
+            now += expected_cd;
+        }
+
+        // Next OOM exceeds MAX_OOM_READMISSIONS: latches terminal None and wakes all concurrent waiters.
+        p.queue_state.store(MAKING, Ordering::Release);
+        let final_epoch = p.completed_epoch.load(Ordering::Acquire);
+        let ready = std::sync::Barrier::new(5);
+        let woken = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                let p = &p;
+                let ready = &ready;
+                let woken = &woken;
+                s.spawn(move || {
+                    ready.wait();
+                    until_made(p, Duration::from_secs(5), final_epoch);
+                    assert!(matches!(p.made.get(), Some(None)));
+                    woken.fetch_add(1, Ordering::Relaxed);
+                });
+            }
+            ready.wait();
+            std::thread::sleep(Duration::from_millis(20));
+            assert!(!p.finish_oom(now), "permanent OOM past cap must latch terminal None");
+        });
+        assert_eq!(woken.load(Ordering::Relaxed), 4);
+        assert!(matches!(p.made.get(), Some(None)));
+        assert!(!p.can_readmit_oom(u64::MAX), "terminal None must never readmit again");
+    }
+
+    #[test]
+    fn device_removed_publishes_terminal_none_and_wakes_waiters_immediately() {
+        let p = test_pending("device-removed-terminal");
+        p.queue_state.store(MAKING, Ordering::Release);
+        let epoch = p.completed_epoch.load(Ordering::Acquire);
+        let ready = std::sync::Barrier::new(4);
+        let woken = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..3 {
+                let p = &p;
+                let ready = &ready;
+                let woken = &woken;
+                s.spawn(move || {
+                    ready.wait();
+                    until_made(p, Duration::from_secs(5), epoch);
+                    assert!(matches!(p.made.get(), Some(None)));
+                    woken.fetch_add(1, Ordering::Relaxed);
+                });
+            }
+            ready.wait();
+            std::thread::sleep(Duration::from_millis(20));
+            // DeviceRemoved immediately publishes terminal None with 0 readmissions.
+            p.finish_terminal(None);
+        });
+        assert_eq!(woken.load(Ordering::Relaxed), 3);
+        assert!(matches!(p.made.get(), Some(None)));
+        assert_eq!(p.oom_failures.load(Ordering::Acquire), 0);
+        assert!(!p.can_readmit_oom(u64::MAX));
     }
 }
 

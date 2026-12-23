@@ -15,6 +15,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::PCSTR;
 
+use super::blobs::CreateOutcome;
 use super::{Shader, Translated};
 use crate::host::host;
 
@@ -751,6 +752,16 @@ pub(crate) struct HostPipeline {
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
 }
 
+/// Typed outcome of building a [`HostPipeline`], preserving `DeviceRemoved` and
+/// `OutOfMemory` instead of collapsing them to generic refusal.
+pub(crate) enum HostCreateOutcome {
+    Made(HostPipeline),
+    PassedOver,
+    DeviceRemoved(windows::core::Error),
+    OutOfMemory(windows::core::Error),
+    OtherError,
+}
+
 /// How [`with_rect_fallback`] ended.
 #[derive(Debug)]
 enum Fallback<T> {
@@ -759,49 +770,71 @@ enum Fallback<T> {
     /// Its blob is on disk: not made now (`super::blobs::unless_on_disk`),
     /// and not refused.
     PassedOver,
+    /// The host device was lost/removed: never fall back.
+    DeviceRemoved(windows::core::Error),
+    /// The host hit OOM after its bounded reclaim/retry: never fall back.
+    OutOfMemory(windows::core::Error),
     /// The host refused it.
     Refused(windows::core::Error),
 }
 
-/// A graphics pipeline by `make(with_gs)`: with the rectangle geometry
-/// stage if `gs`, once more without it (after `retrying`) if the host
-/// refused that. A creation `passed_over` says was passed over, the first
-/// or the one without the geometry stage, is neither tried again nor
-/// refused.
+/// A graphics pipeline by `make(with_gs)`: with the rectangle geometry stage
+/// if `gs`, once more without it (after `retrying`) ONLY when the host refused
+/// it with a non-OOM, non-device-loss error. `PassedOver`, `DeviceRemoved`,
+/// and `OutOfMemory` short-circuit immediately without fallback retries.
+fn with_rect_fallback_outcome<T>(
+    gs: bool,
+    mut make: impl FnMut(bool) -> CreateOutcome<T>,
+    retrying: impl FnOnce(),
+) -> Fallback<T> {
+    let first = make(gs);
+    let (second, with_gs) = match first {
+        CreateOutcome::Ok(pso) => return Fallback::Made(pso, gs),
+        CreateOutcome::PassedOver => return Fallback::PassedOver,
+        CreateOutcome::DeviceRemoved(e) => return Fallback::DeviceRemoved(e),
+        CreateOutcome::OutOfMemory(e) => return Fallback::OutOfMemory(e),
+        CreateOutcome::OtherError(_) if gs => {
+            retrying();
+            (make(false), false)
+        }
+        CreateOutcome::OtherError(e) => return Fallback::Refused(e),
+    };
+    match second {
+        CreateOutcome::Ok(pso) => Fallback::Made(pso, with_gs),
+        CreateOutcome::PassedOver => Fallback::PassedOver,
+        CreateOutcome::DeviceRemoved(e) => Fallback::DeviceRemoved(e),
+        CreateOutcome::OutOfMemory(e) => Fallback::OutOfMemory(e),
+        CreateOutcome::OtherError(e) => Fallback::Refused(e),
+    }
+}
+
+#[cfg(test)]
 fn with_rect_fallback<T>(
     gs: bool,
     mut make: impl FnMut(bool) -> windows::core::Result<T>,
     passed_over: impl Fn() -> bool,
     retrying: impl FnOnce(),
 ) -> Fallback<T> {
-    let made = make(gs);
-    if made.is_err() && passed_over() {
-        return Fallback::PassedOver;
-    }
-    let (made, gs) = match made {
-        Err(_) if gs => {
-            retrying();
-            (make(false), false)
-        }
-        made => (made, gs),
-    };
-    match made {
-        Ok(pso) => Fallback::Made(pso, gs),
-        Err(_) if passed_over() => Fallback::PassedOver,
-        Err(e) => Fallback::Refused(e),
-    }
+    with_rect_fallback_outcome(
+        gs,
+        |with_gs| match make(with_gs) {
+            Ok(pso) => CreateOutcome::Ok(pso),
+            Err(_) if passed_over() => CreateOutcome::PassedOver,
+            Err(e) => CreateOutcome::OtherError(e),
+        },
+        retrying,
+    )
 }
 
 fn should_clear_gs(has_rect_gs: bool, with_gs: bool) -> bool {
     has_rect_gs && !with_gs
 }
 
-fn with_tri_gs_standin_fallback<T, S>(
+fn with_tri_gs_standin_fallback_outcome<T, S>(
     made: Fallback<T>,
     has_tri_gs: bool,
     translate_standin: impl FnOnce() -> Option<S>,
-    mut make_standin: impl FnMut(&S) -> windows::core::Result<T>,
-    passed_over: impl Fn() -> bool,
+    mut make_standin: impl FnMut(&S) -> CreateOutcome<T>,
     retrying: impl FnOnce(&windows::core::Error),
 ) -> Fallback<T> {
     let e = match made {
@@ -813,28 +846,61 @@ fn with_tri_gs_standin_fallback<T, S>(
     };
     retrying(&e);
     match make_standin(&standin) {
-        Ok(pso) => Fallback::Made(pso, false),
-        Err(_) if passed_over() => Fallback::PassedOver,
-        Err(e2) => Fallback::Refused(e2),
+        CreateOutcome::Ok(pso) => Fallback::Made(pso, false),
+        CreateOutcome::PassedOver => Fallback::PassedOver,
+        CreateOutcome::DeviceRemoved(e2) => Fallback::DeviceRemoved(e2),
+        CreateOutcome::OutOfMemory(e2) => Fallback::OutOfMemory(e2),
+        CreateOutcome::OtherError(e2) => Fallback::Refused(e2),
     }
 }
 
+#[cfg(test)]
+fn with_tri_gs_standin_fallback<T, S>(
+    made: Fallback<T>,
+    has_tri_gs: bool,
+    translate_standin: impl FnOnce() -> Option<S>,
+    mut make_standin: impl FnMut(&S) -> windows::core::Result<T>,
+    passed_over: impl Fn() -> bool,
+    retrying: impl FnOnce(&windows::core::Error),
+) -> Fallback<T> {
+    with_tri_gs_standin_fallback_outcome(
+        made,
+        has_tri_gs,
+        translate_standin,
+        |standin| match make_standin(standin) {
+            Ok(pso) => CreateOutcome::Ok(pso),
+            Err(_) if passed_over() => CreateOutcome::PassedOver,
+            Err(e) => CreateOutcome::OtherError(e),
+        },
+        retrying,
+    )
+}
+
 /// Logs a pipeline that gets no host pipeline, once per reason.
-fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline> {
+fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> HostCreateOutcome {
     static SEEN: std::sync::Mutex<Vec<&str>> = std::sync::Mutex::new(Vec::new());
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     if !seen.contains(&reason) {
         seen.push(reason);
         tracing::warn!(?shaders, "host pipeline: none for this pipeline, {reason}");
     }
-    None
+    HostCreateOutcome::OtherError
 }
 
 impl HostPipeline {
-    /// A host pipeline for vertex and pixel shaders with the graphics
-    /// state `g`, or for one compute shader. With `quad`, the quad mask
-    /// variant of the graphics one (`super::quad_pipeline`).
+    /// Convenience wrapper returning `Option<HostPipeline>` for callers that do
+    /// not distinguish OOM/device-loss from refusal (e.g. offline warm).
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool) -> Option<HostPipeline> {
+        match Self::create(shaders, g, quad) {
+            HostCreateOutcome::Made(pso) => Some(pso),
+            _ => None,
+        }
+    }
+
+    /// Builds a host pipeline carrying typed outcomes (`Made` / `PassedOver` /
+    /// `DeviceRemoved` / `OutOfMemory` / `OtherError`) with at most one shared
+    /// emergency OOM reclaim + retry per creation request.
+    pub(crate) fn create(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool) -> HostCreateOutcome {
         let _desc = super::make::stage(super::make::Stage::Desc);
         let _zone = larp_tracy::zone!("host pipeline", "{shaders:?}");
         // For the report when the host device is removed: what this thread
@@ -861,7 +927,12 @@ impl HostPipeline {
         }
         // The variant's pixel stage where the pipeline has none.
         let quad_stage = match (quad, find("pixel"), mesh.or(find("vertex"))) {
-            (true, None, Some(first)) => Some(super::quad_mask_stage(first)?),
+            (true, None, Some(first)) => {
+                let Some(stage) = super::quad_mask_stage(first) else {
+                    return HostCreateOutcome::OtherError;
+                };
+                Some(stage)
+            }
             _ => None,
         };
         // Each stage, and whether it runs its program's quad mask variant.
@@ -878,16 +949,20 @@ impl HostPipeline {
             stages.extend(quad_stage.as_ref().map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL, false)));
             stages
         };
-        if mesh.is_some() && !host()?.mesh_shaders() {
+        let Some(host) = host() else {
+            return HostCreateOutcome::OtherError;
+        };
+        if mesh.is_some() && !host.mesh_shaders() {
             return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
         }
         fn translation(s: &Shader, quad: bool) -> Option<&Translated> {
             if quad { s.quad_translated() } else { s.translated() }
         }
         for &(s, _, quad) in &stages {
-            translation(s, quad)?;
+            if translation(s, quad).is_none() {
+                return HostCreateOutcome::OtherError;
+            }
         }
-        let host = host()?;
         // The adapter does not change for the process: ask DXGI once, not
         // once per pipeline.
         static IS_AMD: OnceLock<bool> = OnceLock::new();
@@ -906,16 +981,21 @@ impl HostPipeline {
         // root views so hot per-draw constants stay in the first user-data
         // SGPRs instead of spilling behind another stage's descriptors.
         let user_data = if constants_first(is_amd) {
-            let wanted = stages
+            let Some(wanted) = stages
                 .iter()
                 .map(|&(shader, visibility, quad)| Some((translation(shader, quad)?.host.user_data_dwords(), visibility)))
-                .collect::<Option<Vec<_>>>()?;
+                .collect::<Option<Vec<_>>>()
+            else {
+                return HostCreateOutcome::OtherError;
+            };
             hoist_user_data(&mut params, &wanted)
         } else {
             vec![None; stages.len()]
         };
         for (k, &(shader, visibility, quad)) in stages.iter().enumerate() {
-            let translated = translation(shader, quad)?;
+            let Some(translated) = translation(shader, quad) else {
+                return HostCreateOutcome::OtherError;
+            };
             let t = &translated.host;
             let mut stage = Stage {
                 shader: shader.clone(),
@@ -983,7 +1063,10 @@ impl HostPipeline {
                                 | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
                             OffsetInDescriptorsFromTableStart: 0,
                         }));
-                        let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last()?;
+                        let Some(last_range) = ranges.last() else {
+                            return HostCreateOutcome::OtherError;
+                        };
+                        let range: *const D3D12_DESCRIPTOR_RANGE1 = &**last_range;
                         out.push((slot, params.len() as u32));
                         params.push(D3D12_ROOT_PARAMETER1 {
                             ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
@@ -1044,13 +1127,32 @@ impl HostPipeline {
         let (root, mut root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some(), deny) {
             Ok(root) => root,
             Err(e) => {
-                tracing::warn!(error = %e, ?shaders, "host root signature: refused");
-                return None;
+                // SAFETY: plain query on a live D3D12 device.
+                let classified = super::blobs::classify_create_error::<()>(e, || unsafe {
+                    host.device.GetDeviceRemovedReason()
+                });
+                return match classified {
+                    CreateOutcome::DeviceRemoved(err) => {
+                        tracing::warn!(error = %err, ?shaders, "host root signature: device removed");
+                        HostCreateOutcome::DeviceRemoved(err)
+                    }
+                    CreateOutcome::OutOfMemory(err) => {
+                        tracing::warn!(error = %err, ?shaders, "host root signature: out of memory");
+                        HostCreateOutcome::OutOfMemory(err)
+                    }
+                    CreateOutcome::OtherError(err) => {
+                        tracing::warn!(error = %err, ?shaders, "host root signature: refused");
+                        HostCreateOutcome::OtherError
+                    }
+                    CreateOutcome::Ok(_) | CreateOutcome::PassedOver => unreachable!(),
+                };
             }
         };
         drop(root_time);
         // Only names the cached blobs from here on.
         root_blob.extend(places);
+        // Shared across every creation call in this request (at most 1× reclaim+retry).
+        let mut reclaimed = false;
         let code = |i: usize| {
             stages.get(i).and_then(|&(s, _, quad)| translation(s, quad)).map_or(
                 D3D12_SHADER_BYTECODE::default(),
@@ -1074,9 +1176,11 @@ impl HostPipeline {
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
-            let made = super::blobs::pipeline(
+            let made = super::blobs::pipeline_outcome(
                 &name,
                 "compute",
+                &host.device,
+                &mut reclaimed,
                 // SAFETY: the description points at live data; the cached
                 // blob outlives the call.
                 |cached| unsafe {
@@ -1084,17 +1188,27 @@ impl HostPipeline {
                 },
             );
             let pso = match made {
-                Ok(pso) => pso,
-                Err(_) if super::blobs::passed_over() => return None,
-                Err(e) => {
+                CreateOutcome::Ok(pso) => pso,
+                CreateOutcome::PassedOver => return HostCreateOutcome::PassedOver,
+                CreateOutcome::DeviceRemoved(e) => {
+                    tracing::warn!(error = %e, ?shaders, "host pipeline: device removed");
+                    host.log_messages();
+                    return HostCreateOutcome::DeviceRemoved(e);
+                }
+                CreateOutcome::OutOfMemory(e) => {
+                    tracing::warn!(error = %e, ?shaders, "host pipeline: out of memory after bounded reclaim");
+                    host.log_messages();
+                    return HostCreateOutcome::OutOfMemory(e);
+                }
+                CreateOutcome::OtherError(e) => {
                     tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
                     host.log_messages();
-                    return None;
+                    return HostCreateOutcome::OtherError;
                 }
             };
             tracing::trace!(?shaders, "host pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
-            return Some(HostPipeline {
+            return HostCreateOutcome::Made(HostPipeline {
                 compute: true,
                 mesh: false,
                 has_depth: false,
@@ -1171,19 +1285,39 @@ impl HostPipeline {
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
-            let pso = match mesh_pipeline(&host.device, &root, mesh_code, pixel_code, g, sample_mask, depth_bounds, &name) {
-                Ok(pso) => pso,
+            let pso = match mesh_pipeline(
+                &host.device,
+                &root,
+                mesh_code,
+                pixel_code,
+                g,
+                sample_mask,
+                depth_bounds,
+                &name,
+                &mut reclaimed,
+            ) {
+                CreateOutcome::Ok(pso) => pso,
                 // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
-                Err(_) if super::blobs::passed_over() => return None,
-                Err(e) => {
+                CreateOutcome::PassedOver => return HostCreateOutcome::PassedOver,
+                CreateOutcome::DeviceRemoved(e) => {
+                    tracing::warn!(error = %e, ?shaders, "host mesh pipeline: device removed");
+                    host.log_messages();
+                    return HostCreateOutcome::DeviceRemoved(e);
+                }
+                CreateOutcome::OutOfMemory(e) => {
+                    tracing::warn!(error = %e, ?shaders, "host mesh pipeline: out of memory after bounded reclaim");
+                    host.log_messages();
+                    return HostCreateOutcome::OutOfMemory(e);
+                }
+                CreateOutcome::OtherError(e) => {
                     tracing::warn!(error = %e, ?shaders, "host mesh pipeline: refused");
                     host.log_messages();
-                    return None;
+                    return HostCreateOutcome::OtherError;
                 }
             };
             tracing::trace!(?shaders, "host mesh pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
-            return Some(HostPipeline {
+            return HostCreateOutcome::Made(HostPipeline {
                 compute: false,
                 mesh: true,
                 has_depth: g.depth_format.0 != 0,
@@ -1210,7 +1344,10 @@ impl HostPipeline {
         let mut rect_gs = None;
         if g.topology.0 == RECTANGLES {
             let ps = stages.get(1).and_then(|&(s, _, quad)| translation(s, quad));
-            let vs = &stages[0].0.translated()?.host.dxil;
+            let Some(vs_translated) = stages[0].0.translated() else {
+                return HostCreateOutcome::OtherError;
+            };
+            let vs = &vs_translated.host.dxil;
             match larp_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
                 Ok(gs) => rect_gs = Some(gs),
                 Err(e) => tracing::warn!(error = %e, ?shaders, "rectangle geometry stage: not made, the draws fall back"),
@@ -1282,13 +1419,15 @@ impl HostPipeline {
                 None => super::blobs::name("graphics", &root_blob, &[dxil(0), dxil(1)], &state),
             },
         };
-        let make = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, name: &str| {
+        let mut make = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, name: &str| {
             if depth_bounds {
-                return graphics_depth_bounds_pipeline(&host.device, &root, desc, g.depth1(), name);
+                return graphics_depth_bounds_pipeline(&host.device, &root, desc, g.depth1(), name, &mut reclaimed);
             }
-            super::blobs::pipeline(
+            super::blobs::pipeline_outcome(
                 name,
                 "graphics",
+                &host.device,
+                &mut reclaimed,
                 // SAFETY: the description points at live data; the cached
                 // blob outlives the call.
                 |cached| unsafe {
@@ -1299,7 +1438,7 @@ impl HostPipeline {
         // Before the host compiles it: a crash in the driver's compiler
         // leaves this line without the "made" line after it.
         tracing::trace!(?shaders, "host pipeline: creating");
-        let made = with_rect_fallback(
+        let made = with_rect_fallback_outcome(
             rect_gs.is_some(),
             |with_gs| {
                 if should_clear_gs(rect_gs.is_some(), with_gs) {
@@ -1307,13 +1446,12 @@ impl HostPipeline {
                 }
                 make(&desc, &name(rect_gs.as_ref().filter(|_| with_gs)))
             },
-            super::blobs::passed_over,
             || {
                 tracing::warn!(?shaders, "host pipeline: refused with the rectangle geometry stage, made again without it");
                 host.log_messages();
             },
         );
-        let made = with_tri_gs_standin_fallback(
+        let made = with_tri_gs_standin_fallback_outcome(
             made,
             rect_gs.is_none() && tri_gs.is_some(),
             || super::translated_with_triangles(stages[1].0, stages[1].2, 2),
@@ -1331,7 +1469,6 @@ impl HostPipeline {
                 );
                 make(&desc, &standin_name)
             },
-            super::blobs::passed_over,
             |e| {
                 tracing::warn!(error = %e, ?shaders, "host pipeline: refused with barycentrics geometry stage, retrying with stand-in pixel shader");
                 host.log_messages();
@@ -1345,11 +1482,21 @@ impl HostPipeline {
                 pso
             }
             // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
-            Fallback::PassedOver => return None,
+            Fallback::PassedOver => return HostCreateOutcome::PassedOver,
+            Fallback::DeviceRemoved(e) => {
+                tracing::warn!(error = %e, ?shaders, "host pipeline: device removed");
+                host.log_messages();
+                return HostCreateOutcome::DeviceRemoved(e);
+            }
+            Fallback::OutOfMemory(e) => {
+                tracing::warn!(error = %e, ?shaders, "host pipeline: out of memory after bounded reclaim");
+                host.log_messages();
+                return HostCreateOutcome::OutOfMemory(e);
+            }
             Fallback::Refused(e) => {
                 tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
                 host.log_messages();
-                return None;
+                return HostCreateOutcome::OtherError;
             }
         };
         tracing::trace!(?shaders, "host pipeline: made");
@@ -1364,7 +1511,7 @@ impl HostPipeline {
             cull = g.rasterizer.CullMode.0,
             "host pipeline: graphics state"
         );
-        Some(HostPipeline {
+        HostCreateOutcome::Made(HostPipeline {
             compute: false,
             mesh: false,
             has_depth: g.depth_format.0 != 0,
@@ -1444,7 +1591,8 @@ fn stream_pipeline<S>(
     stream: &mut S,
     name: &str,
     kind: &str,
-) -> windows::core::Result<ID3D12PipelineState> {
+    reclaimed: &mut bool,
+) -> CreateOutcome<ID3D12PipelineState> {
     use windows::core::Interface;
     /// The stream with a cached pipeline after its subobjects
     /// (`pipeline::blobs`).
@@ -1458,19 +1606,27 @@ fn stream_pipeline<S>(
         pPipelineStateSubobjectStream: std::ptr::from_mut(stream).cast(),
     };
     let cast;
-    let device = match device2(device) {
-        Some(device) => device,
-        None => {
-            cast = device.cast::<ID3D12Device2>()?;
-            &cast
-        }
+    let dev2 = match device2(device) {
+        Some(device2) => device2,
+        None => match device.cast::<ID3D12Device2>() {
+            Ok(d) => {
+                cast = d;
+                &cast
+            }
+            Err(e) => {
+                // SAFETY: plain query on a live D3D12 device.
+                return super::blobs::classify_create_error(e, || unsafe { device.GetDeviceRemovedReason() });
+            }
+        },
     };
-    super::blobs::pipeline(
+    super::blobs::pipeline_outcome(
         name,
         kind,
+        device,
+        reclaimed,
         |cached| match cached {
             // SAFETY: the stream holds whole subobjects pointing at live data.
-            None => unsafe { device.CreatePipelineState(&desc) },
+            None => unsafe { dev2.CreatePipelineState(&desc) },
             Some(_) => {
                 let mut with = Cached {
                     // SAFETY: subobjects of plain data and borrowed
@@ -1483,7 +1639,7 @@ fn stream_pipeline<S>(
                     pPipelineStateSubobjectStream: std::ptr::from_mut(&mut with).cast(),
                 };
                 // SAFETY: as above; the cached blob outlives the call.
-                unsafe { device.CreatePipelineState(&desc) }
+                unsafe { dev2.CreatePipelineState(&desc) }
             }
         },
     )
@@ -1516,7 +1672,8 @@ fn graphics_depth_bounds_pipeline(
     d: &D3D12_GRAPHICS_PIPELINE_STATE_DESC,
     depth: D3D12_DEPTH_STENCIL_DESC1,
     name: &str,
-) -> windows::core::Result<ID3D12PipelineState> {
+    reclaimed: &mut bool,
+) -> CreateOutcome<ID3D12PipelineState> {
     use windows::core::Interface;
     #[repr(C)]
     struct Stream {
@@ -1560,13 +1717,13 @@ fn graphics_depth_bounds_pipeline(
     };
     if d.GS.pShaderBytecode.is_null() {
         let mut stream = base;
-        stream_pipeline(device, &mut stream, name, "graphics")
+        stream_pipeline(device, &mut stream, name, "graphics", reclaimed)
     } else {
         let mut stream = StreamGs {
             base,
             gs: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS, d.GS),
         };
-        stream_pipeline(device, &mut stream, name, "graphics")
+        stream_pipeline(device, &mut stream, name, "graphics", reclaimed)
     }
 }
 
@@ -1655,7 +1812,8 @@ fn mesh_pipeline(
     sample_mask: u32,
     depth_bounds: bool,
     name: &str,
-) -> windows::core::Result<ID3D12PipelineState> {
+    reclaimed: &mut bool,
+) -> CreateOutcome<ID3D12PipelineState> {
     use windows::core::Interface;
     #[repr(C)]
     struct Stream<D> {
@@ -1671,7 +1829,7 @@ fn mesh_pipeline(
         samples: Sub<DXGI_SAMPLE_DESC>,
         topology: Sub<D3D12_PRIMITIVE_TOPOLOGY_TYPE>,
     }
-    let build = |depth: Sub<_>| {
+    let build = |depth: Sub<_>, reclaimed: &mut bool| {
         let mut stream = Stream {
             root: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root.as_raw()),
             ms: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, ms),
@@ -1688,7 +1846,7 @@ fn mesh_pipeline(
                 D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
             ),
         };
-        stream_pipeline(device, &mut stream, name, "mesh")
+        stream_pipeline(device, &mut stream, name, "mesh", reclaimed)
     };
     if depth_bounds {
         let mut stream = Stream {
@@ -1707,9 +1865,9 @@ fn mesh_pipeline(
                 D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
             ),
         };
-        stream_pipeline(device, &mut stream, name, "mesh")
+        stream_pipeline(device, &mut stream, name, "mesh", reclaimed)
     } else {
-        build(Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, g.depth))
+        build(Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, g.depth), reclaimed)
     }
 }
 
