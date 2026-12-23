@@ -1489,12 +1489,61 @@ fn touch(used: &AtomicU64, now: u64) {
     }
 }
 
+/// Identity predicate for [`store_ready_for_view`]: when `resolved` is
+/// present, a UAV view is store-ready ONLY if the resolved copy is not
+/// uploaded AND its host buffer matches the resource actually installed in the
+/// descriptor slot — even when `shader_stores` is true (catches concurrent
+/// backing remap between slot creation and resolution).
+fn store_ready_for_identity<R: PartialEq>(
+    is_uav: bool,
+    shader_stores: bool,
+    resource: Option<&R>,
+    resolved: Option<(bool, &R)>,
+) -> bool {
+    if !is_uav {
+        return true;
+    }
+    match resolved {
+        Some((uploaded, copy_res)) => !uploaded && resource == Some(copy_res),
+        None => shader_stores,
+    }
+}
+
 /// A second lookup can race a change of copy. Only trust a non-uploaded
 /// answer if it is the resource the descriptor actually shows.
 fn store_ready_for_view(view: &View, resource: &super::host::Kept, resolved: Option<&Resolved>) -> bool {
-    !matches!(view, View::Unordered(..) | View::Placed(true, ..))
-        || crate::draw::shader_stores()
-        || resolved.is_some_and(|(copy, _, _)| !copy.uploaded() && resource.as_ref() == Some(&copy.buffer))
+    let is_uav = matches!(view, View::Unordered(..) | View::Placed(true, ..));
+    store_ready_for_identity(
+        is_uav,
+        crate::draw::shader_stores(),
+        resource.as_ref(),
+        resolved.map(|(copy, _, _)| (copy.uploaded(), &copy.buffer)),
+    )
+}
+
+/// Give the test buffer the same table entry a streamed piece carries.
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn name_test_piece(handle: u64, place: u64) {
+    let r = super::staged_record(handle).unwrap();
+    let (entry, generation) = named(u64::from(r.generation) << 32 | u64::from(r.i), place).unwrap();
+    super::write_words(handle, r.i, r.generation, Some(entry_words(&r, entry, generation)));
+}
+
+/// Eviction retires the newly made slot while the recording list still holds it.
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn retired_store_slot(index: u32, mirror: &crate::shadow::Shadow) -> bool {
+    let order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
+    order.ended.iter().any(|(_, ended)| {
+        matches!(
+            ended,
+            Ended::Kept(k)
+                if k.staged.index == index
+                    && k.store_ready
+                    && k.staged.resource.as_ref() == Some(&mirror.buffer)
+        )
+    })
 }
 
 fn kept_view_usable(store_ready: bool) -> bool {
@@ -3035,6 +3084,40 @@ mod tests {
              old p50={op50:.2}us p95={op95:.2}us p99={op99:.2}us allocs={old_allocs} bytes={old_bytes} max_pages={old_max_pages} max_retired={old_max_retired} | \
              new p50={np50:.2}us p95={np95:.2}us p99={np99:.2}us allocs={new_allocs} bytes={new_bytes} max_pages={new_max_pages} max_retired={new_max_retired}"
         );
+    }
+
+    #[test]
+    fn store_ready_requires_matching_non_uploaded_identity_under_concurrent_remap() {
+        // Non-UAV views are always store-ready regardless of resource/upload state.
+        assert!(store_ready_for_identity(false, false, Some(&1u32), Some((true, &2u32))));
+
+        // UAV targeting an upload copy U is NEVER store-ready, even if shader_stores() is true.
+        assert!(!store_ready_for_identity(true, false, Some(&10u32), Some((true, &10u32))));
+        assert!(!store_ready_for_identity(true, true, Some(&10u32), Some((true, &10u32))));
+
+        // Concurrent remap: descriptor slot shows mirror M (20), second lookup resolves M' (21).
+        // Must NOT be marked store_ready even when shader_stores() is true.
+        assert!(!store_ready_for_identity(true, true, Some(&20u32), Some((false, &21u32))));
+        assert!(!store_ready_for_identity(true, false, Some(&20u32), Some((false, &21u32))));
+        assert!(!store_ready_for_identity(true, true, None::<&u32>, Some((false, &21u32))));
+
+        // Exact identity match on a non-uploaded mirror M is store-ready in both read and store passes.
+        assert!(store_ready_for_identity(true, false, Some(&20u32), Some((false, &20u32))));
+        assert!(store_ready_for_identity(true, true, Some(&20u32), Some((false, &20u32))));
+
+        // Unresolved / null fallback tracks shader_stores().
+        assert!(!store_ready_for_identity::<u32>(true, false, None, None));
+        assert!(store_ready_for_identity::<u32>(true, true, None, None));
+
+        // kept_view_usable gates read-only uploaded slots whenever shader_stores() is active.
+        assert!(kept_view_usable(true));
+        crate::draw::with_shader_stores_for_test(false, || {
+            assert!(kept_view_usable(false));
+        });
+        crate::draw::with_shader_stores_for_test(true, || {
+            assert!(!kept_view_usable(false));
+            assert!(kept_view_usable(true));
+        });
     }
 
 }

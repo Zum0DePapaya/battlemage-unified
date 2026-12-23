@@ -94,10 +94,10 @@ use crate::host::HostList;
 // D3D12_BARRIER_SYNC bits.
 pub(crate) const SYNC_NONE: u32 = 0;
 pub(crate) const SYNC_ALL: u32 = 0x1;
-const SYNC_PIXEL_SHADING: u32 = 0x10;
-const SYNC_DEPTH_STENCIL: u32 = 0x20;
+pub(crate) const SYNC_PIXEL_SHADING: u32 = 0x10;
+pub(crate) const SYNC_DEPTH_STENCIL: u32 = 0x20;
 const SYNC_RENDER_TARGET: u32 = 0x40;
-const SYNC_COMPUTE_SHADING: u32 = 0x80;
+pub(crate) const SYNC_COMPUTE_SHADING: u32 = 0x80;
 pub(crate) const SYNC_COPY: u32 = 0x200;
 const SYNC_RESOLVE: u32 = 0x400;
 pub(crate) const SYNC_EXECUTE_INDIRECT: u32 = 0x800;
@@ -113,7 +113,7 @@ pub(crate) const ACCESS_COMMON: u32 = 0;
 const ACCESS_RENDER_TARGET: u32 = 0x8;
 pub(crate) const ACCESS_UNORDERED_ACCESS: u32 = 0x10;
 const ACCESS_DEPTH_STENCIL_WRITE: u32 = 0x20;
-const ACCESS_DEPTH_STENCIL_READ: u32 = 0x40;
+pub(crate) const ACCESS_DEPTH_STENCIL_READ: u32 = 0x40;
 pub(crate) const ACCESS_SHADER_RESOURCE: u32 = 0x80;
 pub(crate) const ACCESS_INDIRECT_ARGUMENT: u32 = 0x200;
 pub(crate) const ACCESS_COPY_DEST: u32 = 0x400;
@@ -141,7 +141,7 @@ pub(crate) const LAYOUT_COPY_DEST: u32 = 8;
 const LAYOUT_RESOLVE_SOURCE: u32 = 9;
 const LAYOUT_RESOLVE_DEST: u32 = 10;
 const LAYOUT_SHADING_RATE_SOURCE: u32 = 11;
-const LAYOUT_DIRECT_GENERIC_READ: u32 = 19;
+pub(crate) const LAYOUT_DIRECT_GENERIC_READ: u32 = 19;
 const LAYOUT_DIRECT_UNORDERED_ACCESS: u32 = 20;
 pub(crate) const LAYOUT_DIRECT_SHADER_RESOURCE: u32 = 21;
 const LAYOUT_DIRECT_COPY_SOURCE: u32 = 22;
@@ -285,6 +285,119 @@ pub(crate) struct Texture {
 
 /// Every subresource of a texture, as a barrier's range.
 pub(crate) const WHOLE: [u32; 6] = [ALL_SUBRESOURCES, 0, 0, 0, 0, 0];
+
+/// Depth-read shader-accessible layouts under local `#5502`, where
+/// `LAYOUT_SHADER_RESOURCE` (`0x80`) and `LAYOUT_DIRECT_SHADER_RESOURCE`
+/// are preserved alongside `LAYOUT_GENERIC_READ` and
+/// `LAYOUT_DIRECT_GENERIC_READ` (`0xa0`).
+pub(crate) fn depth_read_layout(layout: u32) -> bool {
+    matches!(
+        layout,
+        LAYOUT_GENERIC_READ
+            | LAYOUT_DIRECT_GENERIC_READ
+            | LAYOUT_SHADER_RESOURCE
+            | LAYOUT_DIRECT_SHADER_RESOURCE
+    )
+}
+
+/// Queue-independent depth-read layouts valid on both DIRECT and COMPUTE queues.
+pub(crate) fn queue_independent_depth_read_layout(layout: u32) -> bool {
+    matches!(layout, LAYOUT_GENERIC_READ | LAYOUT_SHADER_RESOURCE)
+}
+
+/// Direct-queue-only depth-read layouts that cannot be relabeled or bridged on
+/// a true hardware COMPUTE queue.
+pub(crate) fn direct_only_depth_read_layout(layout: u32) -> bool {
+    matches!(layout, LAYOUT_DIRECT_GENERIC_READ | LAYOUT_DIRECT_SHADER_RESOURCE)
+}
+
+/// Whether `(sync, access)` is valid on the after-side of a depth-read bridge
+/// targeting `layout` (rejects write accesses, `DEPTH_STENCIL_READ` on
+/// non-direct read layouts, `COPY_SOURCE` on `SHADER_RESOURCE`, and invalid
+/// `SYNC_NONE` / `ACCESS_NO_ACCESS` combinations).
+pub(crate) fn depth_read_access_compatible(layout: u32, sync: u32, access: u32) -> bool {
+    if !depth_read_layout(layout) {
+        return false;
+    }
+    if sync == SYNC_NONE {
+        return access == ACCESS_NO_ACCESS;
+    }
+    if access == ACCESS_NO_ACCESS {
+        return false;
+    }
+    if access == ACCESS_COMMON {
+        return true;
+    }
+    let allowed = match layout {
+        LAYOUT_SHADER_RESOURCE | LAYOUT_DIRECT_SHADER_RESOURCE => ACCESS_SHADER_RESOURCE,
+        LAYOUT_GENERIC_READ => {
+            ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE | ACCESS_RESOLVE_SOURCE | ACCESS_SHADING_RATE_SOURCE
+        }
+        LAYOUT_DIRECT_GENERIC_READ => {
+            ACCESS_SHADER_RESOURCE
+                | ACCESS_COPY_SOURCE
+                | ACCESS_RESOLVE_SOURCE
+                | ACCESS_SHADING_RATE_SOURCE
+                | ACCESS_DEPTH_STENCIL_READ
+        }
+        _ => return false,
+    };
+    (access & !allowed) == 0
+}
+
+/// Moves one depth plane/mip/slice between distinct `#5502` depth-read layouts
+/// (`actual -> expected`). `(sync, access)` is the consumer barrier's before-side
+/// so sequential barriers stay spec-compatible (`SYNC_NONE` widens the bridge's
+/// after-side to `SYNC_ALL` / `ACCESS_COMMON`; prelude callers split execution
+/// scope before unchanged `NONE` consumers, while in-list callers widen the
+/// consumer barrier's before-side to match). Returns `None` for identical,
+/// non-depth-read, or access-incompatible pairs.
+pub(crate) fn read_bridge(
+    texture: &ID3D12Resource,
+    index: u32,
+    actual: u32,
+    expected: u32,
+    (sync, access): (u32, u32),
+) -> Option<Texture> {
+    use windows::core::Interface;
+    if actual == expected || !depth_read_layout(actual) || !depth_read_layout(expected) {
+        return None;
+    }
+    if !depth_read_access_compatible(expected, sync, access) {
+        return None;
+    }
+    let (after_sync, after_access) = if sync == SYNC_NONE {
+        (SYNC_ALL, ACCESS_COMMON)
+    } else {
+        (sync, access)
+    };
+    Some(Texture {
+        sync: [SYNC_ALL, after_sync],
+        access: [ACCESS_COMMON, after_access],
+        layout: [actual, expected],
+        resource: texture.as_raw(),
+        sub: [index, 0, 0, 0, 0, 0],
+        flags: 0,
+    })
+}
+
+/// Inserts in-list depth-read bridge repairs in reverse order so original batch
+/// indices remain valid, and shifts `zeroed` / `copied` indices accordingly.
+fn insert_repairs(
+    textures: &mut Vec<Texture>,
+    repairs: &mut Vec<(usize, Texture)>,
+    zeroed: &mut [usize],
+    copied: &mut [usize],
+) {
+    for (at, bridge) in repairs.drain(..).rev() {
+        textures.insert(at, bridge);
+        for index in zeroed.iter_mut().chain(copied.iter_mut()) {
+            if *index >= at {
+                *index += 1;
+            }
+        }
+    }
+}
 
 /// The title layouts in which the title writes a texture (target,
 /// unordered access, depth write, copy and resolve destination, the direct
@@ -455,6 +568,30 @@ pub(crate) fn holds(layout: u32, access: u32) -> bool {
         ACCESS_COPY_SOURCE => matches!(layout, 0 | 1 | 7 | 18 | 19 | 22),
         ACCESS_COPY_DEST => matches!(layout, 0 | 8 | 18 | 23),
         _ => false,
+    }
+}
+
+/// Visits just the flattened subresource indices covered by `sub` in plane order.
+pub(crate) fn for_subresources(shape: [u32; 3], sub: [u32; 6], mut visit: impl FnMut(u32)) {
+    let [mips, slices, planes] = shape;
+    let Some(total) = mips.checked_mul(slices).and_then(|n| n.checked_mul(planes)) else {
+        return;
+    };
+    if sub[1] == 0 {
+        if sub[0] == u32::MAX {
+            (0..total).for_each(visit);
+        } else if sub[0] < total {
+            visit(sub[0]);
+        }
+        return;
+    }
+    let range = |at: usize, limit: u32| sub[at]..sub[at].saturating_add(sub[at + 1]).min(limit);
+    for plane in range(4, planes) {
+        for slice in range(2, slices) {
+            for mip in range(0, mips) {
+                visit((plane * slices + slice) * mips + mip);
+            }
+        }
     }
 }
 
@@ -1139,6 +1276,7 @@ pub(crate) struct Read {
     /// title's order ([`Read::texture`]), and the host textures they
     /// borrow.
     textures: Vec<Texture>,
+    repairs: Vec<(usize, Texture)>,
     copies: Vec<std::sync::Arc<crate::resource::HostTexture>>,
     /// Per texture barrier: its copy, whether the title may write it in
     /// the new layout, and whether a later list must start a new scope
@@ -1185,6 +1323,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read.widened = 0;
     read.any_access = 0;
     read.textures.clear();
+    read.repairs.clear();
     read.copies.clear();
     read.says.clear();
     read.twins.clear();
@@ -2123,9 +2262,8 @@ pub(crate) fn title_groups_on<'a>(
         });
         #[cfg(feature = "diagnostics")]
         stated(list, read);
-        for (texture, &(at, written, terminal)) in read.textures.iter().zip(&read.says) {
-            list.stated(&read.copies[at], texture, written, terminal);
-        }
+        list.stated_batch(&read.copies, &mut read.textures, &read.says, &mut read.repairs);
+        insert_repairs(&mut read.textures, &mut read.repairs, &mut read.zeroed, &mut read.copied);
         for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
             list.twin_out(&read.copies[*at], twin, *sub);
         }
@@ -2148,6 +2286,7 @@ pub(crate) fn title_groups_on<'a>(
         }
         // (The list holds the textures from here: `HostList::stated`.)
         read.textures.clear();
+        read.repairs.clear();
         read.copies.clear();
         read.twins.clear();
         read.zeroed.clear();
@@ -3672,6 +3811,106 @@ mod tests {
         assert!(!layout_holds_state(LAYOUT_SHADER_RESOURCE, 0x800));
         assert!(layout_holds_state(LAYOUT_SHADER_RESOURCE, 0x40 | 0x80));
         assert!(layout_holds_state(LAYOUT_GENERIC_READ, 0x800));
+    }
+
+    #[test]
+    fn depth_ranges_visit_only_covered_mips_slices_and_planes() {
+        let indices = |sub| {
+            let mut out = Vec::new();
+            for_subresources([3, 2, 2], sub, |i| out.push(i));
+            out
+        };
+        assert_eq!(indices(WHOLE), (0..12).collect::<Vec<_>>());
+        assert_eq!(indices([8, 0, 0, 0, 0, 0]), [8]);
+        assert_eq!(indices([1, u32::MAX, 1, 1, 0, 2]), [4, 5, 10, 11]);
+        assert_eq!(indices([0, 1, 0, 2, 1, 1]), [6, 9]);
+        assert!(indices([12, 0, 0, 0, 0, 0]).is_empty());
+    }
+
+    #[test]
+    fn depth_read_bridge_adapts_to_local_5502_layouts_and_rejects_incompatible_access() {
+        let copy = crate::resource::HostTexture::mock_for_test([1, 1, 2], LAYOUT_COMMON);
+        // Local #5502 preserves SHADER_RESOURCE (0x80) while 0xa0 yields DIRECT_GENERIC_READ.
+        let direct = made_in(state_layout(0x20 | 0x80), false);
+        let shader = made_in(state_layout(0x80), false);
+        let generic = made_in(state_layout(0x80 | 0x800), false);
+        assert_eq!(
+            (direct, shader, generic),
+            (LAYOUT_DIRECT_GENERIC_READ, LAYOUT_SHADER_RESOURCE, LAYOUT_GENERIC_READ)
+        );
+        // Both directions between all distinct local #5502 depth-read layouts bridge cleanly.
+        for (index, (from, to)) in [
+            (0, (direct, shader)),
+            (1, (shader, direct)),
+            (0, (direct, generic)),
+            (1, (generic, direct)),
+            (0, (shader, generic)),
+            (1, (generic, shader)),
+            (0, (LAYOUT_DIRECT_SHADER_RESOURCE, shader)),
+        ] {
+            let b = read_bridge(&copy.texture, index, from, to, (SYNC_NONE, ACCESS_NO_ACCESS))
+                .expect("distinct local #5502 depth-read layouts must bridge");
+            assert_eq!(b.layout, [from, to]);
+            assert_eq!(b.sub, [index, 0, 0, 0, 0, 0]);
+            assert_eq!(b.sync, [SYNC_ALL; 2]);
+            assert_eq!(b.access, [ACCESS_COMMON; 2]);
+
+            // Narrow compatible access is preserved.
+            let b = read_bridge(
+                &copy.texture,
+                index,
+                from,
+                to,
+                (SYNC_COMPUTE_SHADING, ACCESS_SHADER_RESOURCE),
+            )
+            .unwrap();
+            assert_eq!((b.sync[1], b.access[1]), (SYNC_COMPUTE_SHADING, ACCESS_SHADER_RESOURCE));
+            // Same layout or non-read layout returns None.
+            assert!(read_bridge(&copy.texture, index, from, from, (SYNC_NONE, ACCESS_NO_ACCESS)).is_none());
+            assert!(read_bridge(&copy.texture, index, LAYOUT_UNDEFINED, to, (SYNC_NONE, ACCESS_NO_ACCESS)).is_none());
+            assert!(read_bridge(&copy.texture, index, LAYOUT_DEPTH_STENCIL_WRITE, to, (SYNC_ALL, ACCESS_COMMON)).is_none());
+            assert!(read_bridge(&copy.texture, index, LAYOUT_COMMON, to, (SYNC_ALL, ACCESS_COMMON)).is_none());
+        }
+
+        // Incompatible access sets are strictly rejected.
+        assert!(read_bridge(&copy.texture, 0, direct, shader, (SYNC_COPY, ACCESS_COPY_SOURCE)).is_none());
+        assert!(read_bridge(&copy.texture, 0, direct, shader, (SYNC_DEPTH_STENCIL, ACCESS_DEPTH_STENCIL_READ)).is_none());
+        assert!(read_bridge(&copy.texture, 0, direct, generic, (SYNC_DEPTH_STENCIL, ACCESS_DEPTH_STENCIL_READ)).is_none());
+        assert!(read_bridge(&copy.texture, 0, shader, direct, (SYNC_COPY, ACCESS_COPY_DEST)).is_none());
+        assert!(read_bridge(&copy.texture, 0, shader, direct, (SYNC_COMPUTE_SHADING, ACCESS_UNORDERED_ACCESS)).is_none());
+        assert!(read_bridge(&copy.texture, 0, shader, direct, (SYNC_ALL, ACCESS_NO_ACCESS)).is_none());
+        assert!(read_bridge(&copy.texture, 0, shader, direct, (SYNC_NONE, ACCESS_COMMON)).is_none());
+        // Direct generic read accepts DEPTH_STENCIL_READ | SHADER_RESOURCE.
+        let ds_read = (
+            SYNC_DEPTH_STENCIL | SYNC_PIXEL_SHADING,
+            ACCESS_DEPTH_STENCIL_READ | ACCESS_SHADER_RESOURCE,
+        );
+        assert_eq!(
+            read_bridge(&copy.texture, 0, shader, direct, ds_read).map(|b| (b.sync[1], b.access[1])),
+            Some(ds_read)
+        );
+    }
+
+    #[test]
+    fn insert_repairs_shifts_zeroed_and_copied_indices_in_reverse_order() {
+        let mk = |tag: u32| Texture {
+            sync: [SYNC_ALL; 2],
+            access: [ACCESS_COMMON; 2],
+            layout: [tag, tag + 1],
+            resource: core::ptr::null_mut(),
+            sub: WHOLE,
+            flags: 0,
+        };
+        let mut textures = vec![mk(10), mk(20), mk(30)];
+        let mut repairs = vec![(0, mk(100)), (2, mk(200)), (2, mk(201))];
+        let mut zeroed = [0usize, 2];
+        let mut copied = [1usize, 2];
+        insert_repairs(&mut textures, &mut repairs, &mut zeroed, &mut copied);
+        assert!(repairs.is_empty());
+        let tags: Vec<u32> = textures.iter().map(|t| t.layout[0]).collect();
+        assert_eq!(tags, vec![100, 10, 20, 200, 201, 30]);
+        assert_eq!(zeroed, [1, 5]);
+        assert_eq!(copied, [2, 5]);
     }
 
     #[test]

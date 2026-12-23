@@ -4313,7 +4313,7 @@ fn create() -> windows::core::Result<Host> {
         // on every path `create_host_device` makes it by (an adapter it picked, or the
         // default one when none was picked). Where that cannot be asked, what the pick
         // stored stays.
-        let adapter_desc = adapter.as_ref().and_then(|a| a.GetDesc1().ok());
+        let adapter_desc = adapter.as_ref().and_then(|a| crate::adapter_ids::desc(a).ok());
         let (desc_vendor, desc_device) = adapter_desc.as_ref().map_or((0, 0), |d| (d.VendorId, d.DeviceId));
         record_host_device(desc_vendor, desc_device);
         let vendor = host_vendor();
@@ -4409,10 +4409,7 @@ fn create() -> windows::core::Result<Host> {
                  shader work disabled; NVIDIA and AMD unaffected)"
             );
         }
-        let is_amd = adapter
-            .as_ref()
-            .and_then(|a| a.GetDesc1().ok())
-            .is_some_and(|d| d.VendorId == 0x1002);
+        let is_amd = adapter_desc.as_ref().is_some_and(desc_amd);
         larp_shader::emit::set_host_amd(is_amd);
         if is_amd {
             tracing::info!(
@@ -4437,10 +4434,7 @@ fn create() -> windows::core::Result<Host> {
         // NVIDIA's graphics stages read user data at rows the driver cannot know
         // (`larp_shader::emit::USER_ZERO`), whichever way the device was chosen;
         // `LARP_HOST_FLOAT` only acts there too.
-        let nvidia = adapter
-            .as_ref()
-            .and_then(|a| a.GetDesc1().ok())
-            .is_some_and(|d| d.VendorId == 0x10de);
+        let nvidia = adapter_desc.as_ref().is_some_and(|d| d.VendorId == 0x10de);
         larp_shader::emit::set_host_nvidia(nvidia);
         if nvidia && larp_shader::emit::host_float_bits() != 0 {
             tracing::info!(
@@ -4535,7 +4529,7 @@ fn card_line(name: &str, vendor: u32, device: u32, driver: Option<u64>, own_mb: 
 fn say_card(adapter: Option<&IDXGIAdapter3>) {
     // SAFETY: plain queries of a live adapter that fill our structures.
     let line = adapter.and_then(|adapter| unsafe {
-        let desc = adapter.GetDesc1().ok()?;
+        let desc = crate::adapter_ids::desc(adapter).ok()?;
         let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
         let name = String::from_utf16_lossy(&desc.Description[..end]);
         let driver = adapter.CheckInterfaceSupport(&IDXGIDevice::IID).ok().map(|v| v as u64);
@@ -4585,7 +4579,7 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
             factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(idx, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)
         } {
             idx += 1;
-            let desc = unsafe { adapter.GetDesc1() }.ok();
+            let desc = crate::adapter_ids::desc(&adapter).ok();
             if let Some(ref d) = desc
                 && (d.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0
             {
@@ -4752,6 +4746,14 @@ pub(crate) struct HostList {
     /// (`layout_after`, `collect_entries_for`, `whole_layout_entry`) observe
     /// only this host list's own barriers.
     prior_entries: Mutex<Vec<(std::sync::Arc<crate::resource::HostTexture>, [u32; 6], u32)>>,
+    /// First depth-read barriers per plane/mip/slice with no prior barrier on
+    /// this list, reconciled in submission order (in this list's prelude on
+    /// direct lists, or on the capable direct queue ahead of true compute lists).
+    incoming_reads: Mutex<Vec<IncomingRead>>,
+    /// Latest partial depth statement index in `entries` per `(copy_key, subresource)`.
+    partial_depth: Mutex<FastMap<(usize, u32), usize>>,
+    /// Set when `incoming_reads` is non-empty so submission checks skip locking.
+    has_incoming_reads: std::sync::atomic::AtomicBool,
     /// The textures of the layer's own that the list has out of their
     /// resting state now, each with the state it is in
     /// ([`HostList::own_use`]): back there before the list closes.
@@ -4804,7 +4806,7 @@ pub(crate) struct HostList {
     /// The list that runs just before this one with the fills done on the
     /// card ([`fill_late`]), made when the list first has such fills:
     /// most lists never have one.
-    prelude: OnceLock<Option<ID3D12GraphicsCommandList>>,
+    prelude: OnceLock<Option<ID3D12GraphicsCommandList7>>,
     /// For `crate::copyback`: the list that runs behind the submission
     /// this list ends, copying the textures read through readback buffers
     /// that it wrote, made when it is first needed.
@@ -5023,6 +5025,14 @@ pub(crate) struct Repeat {
     pub(crate) worked: bool,
 }
 
+#[derive(Clone, Copy)]
+struct IncomingRead {
+    key: usize,
+    index: u32,
+    layout: u32,
+    before: (u32, u32),
+}
+
 /// What a list does with a title texture ([`HostList::named`]).
 struct Named {
     /// Held until the list is reset.
@@ -5041,11 +5051,26 @@ struct Named {
     /// A command of the list writes it, or a barrier of the title's in the
     /// list takes it to a layout the title writes it in.
     write: bool,
+    /// Index in `entries` of the latest whole-texture barrier while no
+    /// partial barrier followed it.
+    whole_at: Option<usize>,
+    /// Index in `entries` of the latest whole-texture depth barrier even if
+    /// followed by a partial barrier.
+    depth_whole: Option<usize>,
 }
 
 impl Named {
     fn of(copy: &std::sync::Arc<crate::resource::HostTexture>) -> Named {
-        Named { _copy: copy.clone(), last: 0, seen: 0, none: [false; 2], bracket: false, write: false }
+        Named {
+            _copy: copy.clone(),
+            last: 0,
+            seen: 0,
+            none: [false; 2],
+            bracket: false,
+            write: false,
+            whole_at: None,
+            depth_whole: None,
+        }
     }
 }
 
@@ -11310,9 +11335,9 @@ impl Host {
     /// [`Host::closed_list`] for a host list's prelude, counted as a prelude
     /// ([`LISTS`]).
     #[track_caller]
-    fn prelude_list_of(&self, alloc_kind: usize) -> Option<ID3D12GraphicsCommandList> {
+    fn prelude_list_of(&self, alloc_kind: usize) -> Option<ID3D12GraphicsCommandList7> {
         LISTS[1].fetch_add(1, Ordering::Relaxed);
-        self.closed_list(alloc_kind)
+        self.closed_list7(alloc_kind)
     }
 
     /// [`Host::closed_list7`] for a host list's list behind, counted as a
@@ -11354,6 +11379,9 @@ impl Host {
                 named: Mutex::default(),
                 entries: Mutex::default(),
                 prior_entries: Mutex::default(),
+                incoming_reads: Mutex::default(),
+                partial_depth: Mutex::default(),
+                has_incoming_reads: std::sync::atomic::AtomicBool::new(false),
                 away: Mutex::default(),
                 has_away: std::sync::atomic::AtomicBool::new(false),
                 has_open_uses: Default::default(),
@@ -15488,6 +15516,7 @@ impl Host {
         queue: usize,
         after: [u64; 2],
     ) -> Option<Sent> {
+        let mut after = after;
         let queue = if late { queue } else { crate::queues::GRAPHICS };
         // Diagnostics, with the fed heap's check: the lists' host queue,
         // for its lines (`crate::heapfeed::Reads::check`).
@@ -15675,6 +15704,49 @@ impl Host {
         }
         crate::vmcalls::set(crate::vmcalls::Phase::Refresh);
         let mut noted = PreludeNotes::default();
+        let mut bridged = FastSet::default();
+        // Cross-queue depth-read bridge: a true hardware COMPUTE list cannot
+        // transition a depth texture out of a direct-only layout (`DIRECT_GENERIC_READ`
+        // / `DIRECT_SHADER_RESOURCE`). Run any such transitions on the capable
+        // DIRECT queue and order the compute queue behind that graphics fence.
+        if queue == crate::queues::COMPUTE && crate::queues::real_compute_queue() {
+            let mut direct_bridges = Vec::new();
+            for list in runs.iter() {
+                if !list.released() && list.has_incoming_reads.load(Ordering::Relaxed) {
+                    direct_bridges.extend(list.cross_queue_depth_bridges());
+                }
+            }
+            if !direct_bridges.is_empty()
+                && let Some((lease, list)) = self.small_list_of(crate::allocators::DIRECT)
+            {
+                let barriers: Vec<crate::barriers::Texture> = direct_bridges.iter().map(|(_, _, _, b)| *b).collect();
+                crate::cardzones::layer(&list, false, "layer: cross-queue depth read bridge");
+                crate::barriers::record_textures(&list, &barriers);
+                crate::cardzones::layer_close(&list);
+                // SAFETY: closed small direct list; graphics queue executes it ahead of compute.
+                let closed = unsafe { list.Close() }.is_ok();
+                if closed && let Ok(cmd) = list.cast::<ID3D12CommandList>() {
+                    match self.send_lists(submitted, crate::queues::GRAPHICS, &[Some(cmd)], &scopes::Scopes::default(), 0) {
+                        Ok(gfx_fence) => {
+                            self.card_sent(crate::queues::GRAPHICS);
+                            after[crate::queues::GRAPHICS] = after[crate::queues::GRAPHICS].max(gfx_fence);
+                            for (copy, index, expected, _) in &direct_bridges {
+                                copy.stated([*index, 0, 0, 0, 0, 0], *expected);
+                            }
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, "cross-queue depth bridge could not be submitted on direct queue");
+                        }
+                    }
+                }
+                let kept_copies: Vec<std::sync::Arc<crate::resource::HostTexture>> = direct_bridges
+                    .into_iter()
+                    .map(|(copy, _, _, _)| copy)
+                    .collect();
+                keep_small(this_submission, (lease, list), Vec::new());
+                retire(kept_copies);
+            }
+        }
         // Where groups of `lists` end ([`Host::send_groups`]), and per run
         // the group its list is in.
         let mut ends: Vec<usize> = Vec::new();
@@ -15734,16 +15806,25 @@ impl Host {
             {
                 lists.push(Some(sync));
             }
+            let released = list.released();
             let fills_before = noted.read.len();
-            if let Some(prelude) = list.prelude(&mut noted) {
+            let prelude_start = lists.len();
+            bridged.clear();
+            if let Some(prelude) = list.prelude(&mut noted, released, &mut bridged) {
+                // Name the prelude separately: an unchanged NONE consumer must
+                // start a fresh ExecuteCommandLists scope after its bridge.
+                if !bridged.is_empty() {
+                    scopes.title(prelude_start, bridged.iter().map(|&key| (key, [false; 2])));
+                }
                 lists.push(Some(prelude));
             }
+            let consumer_start = lists.len();
             run_fills.push((fills_before, noted.read.len()));
             crate::cardzones::layers_before(i, queue);
             // A list given back with nothing recorded since (that of a
             // title list submitted again with no reset) is not run: its
             // allocator may have been reset since.
-            if list.released() {
+            if released {
                 crate::allocators::skipped();
             } else if crate::perf_flags::opt_skip_untouched_lists()
                 && late
@@ -15765,7 +15846,8 @@ impl Host {
                 // runs, so its names cannot end an execution scope.
                 {
                     let named = list.named.lock().unwrap_or_else(|e| e.into_inner());
-                    scopes.title(first, named.iter().map(|(&key, n)| (key, n.none)));
+                    let scope_at = if bridged.is_empty() { first } else { consumer_start };
+                    scopes.title(scope_at, named.iter().map(|(&key, n)| (key, n.none)));
                 }
                 list.layouts_submitted();
                 lists.push(list.cmd.cast().ok());
@@ -16943,6 +17025,9 @@ impl HostList {
         self.named.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.entries.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.prior_entries.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.incoming_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.partial_depth.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.has_incoming_reads.store(false, Ordering::Relaxed);
         self.away.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.has_away.store(false, Ordering::Relaxed);
         self.has_barrier.store(false, Ordering::Relaxed);
@@ -17088,6 +17173,7 @@ impl HostList {
     /// A title barrier updates its host copy's scope and leaves its subresources
     /// in `barrier.layout[1]` at submission. `terminal` is the after-side before
     /// allowing work of the layer's in this list; `written` is for cross-queue order.
+    #[cfg(test)]
     pub(crate) fn stated(
         &self,
         copy: &std::sync::Arc<crate::resource::HostTexture>,
@@ -17095,14 +17181,216 @@ impl HostList {
         written: bool,
         terminal: bool,
     ) {
-        {
-            let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
-            let n = named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy));
-            n.write |= written;
-            n.none[0] |= barrier.sync[0] == crate::barriers::SYNC_NONE;
-            n.none[1] |= terminal;
+        let mut barrier = *barrier;
+        self.stated_batch(
+            std::slice::from_ref(copy),
+            std::slice::from_mut(&mut barrier),
+            &[(0, written, terminal)],
+            &mut Vec::new(),
+        );
+    }
+
+    /// Processes a batch of title texture barriers: tracks per-subresource
+    /// depth-read layouts under local `#5502`, emits in-list depth-read
+    /// bridges into `repairs` (direct lists only), and records first-use
+    /// incoming depth reads for submission-order reconciliation.
+    pub(crate) fn stated_batch(
+        &self,
+        copies: &[std::sync::Arc<crate::resource::HostTexture>],
+        textures: &mut [crate::barriers::Texture],
+        says: &[(usize, bool, bool)],
+        repairs: &mut Vec<(usize, crate::barriers::Texture)>,
+    ) {
+        debug_assert_eq!(textures.len(), says.len());
+        if textures.is_empty() {
+            return;
         }
-        self.entries.lock().unwrap_or_else(|e| e.into_inner()).push((copy.clone(), barrier.sub, barrier.layout[1]));
+        let compute_list = self.is_compute();
+        let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let mut incoming_reads = self.incoming_reads.lock().unwrap_or_else(|e| e.into_inner());
+        let mut partial_depth = self.partial_depth.lock().unwrap_or_else(|e| e.into_inner());
+
+        for (i, (barrier, &(at, written, terminal))) in textures.iter_mut().zip(says).enumerate() {
+            let copy = &copies[at];
+            let key = std::sync::Arc::as_ptr(copy) as usize;
+            let n = named.entry(key).or_insert_with(|| Named::of(copy));
+            n.write |= written;
+            n.none[1] |= terminal;
+
+            let is_depth = (copy.flags() & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 as u32) != 0;
+            let direct_depth = !compute_list && is_depth;
+            let whole = barrier.sub[1] == 0 && barrier.sub[0] == u32::MAX;
+            let entry_idx = entries.len();
+
+            if direct_depth {
+                let read = crate::barriers::depth_read_layout(barrier.layout[0])
+                    && crate::barriers::depth_read_access_compatible(
+                        barrier.layout[0],
+                        barrier.sync[0],
+                        barrier.access[0],
+                    );
+                if read || !whole {
+                    // A read-only DSV draw before the first statement on this list
+                    // requires the direct superset through that draw.
+                    if read && n.last != 0 && n.depth_whole.is_none() {
+                        barrier.layout[0] = crate::barriers::LAYOUT_DIRECT_GENERIC_READ;
+                        barrier.sync[0] = crate::barriers::SYNC_ALL;
+                        barrier.access[0] = crate::barriers::ACCESS_COMMON;
+                    }
+                    let layout = barrier.layout[0];
+                    let start = incoming_reads.len();
+                    let before = (barrier.sync[0], barrier.access[0]);
+                    crate::barriers::for_subresources(copy.shape(), barrier.sub, |index| {
+                        let part = if whole {
+                            if n.whole_at.is_some() {
+                                None
+                            } else {
+                                partial_depth.get(&(key, index)).copied()
+                            }
+                        } else {
+                            partial_depth.insert((key, index), entry_idx)
+                        };
+                        if !read {
+                            return;
+                        }
+                        if let Some(prev) = part.max(n.depth_whole) {
+                            if let Some(bridge) = crate::barriers::read_bridge(
+                                &copy.texture,
+                                index,
+                                entries[prev].2,
+                                layout,
+                                before,
+                            ) {
+                                barrier.sync[0] = bridge.sync[1];
+                                barrier.access[0] = bridge.access[1];
+                                repairs.push((i, bridge));
+                            }
+                        } else {
+                            incoming_reads.push(IncomingRead { key, index, layout, before });
+                        }
+                    });
+                    if incoming_reads.len() != start {
+                        // A widened barrier may span both incoming and locally repaired planes.
+                        for incoming in &mut incoming_reads[start..] {
+                            incoming.before = (barrier.sync[0], barrier.access[0]);
+                        }
+                        n.bracket = true;
+                        self.has_incoming_reads.store(true, Ordering::Relaxed);
+                    }
+                }
+            } else if compute_list && is_depth {
+                // Never widen or emit direct-only layouts on a true compute list.
+                // Track only queue-independent first reads so submission can run
+                // cross-queue direct->compute transitions on the capable direct queue.
+                let read = crate::barriers::queue_independent_depth_read_layout(barrier.layout[0])
+                    && crate::barriers::depth_read_access_compatible(
+                        barrier.layout[0],
+                        barrier.sync[0],
+                        barrier.access[0],
+                    );
+                if read || !whole {
+                    let layout = barrier.layout[0];
+                    let start = incoming_reads.len();
+                    let before = (barrier.sync[0], barrier.access[0]);
+                    crate::barriers::for_subresources(copy.shape(), barrier.sub, |index| {
+                        let part = if whole {
+                            if n.whole_at.is_some() {
+                                None
+                            } else {
+                                partial_depth.get(&(key, index)).copied()
+                            }
+                        } else {
+                            partial_depth.insert((key, index), entry_idx)
+                        };
+                        if read && part.max(n.depth_whole).is_none() {
+                            incoming_reads.push(IncomingRead { key, index, layout, before });
+                        }
+                    });
+                    if incoming_reads.len() != start {
+                        n.bracket = true;
+                        self.has_incoming_reads.store(true, Ordering::Relaxed);
+                    }
+                }
+            }
+
+            n.none[0] |= barrier.sync[0] == crate::barriers::SYNC_NONE;
+            entries.push((copy.clone(), barrier.sub, barrier.layout[1]));
+            if whole {
+                n.whole_at = Some(entry_idx);
+                if is_depth {
+                    n.depth_whole = Some(entry_idx);
+                }
+            } else {
+                n.whole_at = None;
+            }
+        }
+    }
+
+    /// Collects cross-queue depth-read bridges required on a capable DIRECT
+    /// queue before this true COMPUTE list executes (when a depth subresource's
+    /// submitted layout is direct-only and the compute list expects a
+    /// queue-independent layout).
+    fn cross_queue_depth_bridges(
+        &self,
+    ) -> Vec<(std::sync::Arc<crate::resource::HostTexture>, u32, u32, crate::barriers::Texture)> {
+        if !self.is_compute() || !self.has_incoming_reads.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+        let named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+        let incoming = self.incoming_reads.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::new();
+        for &IncomingRead { key, index, layout, .. } in incoming.iter() {
+            if !crate::barriers::queue_independent_depth_read_layout(layout) {
+                continue;
+            }
+            let Some(n) = named.get(&key) else { continue };
+            let copy = &n._copy;
+            if let Some(actual) = copy.layout_of(index)
+                && crate::barriers::direct_only_depth_read_layout(actual)
+                && let Some(bridge) = crate::barriers::read_bridge(
+                    &copy.texture,
+                    index,
+                    actual,
+                    layout,
+                    (crate::barriers::SYNC_ALL, crate::barriers::ACCESS_COMMON),
+                )
+            {
+                out.push((copy.clone(), index, layout, bridge));
+            }
+        }
+        out
+    }
+
+    /// Computes prelude depth-read bridge barriers for this list against the
+    /// currently submitted layouts of its textures. Never drains `incoming_reads`
+    /// so repeated submissions reconcile against the live layout too.
+    fn incoming_depth_bridges(&self, bridged: &mut FastSet<usize>) -> Vec<crate::barriers::Texture> {
+        if !self.has_incoming_reads.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+        let compute = self.is_compute();
+        let named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+        let incoming = self.incoming_reads.lock().unwrap_or_else(|e| e.into_inner());
+        let mut reads = Vec::new();
+        for &IncomingRead { key, index, layout, before } in incoming.iter() {
+            let Some(n) = named.get(&key) else { continue };
+            let copy = &n._copy;
+            let Some(actual) = copy.layout_of(index) else { continue };
+            // On a true hardware compute list, never record direct-only layouts
+            // on the compute prelude (those are bridged on the capable direct queue).
+            if compute
+                && (!crate::barriers::queue_independent_depth_read_layout(actual)
+                    || !crate::barriers::queue_independent_depth_read_layout(layout))
+            {
+                continue;
+            }
+            if let Some(bridge) = crate::barriers::read_bridge(&copy.texture, index, actual, layout, before) {
+                bridged.insert(key);
+                reads.push(bridge);
+            }
+        }
+        reads
     }
 
     /// Records SyncBefore / SyncAfter NONE emitted by an internal barrier
@@ -17602,14 +17890,26 @@ impl HostList {
         self.mesh_root_rests.load(Ordering::Relaxed)
     }
 
-    /// At submission: the list that runs just before this one with the
-    /// fills done on the card ([`fill_late`]), if it has any. What it
-    /// reads goes into `noted`.
-    fn prelude(&self, noted: &mut PreludeNotes) -> Option<ID3D12CommandList> {
+    /// At submission: the list that runs just before this one with incoming
+    /// depth-read layout bridges (unless this list was released and will not
+    /// execute) and card fills ([`fill_late`]), if it has any. What fills read
+    /// goes into `noted`; bridged texture keys go into `bridged` so the caller
+    /// splits execution scopes before unchanged `NONE` consumers.
+    fn prelude(
+        &self,
+        noted: &mut PreludeNotes,
+        released: bool,
+        bridged: &mut FastSet<usize>,
+    ) -> Option<ID3D12CommandList> {
         let _zone = larp_tracy::zone!("list prelude");
         let fills = std::mem::take(&mut *self.card_fills.lock().unwrap_or_else(|e| e.into_inner()));
         noted.read.extend(fills.iter().map(|(_, _, shadow, _, _)| std::sync::Arc::as_ptr(shadow) as usize));
-        if fills.is_empty() {
+        let reads = if released {
+            Vec::new()
+        } else {
+            self.incoming_depth_bridges(bridged)
+        };
+        if fills.is_empty() && reads.is_empty() {
             return None;
         }
         let Some(list) = self.prelude.get_or_init(|| host().and_then(|h| h.prelude_list_of(self.alloc_kind))).as_ref() else {
@@ -17617,32 +17917,37 @@ impl HostList {
         };
         // SAFETY: the prelude's last submission has finished (the list's
         // has: a host list is submitted again only after that); the
-        // buffers are live.
+        // buffers and bridged textures are live.
         let recorded = unsafe {
             self.open_side(LEASE_PRELUDE, list).and_then(|()| {
                 crate::cardzones::layer(list, false, "layer: preludes");
-                // Behind what the flights' shaders wrote to the copies,
-                // into the scratch (a GPU upload heap's buffer, in the
-                // common state, taken to the copy state by the copy),
-                // which the list's draws then read.
-                FILL_LATE[5].fetch_add(1, Ordering::Relaxed);
-                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                    ..Default::default()
-                }]);
-                let mut chunks: Vec<&ID3D12Resource> = Vec::new();
-                for (chunk, at, shadow, from, len) in &fills {
-                    list.CopyBufferRegion(chunk, *at, &shadow.buffer, *from, *len);
-                    if !chunks.iter().any(|c| c.as_raw() == chunk.as_raw()) {
-                        chunks.push(chunk);
-                    }
+                if !reads.is_empty() {
+                    crate::barriers::record_textures(list, &reads);
                 }
-                let read_state = prelude_read_state(self.is_compute());
-                let read: Vec<D3D12_RESOURCE_BARRIER> = chunks
-                    .iter()
-                    .map(|c| transition(c, D3D12_RESOURCE_STATE_COPY_DEST, read_state))
-                    .collect();
-                list.ResourceBarrier(&read);
+                if !fills.is_empty() {
+                    // Behind what the flights' shaders wrote to the copies,
+                    // into the scratch (a GPU upload heap's buffer, in the
+                    // common state, taken to the copy state by the copy),
+                    // which the list's draws then read.
+                    FILL_LATE[5].fetch_add(1, Ordering::Relaxed);
+                    list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                        ..Default::default()
+                    }]);
+                    let mut chunks: Vec<&ID3D12Resource> = Vec::new();
+                    for (chunk, at, shadow, from, len) in &fills {
+                        list.CopyBufferRegion(chunk, *at, &shadow.buffer, *from, *len);
+                        if !chunks.iter().any(|c| c.as_raw() == chunk.as_raw()) {
+                            chunks.push(chunk);
+                        }
+                    }
+                    let read_state = prelude_read_state(self.is_compute());
+                    let read: Vec<D3D12_RESOURCE_BARRIER> = chunks
+                        .iter()
+                        .map(|c| transition(c, D3D12_RESOURCE_STATE_COPY_DEST, read_state))
+                        .collect();
+                    list.ResourceBarrier(&read);
+                }
                 crate::cardzones::layer_close(list);
                 list.Close()
             })
@@ -17878,6 +18183,7 @@ impl HostList {
             && !self.rt_read.load(Ordering::Relaxed)
             && !self.rt_write.load(Ordering::Relaxed)
             && !self.has_away.load(Ordering::Relaxed)
+            && !self.has_incoming_reads.load(Ordering::Relaxed)
             && !self.pass_state.load(Ordering::Relaxed)
             && self.skippable_after_steps()
             && self.entries.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
@@ -23721,26 +24027,23 @@ impl Host {
     pub(crate) fn adapter_memory(&self) -> u64 {
         self.adapter
             .as_ref()
-            .and_then(|a| unsafe { a.GetDesc1() }.ok())
+            .and_then(|a| crate::adapter_ids::desc(a).ok())
             .map_or(0, |d| d.DedicatedVideoMemory as u64)
     }
 
-    /// Whether the host GPU adapter is an AMD GPU ([`amd_adapter`]).
+    /// Whether the host GPU adapter is an AMD GPU ([`desc_amd`]).
     pub(crate) fn is_amd(&self) -> bool {
         self.adapter
             .as_ref()
-            .and_then(|a| unsafe { a.GetDesc1() }.ok())
-            .is_some_and(|d| {
-                let end = d.Description.iter().position(|&c| c == 0).unwrap_or(d.Description.len());
-                amd_adapter(d.VendorId, &String::from_utf16_lossy(&d.Description[..end]))
-            })
+            .and_then(|a| crate::adapter_ids::desc(a).ok())
+            .is_some_and(|d| desc_amd(&d))
     }
 
     /// Whether the host GPU adapter is a discrete NVIDIA GPU (`VendorId == 0x10de`).
     pub(crate) fn is_discrete_nvidia(&self) -> bool {
         self.adapter
             .as_ref()
-            .and_then(|a| unsafe { a.GetDesc1() }.ok())
+            .and_then(|a| crate::adapter_ids::desc(a).ok())
             .is_some_and(|d| d.VendorId == 0x10de && d.DedicatedVideoMemory > 0)
     }
 
@@ -23755,8 +24058,7 @@ impl Host {
             let Some(adapter) = self.adapter.as_ref() else {
                 return false;
             };
-            // SAFETY: plain DXGI descriptor query on live adapter.
-            let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
+            let Ok(desc) = crate::adapter_ids::desc(adapter) else {
                 return false;
             };
             if desc.VendorId != 0x10de {
@@ -23788,8 +24090,7 @@ impl Host {
                 return None;
             }
             let adapter = self.adapter.as_ref()?;
-            // SAFETY: plain DXGI descriptor query on live adapter.
-            let desc = unsafe { adapter.GetDesc1() }.ok()?;
+            let desc = crate::adapter_ids::desc(adapter).ok()?;
             if desc.VendorId != 0x10de {
                 return None;
             }
@@ -25788,6 +26089,9 @@ pub(crate) mod pix_test_support {
             named: Mutex::default(),
             entries: Mutex::default(),
             prior_entries: Mutex::default(),
+            incoming_reads: Mutex::default(),
+            partial_depth: Mutex::default(),
+            has_incoming_reads: std::sync::atomic::AtomicBool::new(false),
             away: Mutex::default(),
             has_away: std::sync::atomic::AtomicBool::new(false),
             has_open_uses: Default::default(),
@@ -25995,6 +26299,11 @@ pub(crate) mod pix_test_support {
 /// description keeps the card's name, so such a card is not taken for AMD.
 fn amd_adapter(vendor: u32, description: &str) -> bool {
     vendor == 0x1002 && !description.to_ascii_uppercase().contains("NVIDIA")
+}
+
+pub(crate) fn desc_amd(desc: &DXGI_ADAPTER_DESC1) -> bool {
+    let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+    amd_adapter(desc.VendorId, &String::from_utf16_lossy(&desc.Description[..end]))
 }
 
 #[cfg(test)]
@@ -26633,6 +26942,9 @@ mod list7_tests {
             named: Mutex::default(),
             entries: Mutex::default(),
             prior_entries: Mutex::default(),
+            incoming_reads: Mutex::default(),
+            partial_depth: Mutex::default(),
+            has_incoming_reads: std::sync::atomic::AtomicBool::new(false),
             away: Mutex::default(),
             has_away: std::sync::atomic::AtomicBool::new(false),
             has_open_uses: Default::default(),
@@ -27259,4 +27571,254 @@ fn deferred_wait_split_blocks_on_prelude_fill_conflict() {
         ),
         Some(2)
     );
+}
+
+#[cfg(test)]
+mod depth_read_bridge_tests {
+    use super::pix_test_support::mock_host_list;
+    use super::{FastSet, scopes};
+    use crate::barriers::{
+        ACCESS_COMMON, ACCESS_COPY_SOURCE, ACCESS_DEPTH_STENCIL_READ, ACCESS_NO_ACCESS,
+        ACCESS_SHADER_RESOURCE, LAYOUT_COMMON, LAYOUT_COPY_SOURCE, LAYOUT_DIRECT_GENERIC_READ,
+        LAYOUT_GENERIC_READ, LAYOUT_SHADER_RESOURCE, SYNC_ALL, SYNC_COMPUTE_SHADING, SYNC_COPY,
+        SYNC_DEPTH_STENCIL, SYNC_NONE, SYNC_PIXEL_SHADING, Texture, WHOLE,
+    };
+    use crate::resource::HostTexture;
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+    use windows::core::Interface;
+
+    const DEPTH_FLAG: u32 = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 as u32;
+    const LAYOUT_DEPTH_STENCIL_WRITE: u32 = 4;
+
+    fn mk_barrier(
+        copy: &HostTexture,
+        sub: [u32; 6],
+        before: (u32, u32, u32),
+        after: (u32, u32, u32),
+    ) -> Texture {
+        Texture {
+            sync: [before.0, after.0],
+            access: [before.1, after.1],
+            layout: [before.2, after.2],
+            resource: copy.texture.as_raw(),
+            sub,
+            flags: 0,
+        }
+    }
+
+    #[test]
+    fn reverse_recording_and_both_directions_reconcile_5502_depth_read_layouts() {
+        for (produced, expected) in [
+            (LAYOUT_DIRECT_GENERIC_READ, LAYOUT_SHADER_RESOURCE),
+            (LAYOUT_SHADER_RESOURCE, LAYOUT_DIRECT_GENERIC_READ),
+            (LAYOUT_DIRECT_GENERIC_READ, LAYOUT_GENERIC_READ),
+            (LAYOUT_GENERIC_READ, LAYOUT_DIRECT_GENERIC_READ),
+            (LAYOUT_SHADER_RESOURCE, LAYOUT_GENERIC_READ),
+        ] {
+            let depth = HostTexture::mock_for_test_with_flags([1, 1, 2], LAYOUT_COMMON, DEPTH_FLAG);
+            let key = std::sync::Arc::as_ptr(&depth) as usize;
+
+            // Record consumer BEFORE producer (reverse recording order).
+            let (consumer, _) = mock_host_list();
+            let mut b = [mk_barrier(
+                &depth,
+                WHOLE,
+                (SYNC_NONE, ACCESS_NO_ACCESS, expected),
+                (SYNC_COPY, ACCESS_COPY_SOURCE, LAYOUT_COPY_SOURCE),
+            )];
+            let mut repairs = Vec::new();
+            consumer.stated_batch(std::slice::from_ref(&depth), &mut b, &[(0, false, false)], &mut repairs);
+            assert!(repairs.is_empty(), "first read on list defers to prelude");
+            assert_eq!(b[0].sync[0], SYNC_NONE, "unchanged NONE consumer preserved");
+            assert!(consumer.named.lock().unwrap()[&key].bracket);
+            assert!(consumer.named.lock().unwrap()[&key].none[0]);
+
+            // Now record and submit producer leaving depth in `produced`.
+            let (producer, _) = mock_host_list();
+            let mut pb = [mk_barrier(
+                &depth,
+                WHOLE,
+                (SYNC_ALL, ACCESS_COMMON, LAYOUT_COMMON),
+                (SYNC_ALL, ACCESS_COMMON, produced),
+            )];
+            producer.stated_batch(std::slice::from_ref(&depth), &mut pb, &[(0, false, false)], &mut Vec::new());
+            producer.layouts_submitted();
+
+            // Consumer's prelude bridges both planes (0 and 1) and marks `bridged`.
+            let mut bridged = FastSet::default();
+            let reads = consumer.incoming_depth_bridges(&mut bridged);
+            assert_eq!(reads.len(), 2);
+            assert!(bridged.contains(&key));
+            for (plane, bridge) in reads.iter().enumerate() {
+                assert_eq!(bridge.sub, [plane as u32, 0, 0, 0, 0, 0]);
+                assert_eq!(bridge.layout, [produced, expected]);
+                assert_eq!(bridge.sync, [SYNC_ALL, SYNC_ALL]);
+                assert_eq!(bridge.access, [ACCESS_COMMON, ACCESS_COMMON]);
+            }
+
+            // Unchanged NONE consumer splits execution scope after prelude.
+            let mut sc = scopes::Scopes::default();
+            sc.title(0, bridged.iter().map(|&k| (k, [false; 2])));
+            {
+                let named = consumer.named.lock().unwrap();
+                sc.title(1, named.iter().map(|(&k, n)| (k, n.none)));
+            }
+            let mut calls: Vec<Vec<usize>> = Vec::new();
+            sc.execute(&[0usize, 1usize], 0, |slice| calls.push(slice.to_vec()));
+            assert_eq!(calls, vec![vec![0], vec![1]], "prelude and NONE consumer must execute in separate scopes");
+
+            // Repeated submission without reset still reconciles (incoming_reads preserved).
+            let mut bridged2 = FastSet::default();
+            assert_eq!(consumer.incoming_depth_bridges(&mut bridged2).len(), 2);
+        }
+    }
+
+    #[test]
+    fn mixed_planes_whole_partial_precedence_and_early_dsv_read_upgrade() {
+        let depth = HostTexture::mock_for_test_with_flags([1, 1, 2], LAYOUT_DIRECT_GENERIC_READ, DEPTH_FLAG);
+        let (list, _) = mock_host_list();
+
+        // Plane 0 transitions locally to SHADER_RESOURCE; plane 1 remains untouched on list.
+        let mut b0 = [mk_barrier(
+            &depth,
+            [0, 0, 0, 0, 0, 0],
+            (SYNC_ALL, ACCESS_COMMON, LAYOUT_DEPTH_STENCIL_WRITE),
+            (SYNC_PIXEL_SHADING, ACCESS_SHADER_RESOURCE, LAYOUT_SHADER_RESOURCE),
+        )];
+        let mut repairs = Vec::new();
+        list.stated_batch(std::slice::from_ref(&depth), &mut b0, &[(0, false, false)], &mut repairs);
+        assert!(repairs.is_empty());
+
+        // Whole barrier expecting DIRECT_GENERIC_READ: plane 0 gets in-list bridge,
+        // plane 1 stays incoming (and matches submitted DIRECT_GENERIC_READ -> 0 prelude bridges).
+        let mut b1 = [mk_barrier(
+            &depth,
+            WHOLE,
+            (SYNC_NONE, ACCESS_NO_ACCESS, LAYOUT_DIRECT_GENERIC_READ),
+            (SYNC_COPY, ACCESS_COPY_SOURCE, LAYOUT_COPY_SOURCE),
+        )];
+        list.stated_batch(std::slice::from_ref(&depth), &mut b1, &[(0, false, false)], &mut repairs);
+        assert_eq!(repairs.len(), 1);
+        assert_eq!(repairs[0].0, 0);
+        assert_eq!(repairs[0].1.sub, [0, 0, 0, 0, 0, 0]);
+        assert_eq!(repairs[0].1.layout, [LAYOUT_SHADER_RESOURCE, LAYOUT_DIRECT_GENERIC_READ]);
+        assert_eq!(b1[0].sync[0], SYNC_ALL, "in-list bridge widens consumer NONE before-side");
+        assert_eq!(b1[0].access[0], ACCESS_COMMON);
+
+        // Plane 1 was recorded as incoming; if producer was SHADER_RESOURCE, prelude bridges plane 1 only.
+        depth.stated(WHOLE, LAYOUT_SHADER_RESOURCE);
+        let mut bridged = FastSet::default();
+        let prelude_reads = list.incoming_depth_bridges(&mut bridged);
+        assert_eq!(prelude_reads.len(), 1);
+        assert_eq!(prelude_reads[0].sub, [1, 0, 0, 0, 0, 0]);
+        assert_eq!(prelude_reads[0].layout, [LAYOUT_SHADER_RESOURCE, LAYOUT_DIRECT_GENERIC_READ]);
+
+        // Early read-only DSV draw before first barrier upgrades layout to DIRECT_GENERIC_READ.
+        let depth2 = HostTexture::mock_for_test_with_flags([1, 1, 2], LAYOUT_SHADER_RESOURCE, DEPTH_FLAG);
+        let (dsv_list, _) = mock_host_list();
+        dsv_list.uses(std::ptr::null(), &depth2, 0x20); // D3D12_RESOURCE_STATE_DEPTH_READ
+        let mut dsv_b = [mk_barrier(
+            &depth2,
+            WHOLE,
+            (SYNC_COMPUTE_SHADING, ACCESS_SHADER_RESOURCE, LAYOUT_SHADER_RESOURCE),
+            (SYNC_COPY, ACCESS_COPY_SOURCE, LAYOUT_COPY_SOURCE),
+        )];
+        let mut dsv_repairs = Vec::new();
+        dsv_list.stated_batch(std::slice::from_ref(&depth2), &mut dsv_b, &[(0, false, false)], &mut dsv_repairs);
+        assert!(dsv_repairs.is_empty());
+        assert_eq!(dsv_b[0].layout[0], LAYOUT_DIRECT_GENERIC_READ);
+        assert_eq!(dsv_b[0].sync[0], SYNC_ALL);
+        assert_eq!(dsv_b[0].access[0], ACCESS_COMMON);
+        let mut bridged_dsv = FastSet::default();
+        let dsv_prelude = dsv_list.incoming_depth_bridges(&mut bridged_dsv);
+        assert_eq!(dsv_prelude.len(), 2);
+        assert_eq!(dsv_prelude[0].layout, [LAYOUT_SHADER_RESOURCE, LAYOUT_DIRECT_GENERIC_READ]);
+    }
+
+    #[test]
+    fn non_depth_and_depth_twin_common_and_compute_list_guards() {
+        // Non-depth negative control: ZERO widening, ZERO repairs, ZERO incoming reads.
+        let color = HostTexture::mock_for_test_with_flags([1, 1, 1], LAYOUT_DIRECT_GENERIC_READ, 0);
+        let (list, _) = mock_host_list();
+        list.uses(std::ptr::null(), &color, 0x80);
+        let mut cb = [mk_barrier(
+            &color,
+            WHOLE,
+            (SYNC_PIXEL_SHADING, ACCESS_SHADER_RESOURCE, LAYOUT_SHADER_RESOURCE),
+            (SYNC_COPY, ACCESS_COPY_SOURCE, LAYOUT_COPY_SOURCE),
+        )];
+        let mut repairs = Vec::new();
+        list.stated_batch(std::slice::from_ref(&color), &mut cb, &[(0, false, false)], &mut repairs);
+        assert!(repairs.is_empty());
+        assert_eq!(cb[0].layout[0], LAYOUT_SHADER_RESOURCE, "non-depth untouched");
+        assert_eq!(cb[0].sync[0], SYNC_PIXEL_SHADING, "zero non-depth SYNC_ALL widening");
+        assert!(list.incoming_depth_bridges(&mut FastSet::default()).is_empty());
+
+        // Depth-twin COMMON layout (from side() depth_unordered) is untouched.
+        let twin_depth = HostTexture::mock_for_test_with_flags([1, 1, 2], LAYOUT_COMMON, DEPTH_FLAG);
+        let mut tb = [mk_barrier(
+            &twin_depth,
+            WHOLE,
+            (SYNC_COMPUTE_SHADING, ACCESS_COMMON, LAYOUT_COMMON),
+            (SYNC_ALL, ACCESS_COMMON, LAYOUT_DIRECT_GENERIC_READ),
+        )];
+        list.stated_batch(std::slice::from_ref(&twin_depth), &mut tb, &[(0, false, false)], &mut repairs);
+        assert!(repairs.is_empty());
+        assert_eq!(tb[0].sync[0], SYNC_COMPUTE_SHADING);
+
+        // Cut list: part0 submits DIRECT_GENERIC_READ, part1 reconciles against part0's submitted layout.
+        let cut_depth = HostTexture::mock_for_test_with_flags([1, 1, 2], LAYOUT_COMMON, DEPTH_FLAG);
+        let (part0, _) = mock_host_list();
+        let (part1, _) = mock_host_list();
+        let mut p0 = [mk_barrier(
+            &cut_depth,
+            WHOLE,
+            (SYNC_DEPTH_STENCIL, ACCESS_DEPTH_STENCIL_READ, LAYOUT_DIRECT_GENERIC_READ),
+            (SYNC_ALL, ACCESS_COMMON, LAYOUT_DIRECT_GENERIC_READ),
+        )];
+        part0.stated_batch(std::slice::from_ref(&cut_depth), &mut p0, &[(0, false, false)], &mut Vec::new());
+        part0.carry_entries_to(&part1);
+        let mut p1 = [mk_barrier(
+            &cut_depth,
+            WHOLE,
+            (SYNC_PIXEL_SHADING, ACCESS_SHADER_RESOURCE, LAYOUT_SHADER_RESOURCE),
+            (SYNC_COPY, ACCESS_COPY_SOURCE, LAYOUT_COPY_SOURCE),
+        )];
+        part1.stated_batch(std::slice::from_ref(&cut_depth), &mut p1, &[(0, false, false)], &mut Vec::new());
+        part0.layouts_submitted();
+        let cut_bridges = part1.incoming_depth_bridges(&mut FastSet::default());
+        assert_eq!(cut_bridges.len(), 2);
+        assert_eq!(cut_bridges[0].layout, [LAYOUT_DIRECT_GENERIC_READ, LAYOUT_SHADER_RESOURCE]);
+
+        // Released list skips incoming prelude bridges completely.
+        assert!(part1.released(), "mock list with no lease is treated as released");
+        let mut noted = super::PreludeNotes::default();
+        let mut bridged_rel = FastSet::default();
+        assert!(part1.prelude(&mut noted, true, &mut bridged_rel).is_none());
+        assert!(bridged_rel.is_empty());
+
+        // Hardware compute list never widens in-list and routes direct-only->queue-independent
+        // transitions to cross_queue_depth_bridges() for the capable DIRECT queue.
+        let (mut cmp_list, _) = mock_host_list();
+        cmp_list.alloc_kind = crate::allocators::COMPUTE;
+        let cmp_depth = HostTexture::mock_for_test_with_flags([1, 1, 1], LAYOUT_DIRECT_GENERIC_READ, DEPTH_FLAG);
+        cmp_list.uses(std::ptr::null(), &cmp_depth, 0x80);
+        let mut cmp_b = [mk_barrier(
+            &cmp_depth,
+            WHOLE,
+            (SYNC_COMPUTE_SHADING, ACCESS_SHADER_RESOURCE, LAYOUT_SHADER_RESOURCE),
+            (SYNC_COMPUTE_SHADING, ACCESS_COMMON, LAYOUT_COMMON),
+        )];
+        let mut cmp_repairs = Vec::new();
+        cmp_list.stated_batch(std::slice::from_ref(&cmp_depth), &mut cmp_b, &[(0, false, false)], &mut cmp_repairs);
+        assert!(cmp_repairs.is_empty());
+        if cmp_list.is_compute() {
+            assert_eq!(cmp_b[0].layout[0], LAYOUT_SHADER_RESOURCE, "compute list never widens to DIRECT_GENERIC_READ");
+            assert_eq!(cmp_b[0].sync[0], SYNC_COMPUTE_SHADING);
+            assert!(cmp_list.incoming_depth_bridges(&mut FastSet::default()).is_empty(), "compute prelude must not emit direct-only layout");
+            let xq = cmp_list.cross_queue_depth_bridges();
+            assert_eq!(xq.len(), 1);
+            assert_eq!(xq[0].3.layout, [LAYOUT_DIRECT_GENERIC_READ, LAYOUT_SHADER_RESOURCE]);
+        }
+    }
 }

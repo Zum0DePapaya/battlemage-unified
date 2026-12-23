@@ -1869,6 +1869,12 @@ impl HostHeap {
 
     /// [`HostHeap::mirror_by`] for a draw (`for_draw`), else as at the
     /// title's write of the record.
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn kept_by(&self, index: u32) -> Option<ID3D12Resource> {
+        self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
     pub(crate) fn mirror(&self, index: u32, handle: u64, for_draw: bool) -> Option<View> {
         self.mirror_by(index, handle, if for_draw { By::Draw } else { By::Write })
     }
@@ -6428,11 +6434,85 @@ impl Drop for HeapPassWalk {
 }
 
 #[cfg(test)]
-#[test]
-fn writable_uav_leaves_upload_before_selecting_the_copy() {
-    let bytes = Box::new([0u8; 64]);
-    let at = bytes.as_ptr() as usize;
-    let _guard = crate::bufobj::TestUploaded::register(at, 64);
-    assert!(crate::bufobj::in_one(at, 64));
-    assert_eq!(writable_copy(at as u64, 64, |_, _| Some(crate::bufobj::in_one(at, 64))), Some(false));
+mod writable_uav_behavioral_tests {
+    use super::*;
+
+    #[test]
+    fn writable_uav_leaves_upload_before_selecting_the_copy() {
+        let bytes = Box::new([0u8; 64]);
+        let at = bytes.as_ptr() as usize;
+        let _guard = crate::bufobj::TestUploaded::register(at, 64);
+        assert!(crate::bufobj::in_one(at, 64));
+        assert_eq!(writable_copy(at as u64, 64, |_, _| Some(crate::bufobj::in_one(at, 64))), Some(false));
+    }
+
+    #[test]
+    fn buffer_uav_evicts_before_lookup_for_same_shifted_shortened_and_missed_extents() {
+        let backing = Box::new([0u8; 64]);
+        let start = backing.as_ptr() as usize;
+        let addr = start as u64;
+
+        // Same, shortened, shifted, and miss (empty/out-of-range) extents.
+        for (req_addr, req_len, label) in [
+            (addr, 64u64, "same extent"),
+            (addr, 32u64, "shortened extent"),
+            (addr + 16, 48u64, "shifted extent"),
+        ] {
+            let _guard = crate::bufobj::TestUploaded::register(start, backing.len());
+            assert!(crate::bufobj::in_one(start, backing.len()), "{label}: registered");
+            // Read-only lookup does NOT evict.
+            let read_res = if crate::bufobj::in_one(req_addr as usize, req_len as usize) {
+                "uploaded"
+            } else {
+                "mirror"
+            };
+            assert_eq!(read_res, "uploaded", "{label}: read sees uploaded");
+            assert!(crate::bufobj::in_one(start, backing.len()), "{label}: read must not evict");
+
+            // First writable lookup evicts upload BEFORE invoking lookup closure.
+            let write_res = writable_copy(req_addr, req_len, |a, len| {
+                assert_eq!((a, len), (req_addr, req_len));
+                Some(if crate::bufobj::in_one(start, backing.len()) { "uploaded" } else { "mirror" })
+            });
+            assert_eq!(write_res, Some("mirror"), "{label}: writable lookup must see evicted mirror");
+            assert!(!crate::bufobj::in_one(start, backing.len()), "{label}: object evicted");
+        }
+
+        // Cached miss (lookup returns None) still evicts the overlapping upload safely.
+        let _guard = crate::bufobj::TestUploaded::register(start, backing.len());
+        let missed: Option<&str> = writable_copy(addr, 64, |_, _| None);
+        assert_eq!(missed, None);
+        assert!(!crate::bufobj::in_one(start, backing.len()));
+    }
+
+    #[test]
+    fn writable_buffer_respects_shader_stores_and_heap_pass_walk_pick() {
+        let null_uav = View::Unordered(0, 0, None);
+        let placed_uav = View::Placed(true, [1, 0, 0, 0, 64, 0, 1, 65537, 0, 1, 0, 1, 0, 0], [0; 16]);
+        let placed_srv = View::Placed(false, [1, 0, 0, 0, 64, 0, 1, 65537, 0, 1, 0, 1, 0, 0], [0; 16]);
+        let cbv = View::Constant(0x1000, 64);
+
+        crate::draw::with_shader_stores_for_test(false, || {
+            assert!(!writable_buffer(&null_uav));
+            assert!(!writable_buffer(&placed_uav));
+            assert!(!writable_buffer(&placed_srv));
+            assert!(!writable_buffer(&cbv));
+            assert!(should_mark_changed(true));
+
+            // HeapPassWalk (computed heap pick) treats UAV views as writable even in a non-storing stage.
+            let _walk = HeapPassWalk::enter();
+            assert!(!writable_buffer(&null_uav));
+            assert!(writable_buffer(&placed_uav));
+            assert!(!writable_buffer(&placed_srv));
+            assert!(!writable_buffer(&cbv));
+            assert!(!should_mark_changed(true));
+        });
+
+        crate::draw::with_shader_stores_for_test(true, || {
+            assert!(!writable_buffer(&null_uav));
+            assert!(writable_buffer(&placed_uav));
+            assert!(!writable_buffer(&placed_srv));
+            assert!(!writable_buffer(&cbv));
+        });
+    }
 }

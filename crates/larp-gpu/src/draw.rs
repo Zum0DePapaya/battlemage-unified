@@ -10324,6 +10324,18 @@ mod picks_tests {
 }
 
 #[cfg(test)]
+pub(crate) fn with_shader_stores_for_test<R>(stores: bool, f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            STORES.set(self.0);
+        }
+    }
+    let _restore = Restore(STORES.replace(stores));
+    f()
+}
+
+#[cfg(test)]
 mod writable_table_tests {
     #[test]
     fn counts_refresh_by_reader_requires_next_writer_to_rebuild() {
@@ -10335,6 +10347,113 @@ mod writable_table_tests {
         assert!(built.store_compatible(false));
         assert!(!built.store_compatible(true));
     }
+
+    #[test]
+    fn prior_and_unread_table_invalidate_on_read_to_store_transition() {
+        let mut built = super::Built::default();
+        // Read-only pass builds or carries a prior table.
+        built.made = true;
+        built.prior = true;
+        built.shader_stores = false;
+        assert!(built.store_compatible(false));
+        assert!(
+            !built.store_compatible(true),
+            "prior/carried read-only table must rebuild when a storing stage binds it"
+        );
+
+        // Once a storing stage rebuilds (even for an unread UAV entry published for a later stage),
+        // both storing and read-only stages may reuse it until counts refresh under read-only.
+        built.shader_stores = true;
+        assert!(built.store_compatible(true));
+        assert!(built.store_compatible(false));
+    }
+
+    #[test]
+    fn root_uav_null_cached_miss_and_concurrent_remap_behavior() {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum CopyKind {
+            Uploaded,
+            MirrorA,
+            MirrorB,
+        }
+        let backing = Box::new([0u8; 64]);
+        let start = std::ptr::from_ref(&*backing) as usize;
+        let addr = start as u64;
+
+        // 1. Null root (address = None): cached once and reused for both reads and stores without eviction.
+        let mut cache = crate::host::FastMap::default();
+        let mut builds = 0u32;
+        let res_r = super::resolve_root_uav_slot(
+            &mut cache,
+            (1usize, 0u64, 0u64),
+            None,
+            false,
+            |s: &CopyKind| *s == CopyKind::Uploaded,
+            || {
+                builds += 1;
+                Some((7, None))
+            },
+        );
+        assert_eq!(res_r, Some((7, None)));
+        let res_w = super::resolve_root_uav_slot(
+            &mut cache,
+            (1usize, 0u64, 0u64),
+            None,
+            true,
+            |s: &CopyKind| *s == CopyKind::Uploaded,
+            || {
+                builds += 1;
+                Some((8, None))
+            },
+        );
+        assert_eq!(res_w, Some((7, None)));
+        assert_eq!(builds, 1, "null root slot stays valid across read and store");
+
+        // 2. Cached miss (read-only saw None shadow for non-writable buffer) must rebuild on first store.
+        let _guard = crate::bufobj::TestUploaded::register(start, backing.len());
+        let mut miss_cache = crate::host::FastMap::default();
+        let mut next = 10u32;
+        let miss = super::resolve_root_uav_slot(
+            &mut miss_cache,
+            (2usize, addr, 0u64),
+            Some(addr),
+            false,
+            |s: &CopyKind| *s == CopyKind::Uploaded,
+            || {
+                let s = next;
+                next += 1;
+                Some((s, None))
+            },
+        );
+        assert_eq!(miss, Some((10, None)));
+        assert!(crate::bufobj::in_one(start, 1), "read-only miss must not evict");
+        let rebuilt = super::resolve_root_uav_slot(
+            &mut miss_cache,
+            (2usize, addr, 0u64),
+            Some(addr),
+            true,
+            |s: &CopyKind| *s == CopyKind::Uploaded,
+            || {
+                assert!(!crate::bufobj::in_one(start, 1), "store must evict before build");
+                let s = next;
+                next += 1;
+                Some((s, Some(CopyKind::MirrorA)))
+            },
+        );
+        assert_eq!(rebuilt, Some((11, Some((addr, CopyKind::MirrorA)))));
+        // Subsequent store reuses slot 11 without overwriting a live descriptor.
+        let reused = super::resolve_root_uav_slot(
+            &mut miss_cache,
+            (2usize, addr, 0u64),
+            Some(addr),
+            true,
+            |s: &CopyKind| *s == CopyKind::Uploaded,
+            || Some((99, Some(CopyKind::MirrorB))),
+        );
+        assert_eq!(rebuilt, reused);
+        assert_eq!(next, 12);
+    }
+
     #[test]
     fn root_uav_store_evicts_uploaded_copy_and_rebuilds_cached_read_only_slot() {
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]

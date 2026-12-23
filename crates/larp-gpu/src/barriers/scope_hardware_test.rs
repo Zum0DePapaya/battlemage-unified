@@ -365,3 +365,92 @@ fn terminal_depth_uav_twin_copy_on_hardware() {
         }
     }
 }
+
+#[test]
+#[ignore = "requires enhanced barriers and LARP_D3D12_DEBUG=1; run in isolation"]
+fn depth_read_layout_on_hardware() {
+    use super::{
+        ACCESS_COPY_SOURCE, ACCESS_SHADER_RESOURCE, LAYOUT_COPY_SOURCE, LAYOUT_GENERIC_READ,
+        LAYOUT_SHADER_RESOURCE, SYNC_COMPUTE_SHADING, SYNC_COPY,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_D24_UNORM_S8_UINT;
+    let host = host().expect("D3D12 host with enhanced barriers");
+    eprintln!("D3D12 adapter: {}", wait_test_support::adapter_name(host));
+    static ERROR: AtomicI32 = AtomicI32::new(-1);
+    let callback = Callback::listen(host, &ERROR)
+        .expect("enable LARP_D3D12_DEBUG=1 with Windows Graphics Tools installed");
+    let depth = TitleTexture::new(
+        DXGI_FORMAT_D24_UNORM_S8_UINT,
+        D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+        1,
+        D3D12_RESOURCE_STATE_COMMON,
+    );
+    assert_eq!(depth.1.shape(), [1, 1, 2]);
+    let key = depth.guest() as usize;
+    let shader = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0 as u32;
+    let combined = shader | D3D12_RESOURCE_STATE_DEPTH_READ.0 as u32;
+    let source = D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32;
+    let dest = TitleTexture::new(
+        DXGI_FORMAT_D24_UNORM_S8_UINT,
+        D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+        1,
+        D3D12_RESOURCE_STATE_COPY_DEST,
+    );
+    // Reverse recording order: consumer recorded before producer; submission establishes incoming layout.
+    let consumer = host.new_list().unwrap();
+    title_transition(&consumer, key, u32::MAX, shader, source);
+    dest.copy_from(&consumer, &depth);
+    title_transition(&consumer, key, u32::MAX, source, combined);
+    title_transition(&consumer, key, u32::MAX, shader, 0);
+    consumer.close();
+    let producer = host.new_list().unwrap();
+    title_transition(&producer, key, u32::MAX, 0, combined);
+    producer.close();
+    host.execute(&[&producer, &consumer]);
+    callback.assert_clean();
+
+    // Exercise local #5502 SHADER_RESOURCE <-> DIRECT_GENERIC_READ and GENERIC_READ
+    // with narrow compatible accesses as well as unchanged NONE consumers (scope split).
+    for (layout, sync, access) in [
+        (LAYOUT_SHADER_RESOURCE, SYNC_COMPUTE_SHADING, ACCESS_SHADER_RESOURCE),
+        (LAYOUT_GENERIC_READ, SYNC_COMPUTE_SHADING | SYNC_COPY, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE),
+        (LAYOUT_SHADER_RESOURCE, SYNC_NONE, ACCESS_NO_ACCESS),
+        (LAYOUT_GENERIC_READ, SYNC_NONE, ACCESS_NO_ACCESS),
+    ] {
+        for inter in [false, true] {
+            let consumer = host.new_list().unwrap();
+            if !inter {
+                title_transition(&consumer, key, u32::MAX, 0, combined);
+            }
+            title_barrier(
+                &consumer,
+                TextureRecord {
+                    sync: [sync, SYNC_COPY],
+                    access: [access, ACCESS_COPY_SOURCE],
+                    layout: [layout, LAYOUT_COPY_SOURCE],
+                    resource: key,
+                    sub: [0, 0, 0, 0, 0, 0],
+                    flags: 0,
+                    _pad: 0,
+                },
+            );
+            dest.copy_from(&consumer, &depth);
+            title_transition(&consumer, key, u32::MAX, source, 0);
+            consumer.close();
+            if inter {
+                let producer = host.new_list().unwrap();
+                title_transition(&producer, key, u32::MAX, 0, source);
+                dest.copy_from(&producer, &depth);
+                title_transition(&producer, key, u32::MAX, source, combined);
+                producer.close();
+                host.execute(&[&producer, &consumer]);
+            } else {
+                host.execute(&[&consumer]);
+            }
+            callback.assert_clean();
+        }
+    }
+    // SAFETY: host retains the device throughout the test.
+    unsafe { host.device.GetDeviceRemovedReason() }.unwrap();
+    callback.assert_clean();
+}

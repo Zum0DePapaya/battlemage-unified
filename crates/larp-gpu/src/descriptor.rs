@@ -1272,7 +1272,7 @@ fn write_record(handle: u64, view: View) -> bool {
 /// Writes the record words of view entry `i` of `generation` at `handle`
 /// (not 0); in a view's slot (32 bytes) with the five words `carried`
 /// after them ([`Record::carried`]).
-fn write_words(handle: u64, i: u32, generation: u32, carried: Option<[u32; 5]>) {
+pub(in crate::descriptor) fn write_words(handle: u64, i: u32, generation: u32, carried: Option<[u32; 5]>) {
     let _writing = writing(handle);
     match carried {
         Some([a, b, c, d, e]) => {

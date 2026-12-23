@@ -17,6 +17,7 @@
 
 mod submitzones;
 pub mod framewaits;
+mod adapter_ids;
 #[cfg(feature = "aftermath")]
 mod aftermath;
 mod allocators;

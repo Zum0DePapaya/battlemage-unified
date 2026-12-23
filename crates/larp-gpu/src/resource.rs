@@ -2456,6 +2456,15 @@ impl HostTexture {
     /// hardware D3D12 device.
     #[cfg(test)]
     pub(crate) fn mock_for_test(shape: [u32; 3], layout: u32) -> std::sync::Arc<HostTexture> {
+        Self::mock_for_test_with_flags(shape, layout, 0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mock_for_test_with_flags(
+        shape: [u32; 3],
+        layout: u32,
+        flags: u32,
+    ) -> std::sync::Arc<HostTexture> {
         use std::ffi::c_void;
         use std::sync::atomic::{AtomicU32, Ordering};
         use windows::core::Interface;
@@ -2511,7 +2520,7 @@ impl HostTexture {
             shape,
             texture,
             bytes: 0,
-            flags: 0,
+            flags,
             filled: false,
             fed: std::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]

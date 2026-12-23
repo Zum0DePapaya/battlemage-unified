@@ -495,8 +495,7 @@ pub(crate) fn before_host_device(adapter: &IDXGIAdapter1) {
         tracing::info!("64-bit atomics on typed resources: emulation disabled (LARP_TYPED_ATOMIC64=0)");
         return;
     }
-    // SAFETY: plain DXGI query.
-    let Ok(desc) = (unsafe { adapter.GetDesc1() }) else { return };
+    let Ok(desc) = crate::adapter_ids::desc(adapter) else { return };
     if !should_probe_emulation(true, desc.VendorId, crate::host::on_wine()) {
         return;
     }

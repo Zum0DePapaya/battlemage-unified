@@ -148,8 +148,7 @@ fn card() -> Option<(String, Vendor, u64, Option<Display>)> {
         for i in 0..32 {
             // SAFETY: indices in order on a live factory.
             let Ok(a) = (unsafe { six.EnumAdapterByGpuPreference::<IDXGIAdapter1>(i, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE) }) else { break };
-            // SAFETY: a live adapter.
-            if let Ok(d) = unsafe { a.GetDesc1() } {
+            if let Ok(d) = crate::adapter_ids::desc(&a) {
                 found.push((a, d));
             }
         }
@@ -158,8 +157,7 @@ fn card() -> Option<(String, Vendor, u64, Option<Display>)> {
         for i in 0..32 {
             // SAFETY: indices in order on a live factory.
             let Ok(a) = (unsafe { factory.EnumAdapters1(i) }) else { break };
-            // SAFETY: a live adapter.
-            if let Ok(d) = unsafe { a.GetDesc1() } {
+            if let Ok(d) = crate::adapter_ids::desc(&a) {
                 found.push((a, d));
             }
         }
