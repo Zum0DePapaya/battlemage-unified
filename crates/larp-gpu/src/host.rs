@@ -19,7 +19,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+use windows::Win32::System::Threading::CreateEventW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Interface, PCWSTR, w};
 
@@ -987,6 +987,7 @@ impl Spans {
 }
 
 mod copy_stream;
+mod ending;
 mod retirement;
 mod neutral;
 mod scopes;
@@ -2387,17 +2388,21 @@ pub(crate) fn log_removal_context() {
         return;
     }
     tracing::error!("device removal: {}", removal_context());
-    let line = match LINE.try_lock() {
-        Ok(line) => line,
-        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => {
-            tracing::error!("device removal: the line of flights sent ahead was held by another thread; its flights are not said");
-            return;
+    // Snapshot under try_lock, then log strictly outside `LINE`.
+    let lines = match LINE.try_lock() {
+        Ok(line) => Some(snapshot_flights(&flights_of(&line), "in the line at the removal", 0)),
+        Err(std::sync::TryLockError::Poisoned(e)) => {
+            let line = e.into_inner();
+            Some(snapshot_flights(&flights_of(&line), "in the line at the removal", 0))
         }
+        Err(std::sync::TryLockError::WouldBlock) => None,
     };
-    let flights = flights_of(&line);
-    if !flights.is_empty() {
-        say_flights(&flights, "in the line at the removal", 0, true);
+    match lines {
+        Some(lines) if !lines.is_empty() => emit_flight_lines(&lines, true),
+        Some(_) => {}
+        None => tracing::error!(
+            "device removal: the line of flights sent ahead was held by another thread; its flights are not said"
+        ),
     }
 }
 
@@ -2523,8 +2528,20 @@ fn card_clock_held(clock: &'static CardClock, queue: usize) {
         // SAFETY: the fence and this thread's event.
         let armed = unsafe { fence.SetEventOnCompletion(value, event).is_ok() };
         if armed {
-            // SAFETY: this thread's event, armed by SetEventOnCompletion.
-            unsafe { WaitForSingleObject(event, INFINITE) };
+            loop {
+                if ending::latched() {
+                    return false;
+                }
+                match fence_progress(fence, what) {
+                    FenceProgress::DeviceRemoved => return false,
+                    FenceProgress::Completed(done) if done >= value => return true,
+                    FenceProgress::Completed(_) => {}
+                }
+                match ending::wait_interruptible(event, ending::SLICE_MS) {
+                    ending::Woke::Shutdown | ending::Woke::Failed(_) => return false,
+                    ending::Woke::Signaled | ending::Woke::Timeout => {}
+                }
+            }
         }
         !matches!(fence_progress(fence, what), FenceProgress::DeviceRemoved)
     };
@@ -2592,9 +2609,21 @@ fn card_clock_watch(clock: &'static CardClock, queue: usize) {
             state.sent[queue]
         };
         // SAFETY: the clock's fence and this thread's event.
-        unsafe {
-            if clock.fences[queue].SetEventOnCompletion(target, event).is_ok() {
-                WaitForSingleObject(event, INFINITE);
+        let armed = unsafe { clock.fences[queue].SetEventOnCompletion(target, event).is_ok() };
+        if armed {
+            loop {
+                if ending::latched() {
+                    return;
+                }
+                match fence_progress(&clock.fences[queue], "card clock watch fence") {
+                    FenceProgress::DeviceRemoved => return,
+                    FenceProgress::Completed(done) if done >= target => break,
+                    FenceProgress::Completed(_) => {}
+                }
+                match ending::wait_interruptible(event, ending::SLICE_MS) {
+                    ending::Woke::Shutdown | ending::Woke::Failed(_) => return,
+                    ending::Woke::Signaled | ending::Woke::Timeout => {}
+                }
             }
         }
         seen = target;
@@ -2938,16 +2967,45 @@ pub(crate) fn frame_thread() {
 /// the debug layer's first error, if any (`LARP_D3D12_DEBUG=1` names
 /// the command, on a D3D12 that has the layer).
 pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
-    let mut text = what.to_string();
-    let mut removed = false;
-    if let Some(host) = host() {
+    fail_with_removal(false, what)
+}
+
+/// [`fail`], when the caller already confirmed a removal (e.g. a fence read
+/// `u64::MAX`, even if `GetDeviceRemovedReason` lags).
+fn fail_with_removal(confirmed_removal: bool, what: std::fmt::Arguments) -> ! {
+    let text = what.to_string();
+    // Live -> Failed first, under the line's lock, with every waiter told
+    // (a settle, the lander, the relay): none of them lands, signals or
+    // recycles from here on. Then one thread reports ([`ending::claim`]).
+    ending::raise();
+    // SAFETY: a plain query (never initializes `HOST` during failure).
+    let removed_now = confirmed_removal
+        || initialized(&HOST).is_some_and(|h| unsafe { h.device.GetDeviceRemovedReason() }.is_err());
+    fail_line(&text, removed_now);
+    let claim = ending::claim(removed_now);
+    fail_claimed(claim, text, removed_now)
+}
+
+/// Completes a fatal report after the caller already transitioned [`LINE`]
+/// and won [`ending::claim`], so `ending::claim` is never entered twice by
+/// the same reporting thread.
+fn fail_claimed(_claim: ending::Claim, mut text: String, mut removed: bool) -> ! {
+    if let Some(host) = initialized(&HOST) {
         // SAFETY: a plain query.
         if let Err(e) = unsafe { host.device.GetDeviceRemovedReason() } {
             removed = true;
+            ending::arm_removal();
             text.push_str(&format!("; device removed: {e}"));
             // A copy/upload/view thread can discover the removal before a
             // submitting thread does. Collect DRED here too, or that first
             // failure loses the fault address and command-list breadcrumbs.
+            if dred_on() && !has_dred_report(&text) {
+                text.push_str(&host.removal_data(&[]));
+            }
+            log_removal_context();
+        } else if removed {
+            // Removal was confirmed via `u64::MAX` fence sentinel even though
+            // `GetDeviceRemovedReason()` lagged.
             if dred_on() && !has_dred_report(&text) {
                 text.push_str(&host.removal_data(&[]));
             }
@@ -3428,18 +3486,24 @@ fn early_feed_skips_without_host() {
 
 pub(crate) fn host() -> Option<&'static Host> {
 
-    HOST.get_or_init(|| match create() {
-        Ok(host) => {
-            require_shader_caps(&host.device);
-            require_ray_queries(&host.device);
-            if crate::planewarm::on() {
-                warm_plane_pipelines();
+    HOST.get_or_init(|| {
+        // Before the device: the thread that bounds a stuck failure report
+        // ([`ending::prepare`]) and the shutdown event every card wait
+        // also waits on.
+        ending::prepare(vkd3d_reports_faults().map(|_| std::time::Duration::from_secs(6)));
+        match create() {
+            Ok(host) => {
+                require_shader_caps(&host.device);
+                require_ray_queries(&host.device);
+                if crate::planewarm::on() {
+                    warm_plane_pipelines();
+                }
+                Some(host)
             }
-            Some(host)
-        }
-        Err(e) => {
-            tracing::error!(error = %e, "host device: no D3D12 device; command lists will not run");
-            None
+            Err(e) => {
+                tracing::error!(error = %e, "host device: no D3D12 device; command lists will not run");
+                None
+            }
         }
     })
     .as_ref()
@@ -8679,6 +8743,12 @@ enum Late {
     Signal(crate::fence::FenceRef, u64),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LineFailure {
+    cause: String,
+    removal: bool,
+}
+
 struct Line {
     line: Vec<Late>,
     /// The title memory the flights' shaders and read-backs may write
@@ -8702,6 +8772,15 @@ struct Line {
     /// With [`late`]: the bottom-of-pipe writes of the flights being
     /// landed (taken out of `line`, not done yet), for [`late_met`].
     in_hand: Vec<(usize, crate::queue::Written, usize)>,
+    /// The run is failing (one way: never cleared). Published with its cause
+    /// strictly under this lock ([`Line::fail_take`]); from then on nothing
+    /// lands, no title fence is signalled, `FINISHED` stays and nothing is
+    /// recycled.
+    failed: Option<LineFailure>,
+    /// What came to the line after it failed (late flights, signals), or
+    /// what was in it then: kept, never landed nor dropped, until the
+    /// process ends (`#2246`: the card may still read the lists).
+    quarantine: Vec<Late>,
 }
 
 // Bottom-of-pipe writes still in flight or being landed (labels, fence
@@ -8726,10 +8805,48 @@ impl Line {
             poke: false,
             landed: Vec::new(),
             in_hand: Vec::new(),
+            failed: None,
+            quarantine: Vec::new(),
+        }
+    }
+
+    /// Live -> Failed, once: publishes `cause`, freezes admission, and swaps
+    /// queued ownership out under lock for the caller to keep alive through
+    /// diagnostics and process termination. Returns empty if already failed.
+    fn fail_take(&mut self, cause: impl Into<String>, removal: bool) -> Vec<Late> {
+        if self.failed.is_some() {
+            return Vec::new();
+        }
+        self.failed = Some(LineFailure { cause: cause.into(), removal });
+        self.settling = false;
+        self.in_hand.clear();
+        std::mem::take(&mut self.line)
+    }
+
+    /// [`Line::fail_take`], keeping what the line held in the quarantine.
+    fn fail_now(&mut self, cause: impl Into<String>, removal: bool) {
+        let taken = self.fail_take(cause, removal);
+        self.quarantine.extend(taken);
+    }
+
+    /// A flight or what follows it, sent after the line failed: kept in the
+    /// quarantine instead of the line. `Err` hands it back while live.
+    fn admit_failed(&mut self, item: Late) -> Result<(), Late> {
+        if self.failed.is_some() {
+            self.quarantine.push(item);
+            Ok(())
+        } else {
+            Err(item)
         }
     }
 
     fn push_signal(&mut self, fence: crate::object::This, value: u64) -> bool {
+        // A failed line never signals the title's fence, behind flights or
+        // now: the signal is kept (and its fence with it), never set.
+        if self.failed.is_some() {
+            self.quarantine.push(Late::Signal(crate::fence::FenceRef::retain(fence), value));
+            return true;
+        }
         if self.line.is_empty() && !self.settling {
             return false;
         }
@@ -8748,6 +8865,89 @@ static LINE_MOVED: std::sync::Condvar = std::sync::Condvar::new();
 
 fn line() -> std::sync::MutexGuard<'static, Line> {
     LINE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Tells every waiter on the line (all three wait sets). Called with the
+/// line's lock released.
+fn notify_line_failed() {
+    LINE_LANDED.notify_all();
+    LINE_MOVED.notify_all();
+    RELAY_MOVED.notify_all();
+}
+
+/// Live -> Failed on [`LINE`] ([`Line::fail_now`]), then every waiter told
+/// outside the lock. Never blocks for long and never panics: this thread may
+/// hold the line's lock itself (then the latch, which every line wait looks
+/// at each slice, carries the failure), and a poisoned lock is recovered.
+fn fail_line(cause: &str, removal: bool) {
+    let started = std::time::Instant::now();
+    loop {
+        match LINE.try_lock() {
+            Ok(mut line) => {
+                line.fail_now(cause, removal);
+                break;
+            }
+            Err(std::sync::TryLockError::Poisoned(e)) => {
+                e.into_inner().fail_now(cause, removal);
+                break;
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                if started.elapsed() > std::time::Duration::from_millis(100) {
+                    break;
+                }
+                std::thread::yield_now();
+            }
+        }
+    }
+    notify_line_failed();
+}
+
+/// Whether a wait on the line ends in failure: the line failed, or the
+/// latch is up (published by a thread that could not take the lock).
+fn line_failed(line: &Line) -> bool {
+    line.failed.is_some() || ending::latched()
+}
+
+/// Formats both host queue fence observations plus the first blocked flight
+/// target before DRED queries run.
+fn format_retirement_snapshot(
+    progress: [FenceProgress; 2],
+    blocked: Option<(u64, usize, u64)>,
+) -> String {
+    let show = |p: FenceProgress| match p {
+        FenceProgress::Completed(v) => v.to_string(),
+        FenceProgress::DeviceRemoved => "UINT64_MAX".to_owned(),
+    };
+    let gfx = show(progress[crate::queues::GRAPHICS]);
+    let cmp = show(progress[crate::queues::COMPUTE]);
+    match blocked {
+        Some((submission, queue, target)) => format!(
+            "graphics={gfx} compute={cmp} first_blocked=(submission={submission}, queue={}, target={target})",
+            crate::queues::name(queue)
+        ),
+        None => format!("graphics={gfx} compute={cmp} first_blocked=none"),
+    }
+}
+
+/// Returns `(submission, queue, target)` of the first flight not confirmed
+/// retired by `progress`.
+fn first_blocked_in<'a>(
+    items: impl IntoIterator<Item = &'a Late>,
+    progress: [FenceProgress; 2],
+) -> Option<(u64, usize, u64)> {
+    items.into_iter().find_map(|item| match item {
+        Late::Run(flight) if !progress[flight.queue].is_retired(flight.fence) => {
+            Some((flight.number, flight.queue, flight.fence))
+        }
+        _ => None,
+    })
+}
+
+/// A wait on the line found it failed: this thread reports, or stays here
+/// with what it holds ([`fail`], [`ending::claim`]). Never returns: what
+/// the caller waited for will not be.
+fn line_failed_wait(what: &str) -> ! {
+    fail(format_args!("{what}: the host GPU failed while it waited for submissions sent ahead"))
 }
 
 /// Why flights were settled ([`LATE_STATS`]' places from 2 on).
@@ -9764,10 +9964,19 @@ fn stale_under_flights(runs: &[&HostList]) -> bool {
 /// air, if there are any, and is set when they are settled. Whether it
 /// did; if not the caller sets the fence now.
 pub(crate) fn late_signal(fence: crate::object::This, value: u64) -> bool {
+    if ending::latched() {
+        let mut line = line();
+        line.quarantine.push(Late::Signal(crate::fence::FenceRef::retain(fence), value));
+        return true;
+    }
     if !late() {
         return false;
     }
     let mut line = line();
+    if line_failed(&line) {
+        line.quarantine.push(Late::Signal(crate::fence::FenceRef::retain(fence), value));
+        return true;
+    }
     if !line.push_signal(fence, value) {
         return false;
     }
@@ -9849,6 +10058,99 @@ mod late_signal_tests {
         assert_eq!(refs(f3), 1);
         assert_eq!(release_com(f3), 0);
     }
+
+    #[test]
+    fn line_failure_is_one_way_quarantines_late_signals_and_never_signals_title_fence() {
+        let make_fence = |initial: u64| -> This {
+            let mut out: This = std::ptr::null();
+            assert_eq!(
+                crate::fence::create(
+                    std::ptr::null(),
+                    initial,
+                    0,
+                    &crate::fence::FENCE_IIDS[0],
+                    &mut out,
+                ),
+                S_OK
+            );
+            out
+        };
+        let release_com = |obj: This| -> u32 {
+            let rel: extern "system" fn(This) -> u32 =
+                unsafe { std::mem::transmute(*(*obj).table().add(2)) };
+            rel(obj)
+        };
+        let refs = |obj: This| -> u32 {
+            object::add_ref(obj);
+            release_com(obj)
+        };
+
+        let mut line = Line::new();
+        let f_before = make_fence(0);
+        let f_after = make_fence(0);
+        let f_admit = make_fence(0);
+
+        line.settling = true;
+        assert!(line.push_signal(f_before, 42));
+        assert_eq!(line.line.len(), 1);
+        assert_eq!(refs(f_before), 2);
+
+        // One-way Live -> Failed swaps ownership out and publishes cause.
+        let taken = line.fail_take("fence MAX on graphics", true);
+        assert_eq!(taken.len(), 1);
+        assert!(line.line.is_empty());
+        assert!(!line.settling);
+        assert_eq!(line.failed.as_ref().map(|f| (f.cause.as_str(), f.removal)), Some(("fence MAX on graphics", true)));
+        // Second fail_take is a no-op and preserves the original cause.
+        assert!(line.fail_take("second cause", false).is_empty());
+        assert_eq!(line.failed.as_ref().map(|f| (f.cause.as_str(), f.removal)), Some(("fence MAX on graphics", true)));
+
+        // Late signal after failure is quarantined (returns true so caller never sets fence).
+        assert!(line.push_signal(f_after, 99));
+        assert!(line.line.is_empty());
+        assert_eq!(line.quarantine.len(), 1);
+        assert_eq!(crate::fence::value(f_after), 0);
+        assert_eq!(refs(f_after), 2);
+
+        // Late enqueue race after failure is quarantined without dropping its owner.
+        assert!(line.admit_failed(Late::Signal(crate::fence::FenceRef::retain(f_admit), 77)).is_ok());
+        assert!(line.line.is_empty());
+        assert_eq!(line.quarantine.len(), 2);
+        assert_eq!(crate::fence::value(f_admit), 0);
+        assert_eq!(refs(f_admit), 2);
+
+        // Title fence from before failure was never set either.
+        assert_eq!(crate::fence::value(f_before), 0);
+
+        // Clean up test COM objects (never settled).
+        drop(taken);
+        line.quarantine.clear();
+        assert_eq!(release_com(f_before), 0);
+        assert_eq!(release_com(f_after), 0);
+        assert_eq!(release_com(f_admit), 0);
+    }
+
+    #[test]
+    fn retirement_snapshot_reports_both_queues_and_first_blocked_on_max() {
+        use super::{FenceProgress, format_retirement_snapshot};
+        let gfx_max = format_retirement_snapshot(
+            [FenceProgress::DeviceRemoved, FenceProgress::Completed(12)],
+            Some((44, crate::queues::GRAPHICS, 19)),
+        );
+        assert!(gfx_max.contains("graphics=UINT64_MAX"));
+        assert!(gfx_max.contains("compute=12"));
+        assert!(gfx_max.contains("submission=44"));
+        assert!(gfx_max.contains("target=19"));
+
+        let cmp_max = format_retirement_snapshot(
+            [FenceProgress::Completed(88), FenceProgress::DeviceRemoved],
+            Some((45, crate::queues::COMPUTE, 13)),
+        );
+        assert!(cmp_max.contains("graphics=88"));
+        assert!(cmp_max.contains("compute=UINT64_MAX"));
+        assert!(cmp_max.contains("submission=45"));
+        assert!(cmp_max.contains("target=13"));
+    }
 }
 
 /// A queue stands at `wait`, which memory does not meet now ([`late`]):
@@ -9866,7 +10168,7 @@ pub(crate) fn late_met(wait: &crate::list::ValueWait) -> Option<[u64; 2]> {
     let (address, bytes) = wait.place();
     {
         let line = line();
-        if line.line.is_empty() && line.in_hand.is_empty() {
+        if line_failed(&line) || (line.line.is_empty() && line.in_hand.is_empty()) {
             return None;
         }
         let mut unsure = touches(&line.written, address, address + bytes);
@@ -10014,12 +10316,16 @@ fn lander() {
     raise_relay_priority();
     loop {
         let landed = {
-            let mut line = line();
-            while line.landed.is_empty() {
-                let _noted = crate::stall::doing(crate::stall::Doing::Idle, 0);
-                line = LINE_LANDED.wait(line).unwrap_or_else(|e| e.into_inner());
+            let line = line();
+            let _noted = crate::stall::doing(crate::stall::Doing::Idle, 0);
+            // Never recycle on failure: the lists stay where they are.
+            match ending::wait_live(line, &LINE_LANDED, line_failed, |l| !l.landed.is_empty()) {
+                Ok(mut line) => std::mem::take(&mut line.landed),
+                Err(line) => {
+                    drop(line);
+                    ending::park_forever();
+                }
             }
-            std::mem::take(&mut line.landed)
         };
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Land);
         let mut pending = landed.into_iter();
@@ -10036,6 +10342,12 @@ fn lander() {
                 epoch = current;
             }
             let Some(Landed { at, lists, order, overflow }) = pending.next() else { break };
+            if ending::latched() {
+                // Failed meanwhile: what is left is kept, not recycled.
+                std::mem::forget((lists, order, overflow));
+                std::mem::forget(pending);
+                ending::park_forever();
+            }
             let n = lists.len() as u64;
             crate::list::recycle(lists, &order);
             guard.reset(n);
@@ -10052,12 +10364,15 @@ fn late_helper() {
     frame_thread();
     loop {
         {
-            let mut line = line();
-            while !line.poke {
-                let _noted = crate::stall::doing(crate::stall::Doing::Idle, 0);
-                line = LINE_MOVED.wait(line).unwrap_or_else(|e| e.into_inner());
+            let line = line();
+            let _noted = crate::stall::doing(crate::stall::Doing::Idle, 0);
+            match ending::wait_live(line, &LINE_MOVED, line_failed, |l| l.poke) {
+                Ok(mut line) => line.poke = false,
+                Err(line) => {
+                    drop(line);
+                    ending::park_forever();
+                }
             }
-            line.poke = false;
         }
         let _zone = larp_tracy::zone!("queues looked at after a landing");
         crate::queue::release_held(false, crate::queue::Releaser::Helper);
@@ -10089,7 +10404,12 @@ fn late_threads() {
 /// as waiting for the card. The caller may hold the submission lock: the
 /// thread that lands flights never takes it.
 fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
-    let mut line = line();
+    let line = line();
+    // Failure first, the fast path included: a failed line is never done.
+    if line_failed(&line) {
+        drop(line);
+        line_failed_wait("a settle");
+    }
     if done(&line) {
         return;
     }
@@ -10102,9 +10422,15 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     let zone = crate::submitzones::within(crate::submitzones::Kind::Landings);
     let waiting = std::time::Instant::now();
     let noted = crate::stall::doing(crate::stall::Doing::LineWait, why as u64);
-    while !done(&line) {
-        line = LINE_LANDED.wait(line).unwrap_or_else(|e| e.into_inner());
-    }
+    // Only while live and incomplete, in bounded slices.
+    let line = match ending::wait_live(line, &LINE_LANDED, line_failed, &done) {
+        Ok(line) => line,
+        Err(line) => {
+            drop(line);
+            drop(noted);
+            line_failed_wait("a settle");
+        }
+    };
     drop(noted);
     drop(line);
     drop(zone);
@@ -10137,6 +10463,21 @@ struct RelayFetch {
 /// lists is left to [`lander`], looking at what queues hold to
 /// [`late_helper`].
 fn relay_worker() {
+    // Armed before anything can fail: a return at startup, an unwind or a
+    // failure past the takeover all publish Live -> Failed and wake every
+    // waiter (a full line otherwise stays full forever once its only
+    // consumer is gone). Atomics, a bounded try-lock and notices only.
+    let _exit = ending::ExitGuard::arm(|panicking| {
+        ending::raise();
+        let cause = if panicking {
+            "the relay worker panicked"
+        } else {
+            "the relay worker exited"
+        };
+        fail_line(cause, false);
+    });
+    relay_panic_hook();
+    RELAY_THREAD.with(|r| r.set(true));
     frame_thread();
     raise_relay_priority();
     let Some(host) = host() else {
@@ -10151,15 +10492,44 @@ fn relay_worker() {
     let Ok(event) = (unsafe { CreateEventW(None, false, false, None) }) else {
         fail(format_args!("no event for the thread that lands submissions sent ahead"));
     };
-    let mut fetch: Option<RelayFetch> = None;
+    // The fetch pair (list, fence, read-back buffer) is never let go by an
+    // unwind (`#2246`).
+    let mut fetch: ending::Retain<Option<RelayFetch>> = ending::Retain::new(None);
+    let sample_progress = |host: &Host| -> [FenceProgress; 2] {
+        // SAFETY: plain queries on live fences, sampled outside `LINE`.
+        host.fences.each_ref().map(|f| classify_fence_value(unsafe { f.GetCompletedValue() }))
+    };
     loop {
         let next = {
             let mut line = line();
             loop {
+                if line_failed(&line) {
+                    // Another thread published the failure and reports.
+                    drop(line);
+                    ending::park_forever();
+                }
                 if line.line.is_empty() {
                     let _noted = crate::stall::doing(crate::stall::Doing::Idle, 0);
-                    line = RELAY_MOVED.wait(line).unwrap_or_else(|e| e.into_inner());
+                    line = match RELAY_MOVED.wait_timeout(line, std::time::Duration::from_millis(ending::SLICE_MS as u64)) {
+                        Ok((line, _)) => line,
+                        Err(e) => e.into_inner().0,
+                    };
                     continue;
+                }
+                // Only this worker removes items. Sample fences outside `LINE`
+                // so driver queries never stall admission or failure publication.
+                drop(line);
+                let progress = sample_progress(host);
+                line = self::line();
+                if line_failed(&line) {
+                    drop(line);
+                    ending::park_forever();
+                }
+                if line.line.is_empty() {
+                    continue;
+                }
+                if progress.iter().any(|p| matches!(p, FenceProgress::DeviceRemoved)) {
+                    relay_fatal(host, line, ending::CardWait::FenceMax, progress, None);
                 }
                 let fences: Vec<Option<(usize, u64)>> = line
                     .line
@@ -10169,20 +10539,20 @@ fn relay_worker() {
                         _ => None,
                     })
                     .collect();
-                let progress = host
-                    .fences
-                    .each_ref()
-                    .map(|f| fence_progress(f, "relay host queue fence"));
-                if progress.iter().any(|p| matches!(p, FenceProgress::DeviceRemoved)) {
-                    return;
-                }
                 let n = landable(&fences, progress);
                 if n == 0 {
-                    // The first thing is a flight the card has not run.
-                    break Err(fences[0].unwrap_or((crate::queues::GRAPHICS, 0)));
+                    // The first unretired flight in the line.
+                    let target = fences
+                        .iter()
+                        .flatten()
+                        .copied()
+                        .find(|&(q, f)| !progress[q].is_retired(f))
+                        .unwrap_or((crate::queues::GRAPHICS, 0));
+                    break Err(target);
                 }
                 line.settling = true;
-                let items: Vec<Late> = line.line.drain(..n).collect();
+                // Keep the owning batch in protected storage BEFORE fallible work (`#2246`).
+                let items = ending::Retain::new(line.line.drain(..n).collect::<Vec<Late>>());
                 line.in_hand = items
                     .iter()
                     .filter_map(|l| match l {
@@ -10198,18 +10568,122 @@ fn relay_worker() {
             Err((queue, target)) => {
                 let waiting = std::time::Instant::now();
                 // SAFETY: the flight's queue's fence and this thread's event.
-                let waited = unsafe {
-                    host.fences[queue].SetEventOnCompletion(target, event).map(|()| {
-                        wait_card(event, "the relay");
-                    })
-                };
-                if waited.is_err() {
-                    std::thread::sleep(std::time::Duration::from_millis(1));
+                let armed = unsafe { host.fences[queue].SetEventOnCompletion(target, event) };
+                match armed {
+                    Ok(()) => match wait_card(&host.fences[queue], target, event, "the relay") {
+                        ending::CardWait::Done => {}
+                        ended => {
+                            let progress = sample_progress(host);
+                            relay_fatal(host, line(), ended, progress, None);
+                        }
+                    },
+                    Err(e) => {
+                        let progress = sample_progress(host);
+                        if ending::latched() {
+                            relay_fatal(host, line(), ending::CardWait::Latched, progress, None);
+                        }
+                        if progress.iter().any(|p| matches!(p, FenceProgress::DeviceRemoved)) {
+                            relay_fatal(host, line(), ending::CardWait::FenceMax, progress, None);
+                        }
+                        // SAFETY: a plain query.
+                        if unsafe { host.device.GetDeviceRemovedReason() }.is_err() {
+                            relay_fatal(host, line(), ending::CardWait::Removed, progress, None);
+                        }
+                        if !progress[queue].is_retired(target) {
+                            relay_fatal(host, line(), ending::CardWait::WaitFailed(e.code().0 as u32), progress, None);
+                        }
+                    }
                 }
                 RELAY_STATS[2].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
             }
         }
     }
+}
+
+thread_local! {
+    /// Set on the thread that lands flights ([`relay_panic_hook`]).
+    static RELAY_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Chains a panic hook, once, that ends the run from the relay thread's
+/// panic *before* its unwind drops anything: every batch, fetch pair, host
+/// list, lease and resource it owns (in `relay_land` or anywhere below)
+/// stays alive through the report and the end of the process. An ordinary
+/// drop of a detached owner would bypass Intel's kept command memory
+/// (`#2246`). Other threads' panics go to the previous hook only. Should a
+/// later `set_hook` replace this one, the relay's exit guard and [`ending::Retain`]
+/// storage still publish the failure and keep owners alive.
+fn relay_panic_hook() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            previous(info);
+            if RELAY_THREAD.with(|r| r.replace(false)) {
+                ending::raise();
+                fail_line("the relay worker panicked", false);
+                fail(format_args!("the thread that lands submissions sent ahead panicked: {info}"));
+            }
+        }));
+    });
+}
+
+/// The relay found the run failing (`ended`: a MAX fence, a removal, a
+/// failed wait or another reporter): Live -> Failed under the line's lock,
+/// taking what it held; then, with the lock released, every waiter told and
+/// the report made, naming the flights (including any `extra_held` batch
+/// already taken by `relay_land`). What the line held is borrowed for the
+/// report and never dropped (`fail_claimed` does not return).
+fn relay_fatal(
+    host: &Host,
+    mut line: std::sync::MutexGuard<'_, Line>,
+    ended: ending::CardWait,
+    progress: [FenceProgress; 2],
+    extra_held: Option<ending::Retain<Vec<Late>>>,
+) -> ! {
+    let blocked = first_blocked_in(
+        extra_held.iter().flat_map(|v| v.iter()).chain(line.line.iter()),
+        progress,
+    );
+    let snapshot = format_retirement_snapshot(progress, blocked);
+    let cause = match ended {
+        ending::CardWait::FenceMax => format!("a host queue fence read u64::MAX (device removed; {snapshot})"),
+        ending::CardWait::Removed => format!("host GPU device removed while the relay waited for the card ({snapshot})"),
+        ending::CardWait::WaitFailed(code) => {
+            format!("the relay's wait for the card failed (error {code:#x}), device not removed ({snapshot})")
+        }
+        ending::CardWait::Latched => format!("another thread reported a host GPU failure ({snapshot})"),
+        ending::CardWait::Done => format!("the relay ended ({snapshot})"),
+    };
+    ending::raise();
+    // Serialize one-way Live -> Failed STRICTLY under `LINE` mutex, swapping queued ownership out.
+    let taken = ending::Retain::new(line.fail_take(cause.clone(), ended.removal()));
+    drop(line);
+    // Notify all three wait sets strictly outside `LINE`.
+    notify_line_failed();
+    // Single reporter election; losing reporters park holding `taken` & `extra_held` alive.
+    let claim = ending::claim(ended.removal());
+    let flights: Vec<&Flight> = extra_held
+        .iter()
+        .flat_map(|v| v.iter())
+        .chain(taken.iter())
+        .filter_map(|l| match l {
+            Late::Run(flight) => Some(flight),
+            _ => None,
+        })
+        .collect();
+    let runs: Vec<&HostList> = flights.iter().flat_map(|f| f.order.iter().map(|&i| f.lists[i].host())).collect();
+    if !flights.is_empty() {
+        say_flights(&flights, "in the air at the failure", 1, true);
+    }
+    let removal = if ended.removal() { host.removal_data(&runs) } else { String::new() };
+    let text = format!(
+        "{cause}: {} submissions sent ahead of {} lists were in the air{removal}{}",
+        flights.len(),
+        runs.len(),
+        last_notes(&runs)
+    );
+    fail_claimed(claim, text, ended.removal())
 }
 
 /// [`late`]: what shaders wrote to the declared ranges `back` of copies
@@ -13240,7 +13714,7 @@ impl Host {
                 self.card_sent(crate::queues::GRAPHICS);
                 fence.SetEventOnCompletion(sent, event)?;
                 let _waiting = larp_tracy::zone!("wait: the card (a level read back)");
-                wait_card(event, "a mip level read back");
+                require_card_wait(fence, sent, event, "a mip level read back");
                 Ok(())
             })()
         };
@@ -13276,13 +13750,13 @@ impl Host {
     /// With [`inflight_fetch`] the pieces are first looked for where the
     /// flights' own compare lists put them ([`Host::relay_card_inflight`]);
     /// only a landing that cannot take them from there fetches, as here.
-    fn relay_card_back(&self, plans: &[&CardPlan], fetch: &mut Option<RelayFetch>) {
+    fn relay_card_back(&self, plans: &[&CardPlan], fetch: &mut Option<RelayFetch>) -> Result<(), ending::CardWait> {
         let _zone = larp_tracy::zone!("relay: card copies back");
         if inflight_fetch() {
             let landed = self.relay_card_inflight(plans);
             inflight_tickets_landed(plans);
             if landed {
-                return;
+                return Ok(());
             }
         }
         let differs = {
@@ -13333,11 +13807,11 @@ impl Host {
                 if let Some(last) = plans.iter().map(|p| p.sent_as).max() {
                     crate::shadow::relay_fetched(last);
                 }
-                return;
+                return Ok(());
             }
             // Nothing to fetch: every send so far is older than the next fetch.
             crate::shadow::relay_fetched(*QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()));
-            return;
+            return Ok(());
         }
         if inflight_fetch() {
             INFLIGHT_STATS[3].fetch_add(1, Ordering::Relaxed);
@@ -13362,7 +13836,7 @@ impl Host {
         // buffers (the copies are held by the plans); the fence and the
         // event are this thread's.
         let ran = unsafe {
-            (|| -> windows::core::Result<u64> {
+            (|| -> windows::core::Result<(u64, ending::CardWait)> {
                 allocator.Reset()?;
                 list.Reset(&allocator, None)?;
                 for (shadow, lo, hi, at) in &pieces {
@@ -13396,15 +13870,30 @@ impl Host {
                 self.card_sent(crate::queues::GRAPHICS);
                 fence.SetEventOnCompletion(sent, event)?;
                 let waiting = larp_tracy::zone!("wait: the card (card copies fetched)");
-                wait_card(event, "the relay's fetch");
+                let wait_res = wait_card(&fence, sent, event, "the relay's fetch");
                 drop(waiting);
-                Ok(after)
+                Ok((after, wait_res))
             })()
         };
-        let after = match ran {
-            Ok(after) => after,
-            Err(e) => fail(format_args!("what shaders wrote to the card's memory could not be fetched ({e})")),
+        let (after, wait_res) = match ran {
+            Ok(pair) => pair,
+            Err(e) => {
+                if ending::latched() {
+                    return Err(ending::CardWait::Latched);
+                }
+                // SAFETY: plain queries.
+                if unsafe { fence.GetCompletedValue() } == u64::MAX {
+                    return Err(ending::CardWait::FenceMax);
+                }
+                if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
+                    return Err(ending::CardWait::Removed);
+                }
+                fail(format_args!("what shaders wrote to the card's memory could not be fetched ({e})"));
+            }
         };
+        if wait_res != ending::CardWait::Done {
+            return Err(wait_res);
+        }
         // This fetch may bring bytes of flights in the air now: their own
         // slots are older than what it puts in the CPU's side there
         // (`relay_card_inflight`). Sends up to `after` are numbered, and the
@@ -13445,6 +13934,7 @@ impl Host {
         // (`fallback_fetched_mark`).
         let landed = plans.iter().map(|p| p.sent_as).max();
         crate::shadow::relay_fetched(fallback_fetched_mark(inflight_fetch(), after, landed));
+        Ok(())
     }
 
     /// [`Host::relay_card_back`] with [`inflight_fetch`]: the pieces these
@@ -13606,10 +14096,32 @@ impl Host {
     /// then, in the line's order, each flight's read-backs, its
     /// bottom-of-pipe writes and the fence signals behind it. Title memory
     /// is complete before the title is told anything.
-    fn relay_land(&self, items: Vec<Late>, fetch: &mut Option<RelayFetch>) {
+    fn relay_land(&self, mut items: ending::Retain<Vec<Late>>, fetch: &mut Option<RelayFetch>) {
         let _zone = larp_tracy::zone!("relay: land flights");
         let landing = std::time::Instant::now();
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RelayLand);
+        let check_live = || -> Result<(), (ending::CardWait, [FenceProgress; 2])> {
+            // SAFETY: plain queries on live fences and device.
+            let progress = self
+                .fences
+                .each_ref()
+                .map(|f| classify_fence_value(unsafe { f.GetCompletedValue() }));
+            if ending::latched() {
+                return Err((ending::CardWait::Latched, progress));
+            }
+            if progress.iter().any(|p| matches!(p, FenceProgress::DeviceRemoved)) {
+                return Err((ending::CardWait::FenceMax, progress));
+            }
+            if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
+                return Err((ending::CardWait::Removed, progress));
+            }
+            Ok(())
+        };
+        // Gate before ANY copy-back, write replay, or title signal (even on
+        // signal/write-only batches). `items` stays in `Retain` for DRED.
+        if let Err((ended, progress)) = check_live() {
+            relay_fatal(self, line(), ended, progress, Some(items));
+        }
         {
             let flights: Vec<&Flight> = items
                 .iter()
@@ -13619,27 +14131,15 @@ impl Host {
                 })
                 .collect();
             if !flights.is_empty() {
-                // SAFETY: a plain query.
-                if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
-                    // A removed device's fences read as reached (vkd3d-proton
-                    // with its fault report and breadcrumbs off), so these are
-                    // every flight the line held, the ones the card finished
-                    // before the fault among them: which one it stood in is
-                    // not known here, so all are named. (With the fault
-                    // report on, fences stay blocked and the wait for the
-                    // first unfinished flight names it, [`wait_card`].)
-                    say_flights(&flights, "landing at the removal", 3, true);
-                    let runs: Vec<&HostList> = flights.iter().flat_map(|f| f.order.iter().map(|&i| f.lists[i].host())).collect();
-                    fail(format_args!(
-                        "host GPU device removed after {} submissions sent ahead of {} lists{}{}",
-                        flights.len(),
-                        runs.len(),
-                        self.removal_data(&runs),
-                        last_notes(&runs)
-                    ));
-                }
                 let plans: Vec<&CardPlan> = flights.iter().filter_map(|f| f.card.as_ref()).collect();
-                self.relay_card_back(&plans, fetch);
+                if let Err(ended) = self.relay_card_back(&plans, fetch) {
+                    // SAFETY: plain queries on live fences.
+                    let progress = self
+                        .fences
+                        .each_ref()
+                        .map(|f| classify_fence_value(unsafe { f.GetCompletedValue() }));
+                    relay_fatal(self, line(), ended, progress, Some(items));
+                }
                 let mut back: Vec<Declared> = Vec::new();
                 for flight in &flights {
                     for (shadow, ranges) in &flight.back {
@@ -13666,12 +14166,32 @@ impl Host {
                 RELAY_STATS[1].fetch_add(flights.len() as u64, Ordering::Relaxed);
             }
         }
+        // Re-verify health right before committing title-visible effects:
+        // never replay unconfirmed writes, signal title fences, advance
+        // `FINISHED`, or recycle lists on failure.
+        if let Err((ended, progress)) = check_live() {
+            relay_fatal(self, line(), ended, progress, Some(items));
+        }
         // In the order given: what tells the title the card is done.
+        // Pop from reversed `Retain<Vec<Late>>` into `Retain<Vec<Landed>>` so
+        // no `Flight`/`Detached`/`HostList` drops on unwind (`#2246`).
         let mut last = 0;
-        let mut landed = Vec::new();
-        for item in items {
-            match item {
-                Late::Run(mut flight) => {
+        let mut landed: ending::Retain<Vec<Landed>> = ending::Retain::new(Vec::new());
+        items.reverse();
+        while let Some(item) = items.pop() {
+            let mut slot = ending::Retain::new(Some(item));
+            if let Err((ended, progress)) = check_live() {
+                if let Some(back) = slot.take() {
+                    items.push(back);
+                }
+                items.reverse();
+                // Keep already-landed lists alive in `LINE::landed` too.
+                let mut line = line();
+                line.landed.extend(std::mem::take(&mut *landed));
+                relay_fatal(self, line, ended, progress, Some(items));
+            }
+            match slot.as_mut().unwrap() {
+                Late::Run(flight) => {
                     last = flight.number;
                     for (run, &i) in flight.order.iter().enumerate() {
                         crate::cardzones::layers_landed(&mut flight.layers, run, flight.sent_at);
@@ -13679,41 +14199,61 @@ impl Host {
                         crate::cardzones::landed(flight.queue, flight.lists[i].host(), flight.sent_at);
                     }
                     crate::cardzones::layers_landed(&mut flight.layers, usize::MAX, flight.sent_at);
-                    if let Some(card) = flight.card {
+                    if let Some(card) = flight.card.take() {
                         self.card_done(card);
                     }
-                    landed.push(Landed { at: std::time::Instant::now(), lists: flight.lists, order: flight.order, overflow: None });
+                    let lists = std::mem::take(&mut flight.lists);
+                    let order = std::mem::take(&mut flight.order);
+                    landed.push(Landed { at: std::time::Instant::now(), lists, order, overflow: None });
                 }
-                Late::Write(at, what, bytes, _) => what.write(at as *mut u8, bytes),
-                Late::Signal(fence, value) => settle_late_signal(fence, value),
+                Late::Write(at, what, bytes, _) => what.write(*at as *mut u8, *bytes),
+                Late::Signal(..) => {
+                    if let Some(Late::Signal(fence, value)) = slot.take() {
+                        settle_late_signal(fence, value);
+                    }
+                }
             }
         }
-        if last > 0 {
+        if last > 0 && !ending::latched() {
             FINISHED.store(last, Ordering::SeqCst);
             presents_landed(last);
         }
         self.log_messages();
         // Account before publishing to LINE. Never take a pool lock under LINE.
-        if !landed.is_empty() {
+        if !landed.is_empty() && !ending::latched() {
             let guard = &crate::pileup::GUARD;
             let epoch = guard.epoch();
             if guard.landed(landed.iter().map(|f| f.lists.len() as u64).sum()) {
                 if guard.epoch() != epoch {
                     // Only this relay enqueues. Sweep older flights off-lock
                     // and restore their FIFO order even if the lander stalls.
-                    let mut older = std::mem::take(&mut line().landed);
+                    let mut older = {
+                        let mut line = line();
+                        if line_failed(&line) {
+                            line.landed.extend(std::mem::take(&mut *landed));
+                            drop(line);
+                            ending::park_forever();
+                        }
+                        std::mem::take(&mut line.landed)
+                    };
                     if !older.is_empty() {
-                        older.append(&mut landed);
-                        landed = older;
+                        older.append(&mut *landed);
+                        *landed = older;
                     }
                 }
-                for flight in &mut landed {
+                for flight in landed.iter_mut() {
                     flight.give_back_landed();
                 }
             }
         }
         {
             let mut line = line();
+            if line_failed(&line) {
+                // Keep all landed lists alive in static `LINE`, never recycle or poke.
+                line.landed.extend(std::mem::take(&mut *landed));
+                drop(line);
+                ending::park_forever();
+            }
             let Line {
                 line: items,
                 written,
@@ -13726,7 +14266,7 @@ impl Host {
                 ..
             } = &mut *line;
             if !landed.is_empty() {
-                kept.extend(landed);
+                kept.extend(std::mem::take(&mut *landed));
                 let waiting: usize = kept.iter().map(|f| f.lists.len()).sum();
                 LAND_STATS[0].fetch_max(waiting as u64, Ordering::Relaxed);
             }
@@ -13845,7 +14385,7 @@ impl Host {
                     let value = self.signal(submitted, crate::queues::GRAPHICS)?;
                     self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)?;
                     let was_working = working(false);
-                    wait_card(self.event, "a submission waited for at once");
+                    require_card_wait(&self.fences[crate::queues::GRAPHICS], value, self.event, "a submission waited for at once");
                     stood(waiting);
                     working(was_working);
                     Ok(())
@@ -14633,6 +15173,26 @@ impl Host {
         queue: usize,
         after: [u64; 2],
     ) -> usize {
+        if ending::latched() {
+            // Quarantine detached lists without recycling or dropping (`#2246`).
+            let mut line = line();
+            line.quarantine.push(Late::Run(Flight {
+                number: 0,
+                queue,
+                fence: 0,
+                lists,
+                order,
+                card: None,
+                back: Vec::new(),
+                closed: Vec::new(),
+                backs: Vec::new(),
+                touch: None,
+                layers: Vec::new(),
+                sent_at: crate::cardzones::sent_at(),
+            }));
+            drop(line);
+            line_failed_wait("a submission");
+        }
         if order.is_empty() {
             crate::list::recycle_into(lists, &order, evicted);
             return 0;
@@ -14647,34 +15207,16 @@ impl Host {
         };
         let Some(sent) = sent else {
             // (Not reached: a submission sent ahead always comes back.)
-            crate::list::recycle_into(lists, &order, evicted);
+            if !ending::latched() {
+                crate::list::recycle_into(lists, &order, evicted);
+            } else {
+                std::mem::forget(lists);
+            }
             return 0;
         };
         let most = {
             let mut line = line();
-            let Line { line: items, written, by_copy, lists: flying, .. } = &mut *line;
-            join_ranges(
-                written,
-                sent.back
-                    .iter()
-                    .flat_map(|(_, ranges)| ranges.iter().copied())
-                    .chain(sent.backs.iter().copied())
-                    .chain(closed_in_line(&sent.closed).map(|(_, a, b)| (a, b))),
-            );
-            join_copy_ranges(
-                by_copy,
-                sent.back
-                    .iter()
-                    .flat_map(|(shadow, ranges)| {
-                        let owner = std::sync::Arc::as_ptr(shadow) as usize;
-                        ranges.iter().map(move |&(a, b)| (owner, a, b))
-                    })
-                    .chain(sent.backs.iter().map(|&(a, b)| (0, a, b)))
-                    .chain(closed_in_line(&sent.closed)),
-            );
-            in_air_changed(written, by_copy);
-            *flying += order.len();
-            items.push(Late::Run(Flight {
+            let flight = Flight {
                 number: sent.number,
                 queue: sent.queue,
                 fence: sent.fence,
@@ -14687,7 +15229,42 @@ impl Host {
                 touch: sent.touch,
                 layers: sent.layers,
                 sent_at: sent.sent_at,
-            }));
+            };
+            if line_failed(&line) {
+                // Quarantine an already-sent-but-unpublished flight so its
+                // lists are never dropped/recycled and writes never replay.
+                let _ = line.admit_failed(Late::Run(flight));
+                for (at, what, bytes, mark) in sent.writes {
+                    let _ = line.admit_failed(Late::Write(at, what, bytes, mark));
+                }
+                drop(line);
+                line_failed_wait("a submission");
+            }
+            let Line { line: items, written, by_copy, lists: flying, .. } = &mut *line;
+            join_ranges(
+                written,
+                flight
+                    .back
+                    .iter()
+                    .flat_map(|(_, ranges)| ranges.iter().copied())
+                    .chain(flight.backs.iter().copied())
+                    .chain(closed_in_line(&flight.closed).map(|(_, a, b)| (a, b))),
+            );
+            join_copy_ranges(
+                by_copy,
+                flight
+                    .back
+                    .iter()
+                    .flat_map(|(shadow, ranges)| {
+                        let owner = std::sync::Arc::as_ptr(shadow) as usize;
+                        ranges.iter().map(move |&(a, b)| (owner, a, b))
+                    })
+                    .chain(flight.backs.iter().map(|&(a, b)| (0, a, b)))
+                    .chain(closed_in_line(&flight.closed)),
+            );
+            in_air_changed(written, by_copy);
+            *flying += flight.order.len();
+            items.push(Late::Run(flight));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes, mark)| Late::Write(at, what, bytes, mark)));
             *flying >= LATE_MOST
         };
@@ -14722,6 +15299,9 @@ impl Host {
         value: u64,
         wait_copies: bool,
     ) -> windows::core::Result<()> {
+        if ending::latched() {
+            return Err(DXGI_ERROR_DEVICE_REMOVED.into());
+        }
         let _submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         if wait_copies {
             self.behind_copies(crate::queues::GRAPHICS);
@@ -14743,10 +15323,17 @@ impl Host {
     /// list and does not reset it before the submission whose number comes
     /// back has finished ([`FINISHED`]).
     fn execute_own(&self, list: &HostList, textures: impl IntoIterator<Item = usize>) -> u64 {
+        if ending::latched() {
+            line_failed_wait("the present's copy");
+        }
         late_threads();
         self.sweep(true);
         let active = enter_submit_guard();
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        if ending::latched() {
+            drop(submitted);
+            line_failed_wait("the present's copy");
+        }
         let was_working = working(true);
         submitting(1, 1);
         let number = active.advance_started();
@@ -14780,8 +15367,7 @@ impl Host {
         working(was_working);
         {
             let mut line = line();
-            line.lists += 1;
-            line.line.push(Late::Run(Flight {
+            let flight = Flight {
                 number,
                 queue: crate::queues::GRAPHICS,
                 fence,
@@ -14794,7 +15380,15 @@ impl Host {
                 touch: Some(FlightTouch::Ready(Box::new(touch))),
                 layers,
                 sent_at,
-            }));
+            };
+            if line_failed(&line) {
+                let _ = line.admit_failed(Late::Run(flight));
+                drop(line);
+                drop(submitted);
+                line_failed_wait("the present's copy");
+            }
+            line.lists += 1;
+            line.line.push(Late::Run(flight));
         }
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         LINE_MOVED.notify_one();
@@ -15551,40 +16145,97 @@ impl Host {
             unsafe {
                 let waited = self.send_lists(&mut submitted, crate::queues::GRAPHICS, group, &scopes, base).and_then(|value| {
                     self.card_sent(crate::queues::GRAPHICS);
-                    self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)
+                    self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)?;
+                    Ok(value)
                 });
                 base += group.len();
                 match waited {
-                    Ok(()) => {
+                    Ok(value) => {
                         working(false);
-                        #[cfg(feature = "diagnostics")]
                         let _waiting = crate::submitzones::within(crate::submitzones::Kind::Landings);
-                        // A submission the card has not finished in 5 s is
-                        // named with what it holds, then waited for as
-                        // before: a title that waits on it gives up
-                        // (the title's watchdog after about 30 s)
-                        // and nothing said which lists were on the card.
                         #[cfg(feature = "diagnostics")]
-                        if WaitForSingleObject(self.event, 5000) == windows::Win32::Foundation::WAIT_TIMEOUT {
-                            let held = if timing_on() { &runs[i..=i] } else { &runs[..] };
-                            tracing::warn!(lists = held.len(), submission = this_submission, "host submission: not finished after 5 s; its lists follow");
-                            for (n, run) in held.iter().enumerate() {
-                                let pipelines = run.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                                let notes = run.notes.lock().unwrap_or_else(|e| e.into_inner());
-                                tracing::warn!("  unfinished list {n}: {} commands, pipelines {pipelines:?}", notes.len());
-                                // (all of them: the one the card stopped in may be the
-                                // list's first, as vkd3d-proton's breadcrumbs showed)
-                                for note in notes.iter().take(400) {
-                                    tracing::warn!("  unfinished list {n} command: {}", note.0.chars().take(6000).collect::<String>());
+                        let mut dumped_lists = false;
+                        let mut warned_slow = false;
+                        let mut probe = ending::Win32Probe {
+                            fence: &self.fences[crate::queues::GRAPHICS],
+                            event: self.event,
+                            device: Some(&self.device),
+                            started,
+                            on_slow: |elapsed, nth| {
+                                warned_slow = true;
+                                #[cfg(feature = "diagnostics")]
+                                if !dumped_lists {
+                                    dumped_lists = true;
+                                    let held = if timing_on() { &runs[i..=i] } else { &runs[..] };
+                                    tracing::warn!(
+                                        lists = held.len(),
+                                        submission = this_submission,
+                                        secs = elapsed.as_secs(),
+                                        "host submission: not finished after {} s; its lists follow",
+                                        elapsed.as_secs()
+                                    );
+                                    for (n, run) in held.iter().enumerate() {
+                                        let pipelines = run.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                                        let notes = run.notes.lock().unwrap_or_else(|e| e.into_inner());
+                                        tracing::warn!("  unfinished list {n}: {} commands, pipelines {pipelines:?}", notes.len());
+                                        for note in notes.iter().take(400) {
+                                            tracing::warn!("  unfinished list {n} command: {}", note.0.chars().take(6000).collect::<String>());
+                                        }
+                                    }
+                                }
+                                if nth == 1 {
+                                    tracing::warn!(
+                                        submission = this_submission,
+                                        secs = elapsed.as_secs(),
+                                        "host submission: card wait not ended after 10 s; device still present, waiting on"
+                                    );
+                                } else {
+                                    tracing::warn!(
+                                        submission = this_submission,
+                                        secs = elapsed.as_secs(),
+                                        "host submission: card wait still not ended; device still present, waiting on"
+                                    );
+                                }
+                            },
+                        };
+                        match ending::wait_for_card(&mut probe, value) {
+                            ending::CardWait::Done => {
+                                if warned_slow {
+                                    tracing::warn!(
+                                        ms = started.elapsed().as_millis() as u64,
+                                        submission = this_submission,
+                                        "host submission: finished after all"
+                                    );
                                 }
                             }
-                            wait_long(self.event, "a host submission");
-                            tracing::warn!(ms = started.elapsed().as_millis(), submission = this_submission, "host submission: finished after all");
-                        }
-                        #[cfg(not(feature = "diagnostics"))]
-                        {
-                            let _waiting = crate::submitzones::within(crate::submitzones::Kind::Landings);
-                            WaitForSingleObject(self.event, INFINITE);
+                            ending::CardWait::Removed | ending::CardWait::FenceMax => {
+                                for (n, run) in runs.iter().enumerate() {
+                                    let pipelines = run.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                                    tracing::error!(
+                                        "the submission at the removal, list {n} of {}: pipelines {pipelines:?}",
+                                        runs.len()
+                                    );
+                                }
+                                fail_with_removal(
+                                    true,
+                                    format_args!(
+                                        "host GPU device removed during a synchronous submission of {} lists{}{}",
+                                        runs.len(),
+                                        self.removal_data(runs),
+                                        last_notes(runs)
+                                    ),
+                                );
+                            }
+                            ending::CardWait::WaitFailed(code) => {
+                                fail(format_args!(
+                                    "synchronous submission wait failed (error {code:#x}), device not removed"
+                                ));
+                            }
+                            ending::CardWait::Latched => {
+                                fail(format_args!(
+                                    "another thread reported a host GPU failure while a synchronous submission waited for the card"
+                                ));
+                            }
                         }
                         stood(started);
                         working(true);
@@ -15744,7 +16395,22 @@ impl Host {
         // SAFETY: the outputs are the runtime's, valid while the device
         // lives; nodes are walked as linked, histories have their counts.
         unsafe {
-            if let Ok(fault) = dred.GetPageFaultAllocationOutput1()
+            // A failed operation or MAX fence can precede both the removal
+            // reason and the runtime's DRED outputs. Retry BOTH outputs once
+            // after 25 ms only when hardware DRED is enabled and both VA and
+            // breadcrumb head are absent.
+            let (fault, crumbs, retried) = ending::query_dred_pair(
+                dred_on(),
+                || dred.GetPageFaultAllocationOutput1(),
+                || dred.GetAutoBreadcrumbsOutput(),
+                |f| f.PageFaultVA != 0,
+                |c| !c.pHeadAutoBreadcrumbNode.is_null(),
+                std::thread::sleep,
+            );
+            if retried {
+                text.push_str("; DRED retried after empty initial results");
+            }
+            if let Ok(fault) = fault
                 && fault.PageFaultVA != 0
             {
                 let raw = fault.PageFaultVA;
@@ -15784,7 +16450,7 @@ impl Host {
             }
             // The plain output: the extended one (with marker texts) came
             // back without stopped lists on this host.
-            let crumbs = match dred.GetAutoBreadcrumbsOutput() {
+            let crumbs = match crumbs {
                 Ok(crumbs) => crumbs,
                 // Without the settings the runtime answers DXGI_ERROR_UNSUPPORTED
                 // (0x887A0004), which reads like the removal's reason: it is not.
@@ -18783,14 +19449,18 @@ fn flights_of(line: &Line) -> Vec<&Flight> {
 /// first `noted` flights in a diagnostics build, the commands it noted
 /// (`LARP_D3D12_DRED`). `what` heads every line; `error` says them as
 /// errors, else as warnings.
-fn say_flights(flights: &[&Flight], what: &str, noted: usize, error: bool) {
-    macro_rules! say {
-        ($($t:tt)*) => {
-            if error { tracing::error!($($t)*) } else { tracing::warn!($($t)*) }
-        };
+/// Formats `flights` into log lines without emitting any log calls so
+/// callers holding `LINE` can drop the lock before logging.
+fn snapshot_flights(flights: &[&Flight], what: &str, noted: usize) -> Vec<String> {
+    if flights.is_empty() {
+        return Vec::new();
     }
+    let mut out = Vec::new();
     let numbers: Vec<u64> = flights.iter().map(|f| f.number).collect();
-    say!("{what}: {} flights, oldest first (the order they land in): submissions {numbers:?}", flights.len());
+    out.push(format!(
+        "{what}: {} flights, oldest first (the order they land in): submissions {numbers:?}",
+        flights.len()
+    ));
     for (i, f) in flights.iter().enumerate() {
         #[cfg(not(feature = "diagnostics"))]
         let _ = (i, noted);
@@ -18803,86 +19473,114 @@ fn say_flights(flights: &[&Flight], what: &str, noted: usize, error: bool) {
             let count = format!("{} commands noted, ", notes.len());
             #[cfg(not(feature = "diagnostics"))]
             let count = "";
-            say!(
+            out.push(format!(
                 "{what}, submission {} ({} queue, fence {}), list {n} ({} of {} as they run): {count}pipelines {pipelines:?}",
                 f.number,
                 crate::queues::name(f.queue),
                 f.fence,
                 k + 1,
                 f.order.len()
-            );
+            ));
             #[cfg(feature = "diagnostics")]
             if i < noted {
                 for note in notes.iter().take(400) {
-                    say!("{what}, submission {}, list {n} command: {}", f.number, note.0.chars().take(6000).collect::<String>());
+                    out.push(format!(
+                        "{what}, submission {}, list {n} command: {}",
+                        f.number,
+                        note.0.chars().take(6000).collect::<String>()
+                    ));
                 }
             }
         }
     }
+    out
+}
+
+fn emit_flight_lines(lines: &[String], error: bool) {
+    for line in lines {
+        if error {
+            tracing::error!("{line}");
+        } else {
+            tracing::warn!("{line}");
+        }
+    }
+}
+
+fn say_flights(flights: &[&Flight], what: &str, noted: usize, error: bool) {
+    let lines = snapshot_flights(flights, what, noted);
+    emit_flight_lines(&lines, error);
 }
 
 /// Diagnostics: the flights the card has not finished, as the line holds
 /// them now, each with its lists' pipelines and host queue, and the first
-/// one's noted commands (each host queue runs its flights in order, so the
-/// card stands in that one or in the first of the other queue's). Said
-/// when a wait for the card does not end ([`wait_card`]).
+/// one's noted commands. Snapshots under `LINE` and logs strictly outside
+/// `LINE` so logging never runs under the line mutex.
 #[cfg(feature = "diagnostics")]
 fn unfinished_flights() {
-    let line = line();
-    let flights = flights_of(&line);
-    if flights.is_empty() {
+    let lines = {
+        let line = line();
+        snapshot_flights(&flights_of(&line), "unfinished", 1)
+    };
+    if lines.is_empty() {
         tracing::warn!("unfinished: no flight in the line");
         return;
     }
-    say_flights(&flights, "unfinished", 1, false);
+    emit_flight_lines(&lines, false);
 }
 
-/// Diagnostics: the rest of a wait for the card that already took long, in
-/// 1 s slices; a removed host device ends the run here. With vkd3d-proton's
-/// fault report or breadcrumbs on (`VKD3D_CONFIG=fault`, `breadcrumbs`) a
-/// removed device's fences stay where they were (its `command.c`,
-/// `d3d12_device_removed_unblocks_fences`), so the wait would never end.
-#[cfg(feature = "diagnostics")]
-fn wait_long(event: HANDLE, what: &str) {
-    loop {
-        // SAFETY: an event of ours.
-        if unsafe { WaitForSingleObject(event, 1000) } != windows::Win32::Foundation::WAIT_TIMEOUT {
-            return;
-        }
-        // SAFETY: a plain query.
-        if let Some(host) = host()
-            && unsafe { host.device.GetDeviceRemovedReason() }.is_err()
-        {
-            fail(format_args!("host GPU device removed while {what} waited for the card"));
-        }
-    }
-}
-
-/// Waits for `event`, which the card sets at a fence value. With the
-/// debugging aids, a wait of more than 10 s is said (once per wait, and
-/// again when it ends): a title that stops making frames with no other
-/// line then shows whether the card is what it waits for (a shader that
-/// does not end, a fence nothing signals) or not; a removed device found
-/// after that ends the run ([`wait_long`]).
-fn wait_card(event: HANDLE, what: &'static str) {
+/// Waits for `fence` to reach `target` (via `event`) in bounded `<= 1 s`
+/// slices in both release and diagnostics builds, also waiting on the
+/// manual-reset shutdown event so another failing thread interrupts it
+/// immediately. Healthy slow waits warn at 10 s and repeat every 60 s, then
+/// continue waiting without any hard timeout. Only `completed >= target`
+/// with `completed != u64::MAX` and a healthy device returns `CardWait::Done`.
+fn wait_card(fence: &ID3D12Fence, target: u64, event: HANDLE, what: &'static str) -> ending::CardWait {
     let _noted = crate::stall::doing(crate::stall::Doing::CardWait, 0);
-    #[cfg(feature = "diagnostics")]
-    {
-        let started = std::time::Instant::now();
-        // SAFETY: an event of ours.
-        if unsafe { WaitForSingleObject(event, 10_000) } != windows::Win32::Foundation::WAIT_TIMEOUT {
-            return;
-        }
-        tracing::warn!(what, "card wait: not ended after 10 s");
-        unfinished_flights();
-        wait_long(event, what);
+    let started = std::time::Instant::now();
+    let mut warned = false;
+    let device = initialized(&HOST).map(|h| &h.device);
+    let mut probe = ending::Win32Probe {
+        fence,
+        event,
+        device,
+        started,
+        on_slow: |elapsed, nth| {
+            warned = true;
+            if nth == 1 {
+                tracing::warn!(what, secs = elapsed.as_secs(), "card wait: not ended after 10 s; device still present, waiting on");
+            } else {
+                tracing::warn!(what, secs = elapsed.as_secs(), "card wait: still not ended; device still present, waiting on");
+            }
+            #[cfg(feature = "diagnostics")]
+            unfinished_flights();
+        },
+    };
+    let res = ending::wait_for_card(&mut probe, target);
+    if res == ending::CardWait::Done && warned {
         tracing::warn!(what, ms = started.elapsed().as_millis() as u64, "card wait: ended after all");
     }
-    #[cfg(not(feature = "diagnostics"))]
-    {
-        let _ = what;
-        // SAFETY: an event of ours.
-        unsafe { WaitForSingleObject(event, INFINITE) };
+    res
+}
+
+/// [`wait_card`] for callers that cannot continue on any non-`Done` outcome.
+fn require_card_wait(fence: &ID3D12Fence, target: u64, event: HANDLE, what: &'static str) {
+    match wait_card(fence, target, event, what) {
+        ending::CardWait::Done => {}
+        ending::CardWait::Removed => {
+            fail_with_removal(true, format_args!("host GPU device removed while {what} waited for the card"));
+        }
+        ending::CardWait::FenceMax => {
+            fail_with_removal(
+                true,
+                format_args!("fence returned u64::MAX (device removed) while {what} waited for the card"),
+            );
+        }
+        ending::CardWait::WaitFailed(code) => {
+            fail(format_args!("WaitForMultipleObjects failed (error {code:#x}) while {what} waited for the card"));
+        }
+        ending::CardWait::Latched => {
+            fail(format_args!("another thread reported a host GPU failure while {what} waited for the card"));
+        }
     }
 }
 
