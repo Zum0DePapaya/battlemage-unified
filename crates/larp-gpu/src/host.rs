@@ -2907,22 +2907,164 @@ pub(crate) fn private_bytes() -> u64 {
     c.PagefileUsage as u64
 }
 
-/// The system's commit charge and its limit, in bytes (`CommitTotal` and
-/// `CommitLimit` of the performance information: the commit of every
-/// process together, and what the physical memory and the page files can
-/// back). One call, no walk; `None` when the system does not answer. Said
-/// beside [`private_bytes`] in the memory line, so the system's commit
-/// can be told from the process's own.
+/// The system's commit charge and its limit, in bytes (`GlobalMemoryStatusEx`).
+/// One fast call, no allocation and no lock; `None` when the system does not answer.
 pub(crate) fn system_commit() -> Option<(u64, u64)> {
-    use windows_sys::Win32::System::ProcessStatus::{K32GetPerformanceInfo, PERFORMANCE_INFORMATION};
-    let size = size_of::<PERFORMANCE_INFORMATION>() as u32;
-    let mut info = PERFORMANCE_INFORMATION { cb: size, ..Default::default() };
-    // SAFETY: the buffer and its size describe a writable PERFORMANCE_INFORMATION.
-    if unsafe { K32GetPerformanceInfo(&mut info, size) } == 0 || info.PageSize == 0 || info.CommitLimit == 0 {
+    crate::commit_pressure::system_commit()
+}
+
+/// Formats [`ProcessMemory::private_resident`] for the memory line.
+pub(crate) fn resident_field(resident: Option<u64>) -> String {
+    match resident {
+        Some(bytes) => format!("{} MB private and resident", bytes >> 20),
+        None => "private resident not available".to_owned(),
+    }
+}
+
+/// One snapshot of the process's memory counters from `K32GetProcessMemoryInfo`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ProcessMemory {
+    /// Private memory resident in physical RAM (`PrivateWorkingSetSize`), or
+    /// `None` if unavailable on older Windows / Wine.
+    pub(crate) private_resident: Option<u64>,
+    /// Private committed bytes (`PagefileUsage`); `None` if the query failed.
+    pub(crate) private_commit: Option<u64>,
+    /// Shared committed bytes (`SharedCommitUsage`, Windows 10 22H2+).
+    pub(crate) shared_commit: Option<u64>,
+    /// Total process page faults (soft + hard, wrapping `u32`), `None` on Wine.
+    pub(crate) page_faults: Option<u32>,
+}
+
+/// Reads the process's resident, private-commit, shared-commit, and page-fault
+/// counters in one `K32GetProcessMemoryInfo` call (off the presenting thread).
+pub(crate) fn process_memory() -> ProcessMemory {
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX2,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    #[cfg(target_pointer_width = "64")]
+    const _: () = {
+        assert!(size_of::<PROCESS_MEMORY_COUNTERS_EX2>() == 96);
+        assert!(std::mem::offset_of!(PROCESS_MEMORY_COUNTERS_EX2, PageFaultCount) == 4);
+        assert!(std::mem::offset_of!(PROCESS_MEMORY_COUNTERS_EX2, PagefileUsage) == 56);
+        assert!(std::mem::offset_of!(PROCESS_MEMORY_COUNTERS_EX2, PrivateWorkingSetSize) == 80);
+        assert!(std::mem::offset_of!(PROCESS_MEMORY_COUNTERS_EX2, SharedCommitUsage) == 88);
+    };
+    let mut c = PROCESS_MEMORY_COUNTERS_EX2 {
+        cb: size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: our own process; `PROCESS_MEMORY_COUNTERS_EX2` extends `PROCESS_MEMORY_COUNTERS`.
+    let filled = unsafe {
+        K32GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            (&raw mut c).cast::<PROCESS_MEMORY_COUNTERS>(),
+            c.cb,
+        )
+    } != 0;
+    let wine = on_wine();
+    if filled && c.PrivateWorkingSetSize != 0 {
+        return ProcessMemory {
+            private_resident: Some(c.PrivateWorkingSetSize as u64),
+            private_commit: Some(c.PagefileUsage as u64),
+            shared_commit: Some(c.SharedCommitUsage),
+            page_faults: (!wine).then_some(c.PageFaultCount),
+        };
+    }
+    let mut short = PROCESS_MEMORY_COUNTERS {
+        cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: our own process and a sized `PROCESS_MEMORY_COUNTERS`.
+    let short_ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut short, short.cb) } != 0;
+    if short_ok {
+        ProcessMemory {
+            private_resident: None,
+            private_commit: Some(short.PagefileUsage as u64),
+            shared_commit: None,
+            page_faults: (!wine).then_some(short.PageFaultCount),
+        }
+    } else if filled {
+        ProcessMemory {
+            private_resident: None,
+            private_commit: Some(c.PagefileUsage as u64),
+            shared_commit: Some(c.SharedCommitUsage),
+            page_faults: (!wine).then_some(c.PageFaultCount),
+        }
+    } else {
+        ProcessMemory {
+            private_resident: None,
+            private_commit: None,
+            shared_commit: None,
+            page_faults: None,
+        }
+    }
+}
+
+/// Cumulative write I/O of this process (`GetProcessIoCounters`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ProcessIo {
+    pub(crate) write_bytes: u64,
+    pub(crate) write_ops: u64,
+}
+
+/// Reads this process's cumulative write I/O (`GetProcessIoCounters`), or
+/// `None` under Wine (where counters stay 0) or if the OS call fails.
+pub(crate) fn process_io() -> Option<ProcessIo> {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessIoCounters, IO_COUNTERS};
+    if on_wine() {
         return None;
     }
-    let page = info.PageSize as u64;
-    Some(((info.CommitTotal as u64).saturating_mul(page), (info.CommitLimit as u64).saturating_mul(page)))
+    const _: () = {
+        assert!(size_of::<IO_COUNTERS>() == 48);
+        assert!(std::mem::offset_of!(IO_COUNTERS, WriteOperationCount) == 8);
+        assert!(std::mem::offset_of!(IO_COUNTERS, WriteTransferCount) == 32);
+    };
+    let mut io = IO_COUNTERS::default();
+    // SAFETY: our own process handle and a stack-local `IO_COUNTERS`.
+    let ok = unsafe { GetProcessIoCounters(GetCurrentProcess(), &mut io) } != 0;
+    ok.then_some(ProcessIo {
+        write_bytes: io.WriteTransferCount,
+        write_ops: io.WriteOperationCount,
+    })
+}
+
+/// Snapshot of title memory as `larp-hle`'s `xmem` counts it, for `memdiag`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TitleMemorySnapshot {
+    pub tracks_reservations: bool,
+    pub tracked_total: Option<u64>,
+    pub heap: u64,
+    pub physical: u64,
+}
+
+static TITLE_MEMORY: OnceLock<fn() -> TitleMemorySnapshot> = OnceLock::new();
+
+/// Registers the runtime's reader of title memory (`larp-hle` `xmem`).
+pub fn on_title_memory(read: fn() -> TitleMemorySnapshot) {
+    let _ = TITLE_MEMORY.set(read);
+}
+
+pub(crate) fn title_memory() -> Option<TitleMemorySnapshot> {
+    TITLE_MEMORY.get().map(|read| read())
+}
+
+/// The Rust global allocator's own committed and reserved bytes (`mimalloc`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AllocatorCommit {
+    pub committed: u64,
+    pub reserved: u64,
+}
+
+static ALLOCATOR_COMMIT: OnceLock<fn() -> Option<AllocatorCommit>> = OnceLock::new();
+
+/// Registers the binary's reader of global-allocator commit (`mimalloc`).
+pub fn on_allocator_commit(read: fn() -> Option<AllocatorCommit>) {
+    let _ = ALLOCATOR_COMMIT.set(read);
+}
+
+pub(crate) fn allocator_commit() -> Option<AllocatorCommit> {
+    ALLOCATOR_COMMIT.get().and_then(|read| read())
 }
 
 /// The memory line's commit fields, appended after its other fields (tools
@@ -12794,7 +12936,9 @@ impl Host {
     /// at the end of a submission so they overlap the card's rendering before
     /// the next `mips_send` takes them. Called under the submission lock.
     fn mips_early_send(&self) {
-        if !crate::perf_flags::copy_engine_early() {
+        if !crate::perf_flags::copy_engine_early()
+            || !crate::mips::ahead_allowed_under(crate::commit_pressure::current())
+        {
             return;
         }
         use crate::mips::Op;
@@ -20287,24 +20431,28 @@ impl Host {
             Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
             ..Default::default()
         };
-        let mut buffer: Option<ID3D12Resource> = None;
-        // SAFETY: plain creation of a read-back buffer.
-        let made = unsafe {
-            self.device.CreateCommittedResource(
-                &heap,
-                D3D12_HEAP_FLAG_NONE,
-                &desc,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-                None,
-                &mut buffer,
-            )
-        };
+        let made = crate::cardmem::commit::retry_d3d12_oom(&self.device, "read-back buffer", size, || {
+            let mut buffer: Option<ID3D12Resource> = None;
+            // SAFETY: plain creation of a read-back buffer.
+            unsafe {
+                self.device.CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    &mut buffer,
+                )
+            }?;
+            buffer.ok_or_else(windows::core::Error::empty)
+        });
         match made {
-            Ok(()) => buffer.inspect(|b| {
-                crate::hostmem::committed(pool, &heap, b);
-                crate::residency::set_resource(&self.device, b, crate::residency::Priority::Low);
-                note_buffer("read-back", b, size);
-            }),
+            Ok(b) => {
+                crate::hostmem::committed(pool, &heap, &b);
+                crate::residency::set_resource(&self.device, &b, crate::residency::Priority::Low);
+                note_buffer("read-back", &b, size);
+                Some(b)
+            }
             Err(e) => {
                 tracing::warn!(error = %e, size, "host buffers: no read-back buffer");
                 None
@@ -20353,33 +20501,31 @@ impl Host {
             Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
             ..Default::default()
         };
-        let mut buffer: Option<ID3D12Resource> = None;
-        let mut data = std::ptr::null_mut();
-        // SAFETY: plain creation and mapping of an upload buffer.
-        let made = unsafe {
-            self.device
-                .CreateCommittedResource(
+        let made = crate::cardmem::commit::retry_d3d12_oom(&self.device, "upload buffer", size, || {
+            let mut buffer: Option<ID3D12Resource> = None;
+            let mut data = std::ptr::null_mut();
+            // SAFETY: plain creation and mapping of an upload buffer.
+            unsafe {
+                self.device.CreateCommittedResource(
                     &heap,
                     D3D12_HEAP_FLAG_NONE,
                     &desc,
                     D3D12_RESOURCE_STATE_GENERIC_READ,
                     None,
                     &mut buffer,
-                )
-                .and_then(|()| {
-                    let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    b.Map(0, None, Some(&mut data))
-                })
-        };
+                )?;
+                let b = buffer.ok_or_else(windows::core::Error::empty)?;
+                b.Map(0, None, Some(&mut data))?;
+                Ok((b, data))
+            }
+        });
         match made {
-            Ok(()) => Some((
-                buffer.inspect(|b| {
-                    crate::hostmem::committed(pool, &heap, b);
-                    crate::residency::set_resource(&self.device, b, crate::residency::Priority::Low);
-                    note_buffer("upload", b, size);
-                })?,
-                data.cast(),
-            )),
+            Ok((b, data)) => {
+                crate::hostmem::committed(pool, &heap, &b);
+                crate::residency::set_resource(&self.device, &b, crate::residency::Priority::Low);
+                note_buffer("upload", &b, size);
+                Some((b, data.cast()))
+            }
             Err(e) => {
                 tracing::warn!(error = %e, size, "host buffers: no upload buffer");
                 None
@@ -24393,33 +24539,31 @@ impl Host {
             Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
             ..Default::default()
         };
-        let mut buffer: Option<ID3D12Resource> = None;
-        let mut data = std::ptr::null_mut();
-        // SAFETY: plain creation and mapping of a CPU-visible buffer.
-        let made = unsafe {
-            self.device
-                .CreateCommittedResource(
+        let made = crate::cardmem::commit::retry_d3d12_oom(&self.device, "shared buffer", size, || {
+            let mut buffer: Option<ID3D12Resource> = None;
+            let mut data = std::ptr::null_mut();
+            // SAFETY: plain creation and mapping of a CPU-visible buffer.
+            unsafe {
+                self.device.CreateCommittedResource(
                     &heap,
                     D3D12_HEAP_FLAG_NONE,
                     &desc,
                     D3D12_RESOURCE_STATE_COMMON,
                     None,
                     &mut buffer,
-                )
-                .and_then(|()| {
-                    let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    b.Map(0, None, Some(&mut data))
-                })
-        };
+                )?;
+                let b = buffer.ok_or_else(windows::core::Error::empty)?;
+                b.Map(0, None, Some(&mut data))?;
+                Ok((b, data))
+            }
+        });
         match made {
-            Ok(()) => Some((
-                buffer.inspect(|b| {
-                    crate::hostmem::committed(pool, &heap, b);
-                    crate::residency::set_resource(&self.device, b, crate::residency::Priority::Low);
-                    note_buffer("shared", b, size);
-                })?,
-                data.cast(),
-            )),
+            Ok((b, data)) => {
+                crate::hostmem::committed(pool, &heap, &b);
+                crate::residency::set_resource(&self.device, &b, crate::residency::Priority::Low);
+                note_buffer("shared", &b, size);
+                Some((b, data.cast()))
+            }
             Err(e) => {
                 tracing::warn!(error = %e, size, "host buffers: no shared buffer");
                 None
@@ -24598,24 +24742,28 @@ impl Host {
             Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
             ..Default::default()
         };
-        let mut buffer: Option<ID3D12Resource> = None;
-        // SAFETY: plain creation of a device-local buffer.
-        let made = unsafe {
-            self.device.CreateCommittedResource(
-                &heap,
-                D3D12_HEAP_FLAG_NONE,
-                &desc,
-                D3D12_RESOURCE_STATE_COMMON,
-                None,
-                &mut buffer,
-            )
-        };
+        let made = crate::cardmem::commit::retry_d3d12_oom(&self.device, "uav buffer", size, || {
+            let mut buffer: Option<ID3D12Resource> = None;
+            // SAFETY: plain creation of a device-local buffer.
+            unsafe {
+                self.device.CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut buffer,
+                )
+            }?;
+            buffer.ok_or_else(windows::core::Error::empty)
+        });
         match made {
-            Ok(()) => buffer.inspect(|b| {
-                crate::hostmem::committed(pool, &heap, b);
-                crate::residency::set_resource(&self.device, b, crate::residency::Priority::Elevated);
-                note_buffer("unordered access", b, size);
-            }),
+            Ok(b) => {
+                crate::hostmem::committed(pool, &heap, &b);
+                crate::residency::set_resource(&self.device, &b, crate::residency::Priority::Elevated);
+                note_buffer("unordered access", &b, size);
+                Some(b)
+            }
             Err(e) => {
                 tracing::warn!(error = %e, size, "host buffers: no unordered-access buffer");
                 None
@@ -24644,36 +24792,51 @@ impl Host {
             Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
             ..Default::default()
         };
-        let mut buffer: Option<ID3D12Resource> = None;
-        // SAFETY: a plain buffer, with a live heap for a placed allocation.
-        let made = unsafe {
-            if let Some((heap, offset)) = placement {
-                device.CreatePlacedResource2(heap, offset, &desc, D3D12_BARRIER_LAYOUT_UNDEFINED, None, None, &mut buffer)
-            } else {
-                crate::made::at("card buffer", size);
-                MADE[4].fetch_add(1, Ordering::Relaxed);
-                MADE[5].fetch_add(size, Ordering::Relaxed);
-                let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
-                device.CreateCommittedResource3(
-                    &heap,
-                    D3D12_HEAP_FLAG_NONE,
+        let made: windows::core::Result<ID3D12Resource> = if let Some((heap, offset)) = placement {
+            let mut buffer: Option<ID3D12Resource> = None;
+            // SAFETY: a plain buffer, with a live heap for a placed allocation.
+            unsafe {
+                device.CreatePlacedResource2(
+                    heap,
+                    offset,
                     &desc,
                     D3D12_BARRIER_LAYOUT_UNDEFINED,
                     None,
                     None,
-                    None,
                     &mut buffer,
-                ).map(|()| {
-                    if let Some(buffer) = &buffer {
-                        crate::hostmem::committed(Pool::Copies, &heap, buffer);
-                        crate::residency::set_resource(&self.device, buffer, crate::residency::Priority::Elevated);
-                        note_buffer("unordered access", buffer, size);
-                    }
-                })
+                )
             }
+            .and_then(|()| buffer.ok_or_else(windows::core::Error::empty))
+        } else {
+            crate::made::at("card buffer", size);
+            MADE[4].fetch_add(1, Ordering::Relaxed);
+            MADE[5].fetch_add(size, Ordering::Relaxed);
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            crate::cardmem::commit::retry_d3d12_oom(&self.device, "owned title buffer", size, || {
+                let mut buffer: Option<ID3D12Resource> = None;
+                // SAFETY: plain committed buffer creation.
+                unsafe {
+                    device.CreateCommittedResource3(
+                        &heap,
+                        D3D12_HEAP_FLAG_NONE,
+                        &desc,
+                        D3D12_BARRIER_LAYOUT_UNDEFINED,
+                        None,
+                        None,
+                        None,
+                        &mut buffer,
+                    )
+                }?;
+                buffer.ok_or_else(windows::core::Error::empty)
+            })
+            .inspect(|buffer| {
+                crate::hostmem::committed(Pool::Copies, &heap, buffer);
+                crate::residency::set_resource(&self.device, buffer, crate::residency::Priority::Elevated);
+                note_buffer("unordered access", buffer, size);
+            })
         };
         match made {
-            Ok(()) => buffer,
+            Ok(buffer) => Some(buffer),
             Err(error) => {
                 tracing::warn!(%error, size, placed = placement.is_some(), "host buffers: no GPU-owned title buffer");
                 None
@@ -24703,12 +24866,20 @@ impl Host {
             Alignment: 0,
             Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
         };
-        let mut heap: Option<ID3D12Heap> = None;
-        // SAFETY: plain creation.
-        let made = unsafe { self.device.CreateHeap(&desc, &mut heap) };
-        let heap = match made.ok().and(heap) {
-            Some(heap) => heap,
-            None => {
+        let made = crate::cardmem::commit::retry_d3d12_oom(
+            &self.device,
+            "uav buffer heap",
+            desc.SizeInBytes,
+            || {
+                let mut heap: Option<ID3D12Heap> = None;
+                // SAFETY: plain creation.
+                unsafe { self.device.CreateHeap(&desc, &mut heap) }?;
+                heap.ok_or_else(windows::core::Error::empty)
+            },
+        );
+        let heap = match made {
+            Ok(heap) => heap,
+            Err(_) => {
                 tracing::warn!(size, "host buffers: no heap in the card's memory for an unordered-access buffer");
                 return None;
             }
@@ -24738,18 +24909,26 @@ impl Host {
             Alignment: 0,
             Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
         };
-        let mut heap: Option<ID3D12Heap> = None;
-        // SAFETY: plain creation.
-        let made = unsafe { self.device.CreateHeap(&desc, &mut heap) };
-        match made.as_ref().ok().and(heap) {
-            Some(heap) => {
+        let made = crate::cardmem::commit::retry_d3d12_oom(
+            &self.device,
+            "card buffer heap",
+            desc.SizeInBytes,
+            || {
+                let mut heap: Option<ID3D12Heap> = None;
+                // SAFETY: plain creation.
+                unsafe { self.device.CreateHeap(&desc, &mut heap) }?;
+                heap.ok_or_else(windows::core::Error::empty)
+            },
+        );
+        match made {
+            Ok(heap) => {
                 crate::hostmem::heap(pool, &heap);
                 // As the shader-writable buffers placed in it would be, committed.
                 crate::residency::set_heap(&self.device, &heap, crate::residency::Priority::Elevated);
                 Some(heap)
             }
-            None => {
-                tracing::warn!(error = ?made.err(), bytes, "host buffers: no heap in the card's memory for buffers");
+            Err(err) => {
+                tracing::warn!(error = %err, bytes, "host buffers: no heap in the card's memory for buffers");
                 None
             }
         }

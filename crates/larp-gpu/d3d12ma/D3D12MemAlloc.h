@@ -1019,6 +1019,12 @@ public:
     */
     void CalculateStatistics(DetailedStatistics* pStats);
 
+    /** \brief Total bytes currently held in completely empty blocks of this pool. */
+    UINT64 GetEmptyBlockBytes();
+
+    /** \brief Releases one completely empty block outside the pool lock. */
+    BOOL ReleaseOneEmptyBlock(UINT64* outFreedBytes);
+
     /** \brief Associates a name with the pool. This name is for use in debug diagnostics and tools.
 
     Internal copy of the string is made, so the memory pointed by the argument can be

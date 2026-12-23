@@ -144,6 +144,33 @@ pub fn freeing(allocator: usize, at: usize) {
     }
 }
 
+/// Point-in-time counters for the periodic memory report (`crate::memdiag`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Snapshot {
+    pub(crate) reserved: u64,
+    pub(crate) committed_credit: u64,
+    pub(crate) peak_credit: u64,
+    pub(crate) fault_pages: u64,
+    pub(crate) refused: u64,
+}
+
+/// Lock-free snapshot of the on-demand write-combined heap, or `None` when
+/// the heap is not managed on demand.
+pub(crate) fn snapshot() -> Option<Snapshot> {
+    let base = RANGE[0].load(Relaxed);
+    if base == 0 {
+        return None;
+    }
+    let end = RANGE[1].load(Relaxed);
+    Some(Snapshot {
+        reserved: end.saturating_sub(base) as u64,
+        committed_credit: COUNTS[0].load(Relaxed),
+        peak_credit: COUNTS[1].load(Relaxed),
+        fault_pages: COUNTS[2].load(Relaxed),
+        refused: COUNTS[3].load(Relaxed),
+    })
+}
+
 /// Bytes of the heap committed for live allocations now and at most (a
 /// page two allocations share counted for each), pages the handler
 /// committed for an access outside a live allocation, and commits the host

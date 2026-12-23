@@ -1834,8 +1834,24 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
     moved.into()
 }
 
+fn title_memory_snapshot() -> larp_gpu::TitleMemorySnapshot {
+    let tracks_reservations = report_title_memory();
+    let tracked_total = if tracks_reservations {
+        title_used().map(|b| b as u64)
+    } else {
+        None
+    };
+    larp_gpu::TitleMemorySnapshot {
+        tracks_reservations,
+        tracked_total,
+        heap: HEAP_BYTES.load(Ordering::Relaxed) as u64,
+        physical: PHYSICAL_BYTES.load(Ordering::Relaxed) as u64,
+    }
+}
+
 pub(crate) fn module() -> HleModule {
     larp_gpu::regions::mapped_pages_from(mapped_pages);
+    larp_gpu::on_title_memory(title_memory_snapshot);
     HleModule {
         name: "xmem",
         dlls: &["xmem.dll"],

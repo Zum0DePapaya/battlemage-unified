@@ -5857,6 +5857,8 @@ public:
 
     void AddStatistics(Statistics& inoutStats);
     void AddDetailedStatistics(DetailedStatistics& inoutStats);
+    UINT64 GetEmptyBlockBytes();
+    bool ReleaseOneEmptyBlock(UINT64* outFreedBytes);
 
     void WriteBlockInfoToJson(JsonWriter& json);
 
@@ -8844,6 +8846,69 @@ void BlockVector::AddDetailedStatistics(DetailedStatistics& inoutStats)
     }
 }
 
+UINT64 BlockVector::GetEmptyBlockBytes()
+{
+    MutexLockRead lock(m_Mutex, m_hAllocator->UseMutex());
+    if (!m_HasEmptyBlock)
+    {
+        return 0;
+    }
+    UINT64 bytes = 0;
+    for (size_t i = 0; i < m_Blocks.size(); ++i)
+    {
+        const NormalBlock* const pBlock = m_Blocks[i];
+        if (pBlock && pBlock->m_pMetadata->IsEmpty())
+        {
+            bytes += pBlock->m_pMetadata->GetSize();
+        }
+    }
+    return bytes;
+}
+
+bool BlockVector::ReleaseOneEmptyBlock(UINT64* outFreedBytes)
+{
+    NormalBlock* pBlockToDelete = NULL;
+    UINT64 freed = 0;
+    {
+        MutexLockWrite lock(m_Mutex, m_hAllocator->UseMutex());
+        if (!m_HasEmptyBlock || m_Blocks.size() <= m_MinBlockCount)
+        {
+            return false;
+        }
+        for (size_t i = m_Blocks.size(); i-- > 0; )
+        {
+            NormalBlock* pBlock = m_Blocks[i];
+            if (pBlock && pBlock->m_pMetadata->IsEmpty())
+            {
+                pBlockToDelete = pBlock;
+                freed = pBlock->m_pMetadata->GetSize();
+                m_Blocks.remove(i);
+                break;
+            }
+        }
+        bool anyEmpty = false;
+        for (size_t i = 0; i < m_Blocks.size(); ++i)
+        {
+            if (m_Blocks[i] && m_Blocks[i]->m_pMetadata->IsEmpty())
+            {
+                anyEmpty = true;
+                break;
+            }
+        }
+        m_HasEmptyBlock = anyEmpty;
+    }
+    if (pBlockToDelete != NULL)
+    {
+        D3D12MA_DELETE(m_hAllocator->GetAllocs(), pBlockToDelete);
+        if (outFreedBytes)
+        {
+            *outFreedBytes = freed;
+        }
+        return true;
+    }
+    return false;
+}
+
 void BlockVector::WriteBlockInfoToJson(JsonWriter& json)
 {
     MutexLockRead lock(m_Mutex, m_hAllocator->UseMutex());
@@ -10182,6 +10247,26 @@ void Pool::CalculateStatistics(DetailedStatistics* pStats)
     D3D12MA_ASSERT(pStats);
     D3D12MA_DEBUG_GLOBAL_MUTEX_LOCK
     m_Pimpl->CalculateStatistics(*pStats);
+}
+
+UINT64 Pool::GetEmptyBlockBytes()
+{
+    D3D12MA_DEBUG_GLOBAL_MUTEX_LOCK
+    if (m_Pimpl->AlwaysCommitted() || !m_Pimpl->GetBlockVector())
+    {
+        return 0;
+    }
+    return m_Pimpl->GetBlockVector()->GetEmptyBlockBytes();
+}
+
+BOOL Pool::ReleaseOneEmptyBlock(UINT64* outFreedBytes)
+{
+    D3D12MA_DEBUG_GLOBAL_MUTEX_LOCK
+    if (m_Pimpl->AlwaysCommitted() || !m_Pimpl->GetBlockVector())
+    {
+        return FALSE;
+    }
+    return m_Pimpl->GetBlockVector()->ReleaseOneEmptyBlock(outFreedBytes) ? TRUE : FALSE;
 }
 
 void Pool::SetName(LPCWSTR Name)

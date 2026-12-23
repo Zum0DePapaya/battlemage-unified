@@ -282,11 +282,24 @@ impl Staging {
     /// arena ready for the next cut. The caller drops the returned buffers
     /// outside its lock.
     pub(crate) fn trim(&mut self, finished: u64, now: u64) -> Vec<ID3D12Resource> {
+        let pressure = crate::commit_pressure::current();
+        if pressure == crate::commit_pressure::CommitPressure::Critical {
+            return self.trim_aggressive(finished, now);
+        }
         let small = crate::cardmem::small_card();
         let over = small && crate::cardmem::over_target();
         let limit_ms = idle_ms(small, over);
         let max_idle = max_idle_arenas(small, over);
         trim_slots(&mut self.arenas, self.current, finished, now, limit_ms, max_idle, |a| &mut a.usage)
+            .into_iter()
+            .map(|a| a.buffer)
+            .collect()
+    }
+
+    /// Releases every reusable non-current upload arena immediately (used on
+    /// `Critical` commit pressure and emergency OOM reclaim).
+    pub(crate) fn trim_aggressive(&mut self, finished: u64, now: u64) -> Vec<ID3D12Resource> {
+        trim_slots(&mut self.arenas, self.current, finished, now, 0, 0, |a| &mut a.usage)
             .into_iter()
             .map(|a| a.buffer)
             .collect()

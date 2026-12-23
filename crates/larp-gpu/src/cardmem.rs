@@ -46,6 +46,8 @@ use std::time::{Duration, Instant};
 
 use crate::hostmem::Pool;
 
+pub(crate) mod commit;
+
 /// What may be done with a pool's memory when the use nears the target
 /// (module comment), in the order it is done.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -236,37 +238,44 @@ fn look() -> (Option<Figures>, u64) {
         return (None, 0);
     };
     let frame = crate::frame::current();
-    let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
-        return (l.figures, l.heaps);
-    }
-    let asked = ASKED.load(Relaxed);
-    let physical = host.adapter_memory();
-    let uma = match crate::host::uma_known() {
-        Some(true) => Some(true),
-        _ if is_uma_memory(physical, false) => Some(true),
-        other => other,
-    };
-    let mut non_local_tight = false;
-    l.figures = host.video_memory().map(|[system, used, shared_budget, shared_used]| {
-        non_local_tight = is_non_local_tight_for(shared_budget, shared_used, uma);
-        Figures {
-            budget: if asked == 0 { system } else { system.min(asked) },
-            system,
-            used,
+    let out = {
+        let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
+            return (l.figures, l.heaps);
         }
-    });
-    l.non_local_tight = non_local_tight;
-    NON_LOCAL_TIGHT.store(non_local_tight, Relaxed);
-    l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
-    publish_room(&ROOM_LOOK, l.figures.map(|f| f.target().saturating_sub(f.used)));
-    PLACED_SINCE.store(0, Relaxed);
-    (l.frame, l.at) = (frame, Some(Instant::now()));
-    add(LOOKS, 1);
-    if l.figures.is_some_and(|f| f.used > f.target()) {
-        add(LOOKS_OVER, 1);
+        let asked = ASKED.load(Relaxed);
+        let physical = host.adapter_memory();
+        let uma = match crate::host::uma_known() {
+            Some(true) => Some(true),
+            _ if is_uma_memory(physical, false) => Some(true),
+            other => other,
+        };
+        let mut non_local_tight = false;
+        l.figures = host.video_memory().map(|[system, used, shared_budget, shared_used]| {
+            non_local_tight = is_non_local_tight_for(shared_budget, shared_used, uma);
+            Figures {
+                budget: if asked == 0 { system } else { system.min(asked) },
+                system,
+                used,
+            }
+        });
+        l.non_local_tight = non_local_tight;
+        NON_LOCAL_TIGHT.store(non_local_tight, Relaxed);
+        l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
+        publish_room(&ROOM_LOOK, l.figures.map(|f| f.target().saturating_sub(f.used)));
+        PLACED_SINCE.store(0, Relaxed);
+        (l.frame, l.at) = (frame, Some(Instant::now()));
+        add(LOOKS, 1);
+        if l.figures.is_some_and(|f| f.used > f.target()) {
+            add(LOOKS_OVER, 1);
+        }
+        (l.figures, l.heaps)
+    };
+    if crate::commit_pressure::current() != crate::commit_pressure::CommitPressure::Normal {
+        let target = spare_bytes_for(out.0, crate::texheap::empty_bytes(), crate::texheap::block_bytes());
+        crate::texheap::keep_empty(target);
     }
-    (l.figures, l.heaps)
+    out
 }
 
 /// Physical dedicated VRAM / UMA process budget threshold at or below which
@@ -843,7 +852,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[PLACED],
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
-    )
+    ) + &commit::summary_line()
 }
 
 #[cfg(test)]

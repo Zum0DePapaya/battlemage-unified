@@ -26,6 +26,7 @@ mod askwhy;
 mod texheap;
 mod barriers;
 mod byteviews;
+mod commit_pressure;
 mod pix;
 mod made;
 mod heaps;
@@ -129,6 +130,7 @@ pub mod shader_cache;
 pub mod shader_replace;
 pub mod sharpen;
 mod memory;
+mod memdiag;
 mod shadow;
 mod shadow_atlas;
 mod safecopy;
@@ -162,10 +164,16 @@ pub mod wcdemand;
 mod writers;
 
 pub use host::{
-    WindowMessageHandler, adapter_info, alt_enter, dispatch_presenter_message, is_intel,
-    on_alt_enter, on_every_report, on_failure, on_frame_thread, on_presenter_message, on_report,
-    set_borderless,
+    AllocatorCommit, TitleMemorySnapshot, WindowMessageHandler, adapter_info, alt_enter,
+    dispatch_presenter_message, is_intel, on_allocator_commit, on_alt_enter, on_every_report,
+    on_failure, on_frame_thread, on_presenter_message, on_report, on_title_memory, set_borderless,
 };
+
+/// Starts the `larp-memory-report` background thread during app startup so
+/// periodic memory diagnostics never initialize threads on the present path.
+pub fn start_memory_report() -> bool {
+    memdiag::start()
+}
 pub use output_mode::{set_default_present_cap, set_output_sizes, set_present_size};
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;

@@ -1794,7 +1794,9 @@ struct Store {
     going: VecDeque<(u64, u64, u64)>,
     /// The frame of the last look at the card's memory ([`Store::trim`]).
     looked: Option<u64>,
-    /// The kept-side ceiling at that look (zero without a budget).
+    /// The base kept-side ceiling before commit pressure (zero without a budget).
+    ceiling: u64,
+    /// The active kept-side ceiling at that look after commit pressure.
     limit: u64,
     /// Whether the card was over its soft budget target at the last look.
     over_target: bool,
@@ -1888,7 +1890,9 @@ impl Store {
         }
         let _zone = larp_tracy::zone!("mips: trim kept store");
         let frame = crate::frame::current();
+        let pressure = crate::commit_pressure::current();
         if self.looked == Some(frame) {
+            self.limit = self.limit.min(kept_limit_under(self.ceiling, pressure));
             self.trim_to_limit(frame);
             return;
         }
@@ -1900,7 +1904,8 @@ impl Store {
                 "the system reports no budget for the card's memory: nothing is kept, or up to LARP_KEPT_MIPS_MB if set"
                     .into()
             });
-            self.limit = kept_limit(None, kept_cap());
+            self.ceiling = kept_limit(None, kept_cap());
+            self.limit = kept_limit_under(self.ceiling, pressure);
             self.over_target = false;
             self.over_budget = false;
             self.trim_to_limit(frame);
@@ -1909,7 +1914,8 @@ impl Store {
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
         self.over_target = asked > 0;
         self.over_budget = f.used > f.budget;
-        self.limit = kept_limit(Some(f.target()), kept_cap());
+        self.ceiling = kept_limit(Some(f.target()), kept_cap());
+        self.limit = kept_limit_under(self.ceiling, pressure);
         self.trim_to_limit(frame);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         if asked == 0 {
@@ -1965,6 +1971,45 @@ impl Store {
     fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
         let (_, name) = self.kept.pop_first()?;
         self.drop_named(frame, name)
+    }
+
+    /// Immediately enforces commit pressure `pressure` on the kept store without
+    /// querying DXGI, collecting evicted `Hosted` handles in `evicted` so the
+    /// caller drops them AFTER releasing `MIPS`.
+    fn trim_for_commit_pressure(
+        &mut self,
+        pressure: crate::commit_pressure::CommitPressure,
+        frame: u64,
+        evicted: &mut Vec<Arc<Hosted>>,
+    ) {
+        self.limit = self.limit.min(kept_limit_under(self.ceiling, pressure));
+        let cap = if self.over_target {
+            kept_soft_floor(self.limit, self.over_budget)
+        } else {
+            self.limit
+        };
+        while cap == 0 || self.kept_bytes > cap {
+            let Some((_, name)) = self.kept.pop_first() else {
+                break;
+            };
+            if let Some(hosted) = self.drop_named_deferred(frame, name) {
+                evicted.push(hosted);
+            }
+        }
+    }
+
+    /// Kept texture `name`, out of [`Store::kept`] already, leaves the store
+    /// (counted) and returns its `Arc<Hosted>` for deferred drop outside `MIPS`.
+    fn drop_named_deferred(&mut self, frame: u64, name: Name) -> Option<Arc<Hosted>> {
+        let s = self.by_name.remove(&name)?;
+        notify_pooled_release(&s.hosted);
+        self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+        self.going.push_back((crate::host::started(), frame, s.bytes));
+        add(DROPPED, 1);
+        add(DROPPED_BYTES, s.bytes);
+        crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
+        crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
+        Some(s.hosted)
     }
 
     /// Kept texture `name`, out of [`Store::kept`] already, leaves the store
@@ -2057,6 +2102,56 @@ fn places_plan(
     }
 }
 
+/// Effective kept-mip ceiling under commit `pressure`:
+/// - `Normal`: unchanged
+/// - `Tight`: halved (`limit / 2`)
+/// - `Critical`: `0` (no mips kept)
+pub(crate) fn kept_limit_under(limit: u64, pressure: crate::commit_pressure::CommitPressure) -> u64 {
+    use crate::commit_pressure::CommitPressure;
+    match pressure {
+        CommitPressure::Normal => limit,
+        CommitPressure::Tight => limit / 2,
+        CommitPressure::Critical => 0,
+    }
+}
+
+/// Whether speculative mip-ahead dispatch is allowed at commit `pressure`.
+pub(crate) fn ahead_allowed_under(pressure: crate::commit_pressure::CommitPressure) -> bool {
+    pressure != crate::commit_pressure::CommitPressure::Critical
+}
+
+/// Immediately trims kept mip textures to the new commit-pressure ceiling,
+/// dropping evicted `Arc<Hosted>` handles AFTER releasing `MIPS`.
+pub(crate) fn trim_kept(pressure: crate::commit_pressure::CommitPressure) {
+    let frame = crate::frame::current();
+    let evicted = {
+        let mut g = MIPS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut evicted = Vec::new();
+        if let Some(m) = g.as_mut() {
+            m.store.trim_for_commit_pressure(pressure, frame, &mut evicted);
+        }
+        evicted
+    };
+    drop(evicted);
+}
+
+/// Non-blocking variant of [`trim_kept`] for emergency OOM reclaim paths so
+/// allocation callers can never deadlock if `MIPS` is already held.
+pub(crate) fn trim_kept_nonblocking(pressure: crate::commit_pressure::CommitPressure) {
+    let frame = crate::frame::current();
+    let evicted = {
+        let Ok(mut g) = MIPS.try_lock() else {
+            return;
+        };
+        let mut evicted = Vec::new();
+        if let Some(m) = g.as_mut() {
+            m.store.trim_for_commit_pressure(pressure, frame, &mut evicted);
+        }
+        evicted
+    };
+    drop(evicted);
+}
+
 /// An explicit launch limit takes precedence over the target-based ceiling,
 /// with a budget for the card's memory (`target`) or without one (then
 /// nothing is kept unless the limit asks for it).
@@ -2088,8 +2183,21 @@ fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
 #[cfg(test)]
 mod kept_cap_tests {
     use super::{
-        KEPT_SOFT_FLOOR, PlaceMove, kept_limit, kept_soft_floor, parse_kept_cap, places_plan,
+        KEPT_SOFT_FLOOR, PlaceMove, ahead_allowed_under, kept_limit, kept_limit_under,
+        kept_soft_floor, parse_kept_cap, places_plan,
     };
+    use crate::commit_pressure::CommitPressure::{Critical, Normal, Tight};
+
+    #[test]
+    fn commit_pressure_halves_then_empties_kept_ceiling_and_pauses_ahead() {
+        let base = 512 << 20;
+        assert_eq!(kept_limit_under(base, Normal), base);
+        assert_eq!(kept_limit_under(base, Tight), base / 2);
+        assert_eq!(kept_limit_under(base, Critical), 0);
+        assert!(ahead_allowed_under(Normal));
+        assert!(ahead_allowed_under(Tight));
+        assert!(!ahead_allowed_under(Critical));
+    }
 
     #[test]
     fn kept_soft_floor_retains_small_lru_under_hard_budget_and_drops_past_budget() {

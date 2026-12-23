@@ -1820,6 +1820,47 @@ fn title_use() -> (u64, u64) {
     }
 }
 
+/// Point-in-time arena counters for the periodic memory report (`crate::memdiag`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Snapshot {
+    pub(crate) committed: u64,
+    pub(crate) handed_out: u64,
+    pub(crate) warm_pool: u64,
+    pub(crate) resting_blocks: u64,
+    pub(crate) resting_bytes: u64,
+    pub(crate) placed_decommitted_now: u64,
+    pub(crate) placed_decommitted_ever: u64,
+    pub(crate) placed_recommitted: u64,
+    pub(crate) placed_faults: u64,
+}
+
+/// Non-blocking snapshot of the streamed arena for `crate::memdiag`, or `None`
+/// before [`open`] or if `STATE` is currently contended by a streaming thread.
+pub(crate) fn snapshot() -> Option<Snapshot> {
+    if ARENA[1].load(Relaxed) == 0 {
+        return None;
+    }
+    let guard = STATE.try_lock().ok()?;
+    let st = guard.as_ref()?;
+    let resting_blocks = st.resting.len() as u64;
+    let resting_bytes: u64 = st
+        .resting
+        .iter()
+        .map(|&(_, _, committed)| u64::from(committed).saturating_mul(PAGE as u64))
+        .sum();
+    Some(Snapshot {
+        committed: COMMITTED.load(Relaxed),
+        handed_out: st.counted,
+        warm_pool: 0,
+        resting_blocks,
+        resting_bytes,
+        placed_decommitted_now: 0,
+        placed_decommitted_ever: crate::mips::given_up_bytes(),
+        placed_recommitted: 0,
+        placed_faults: 0,
+    })
+}
+
 /// The allocator's frame line, in every build, beside the line of changes
 /// of title memory's mapping (`crate::host`).
 pub(crate) fn line(frames: f64) {

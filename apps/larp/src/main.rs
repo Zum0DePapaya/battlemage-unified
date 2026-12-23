@@ -67,6 +67,72 @@ static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[global_allocator]
 static HEAP: larp_gpu::Counting<mimalloc::MiMalloc> = larp_gpu::Counting(mimalloc::MiMalloc);
 
+// Verified against bundled libmimalloc-sys v3 (`mimalloc/v3/include/mimalloc-stats.h`,
+// `MI_STAT_VERSION == 5`). mimalloc checks `size == sizeof(mi_stats_t)` and
+// `version == MI_STAT_VERSION` before copying, returning `false` on ABI mismatch.
+const MI_STAT_VERSION: usize = 5;
+const MI_BIN_HUGE: usize = 73;
+const MI_CBIN_COUNT: usize = 6;
+
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+struct MiSubprocId(*mut std::ffi::c_void);
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct MiStatCount {
+    total: i64,
+    peak: i64,
+    current: i64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct MiStatCounter {
+    total: i64,
+}
+
+#[repr(C)]
+struct MiStats {
+    size: usize,
+    version: usize,
+    pages: MiStatCount,
+    reserved: MiStatCount,
+    committed: MiStatCount,
+    _rest_fields: [u8; 456],
+    _stat_reserved: [MiStatCount; 4],
+    _stat_counter_reserved: [MiStatCounter; 4],
+    _malloc_bins: [MiStatCount; MI_BIN_HUGE + 1],
+    _page_bins: [MiStatCount; MI_BIN_HUGE + 1],
+    _chunk_bins: [MiStatCount; MI_CBIN_COUNT],
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(size_of::<MiStats>() == 4368);
+    assert!(std::mem::offset_of!(MiStats, reserved) == 40);
+    assert!(std::mem::offset_of!(MiStats, committed) == 64);
+};
+
+unsafe extern "C" {
+    fn mi_subproc_main() -> MiSubprocId;
+    fn mi_subproc_stats_get_exclusive(subproc_id: MiSubprocId, stats: *mut MiStats) -> bool;
+}
+
+/// Reads mimalloc's subprocess-level committed and reserved bytes (~1 us, no heap walk).
+pub(crate) fn mimalloc_commit() -> Option<larp_gpu::AllocatorCommit> {
+    // SAFETY: `MiStats` is plain POD data where all-zero is valid; mimalloc validates `size` and `version`.
+    let mut stats: MiStats = unsafe { std::mem::zeroed() };
+    stats.size = size_of::<MiStats>();
+    stats.version = MI_STAT_VERSION;
+    // SAFETY: `mi_subproc_main()` returns the main subprocess id and `stats` is writable.
+    let ok = unsafe { mi_subproc_stats_get_exclusive(mi_subproc_main(), &mut stats) };
+    ok.then_some(larp_gpu::AllocatorCommit {
+        committed: stats.committed.current.max(0) as u64,
+        reserved: stats.reserved.current.max(0) as u64,
+    })
+}
+
 #[derive(Parser)]
 #[command(
     name = "larp",
@@ -771,5 +837,12 @@ mod view_limit_tests {
         for value in [None, Some(""), Some("   "), Some("abc"), Some("4294967296")] {
             assert_eq!(view_limit_from_env(value), None, "{value:?}");
         }
+    }
+
+    #[test]
+    fn mimalloc_commit_reports_committed_and_reserved_bytes() {
+        let snap = crate::mimalloc_commit().expect("mi_subproc_stats_get_exclusive accepts MiStats v5");
+        assert!(snap.committed > 0, "expected non-zero mimalloc committed bytes: {snap:?}");
+        assert!(snap.reserved >= snap.committed, "reserved must be >= committed: {snap:?}");
     }
 }

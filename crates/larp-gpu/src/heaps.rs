@@ -470,10 +470,13 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         Alignment: 0,
         Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
     };
-    let mut heap: Option<ID3D12Heap> = None;
     // SAFETY: plain creation (`POOLS` is unlocked while `GROWTH[kind]` is held).
-    let made = unsafe { device.CreateHeap(&desc, &mut heap) };
-    let Some(heap) = made.as_ref().ok().and(heap) else {
+    let made = crate::cardmem::commit::retry_d3d12_oom(device, "buffer heap", size, || {
+        let mut h: Option<ID3D12Heap> = None;
+        unsafe { device.CreateHeap(&desc, &mut h) }?;
+        h.ok_or_else(windows::core::Error::empty)
+    });
+    let Ok(heap) = made else {
         let error = made.err().map(|err| err.code());
         let notice = pools()[kind as usize].creation.failed(attempt, error, Instant::now);
         match notice {
@@ -543,7 +546,11 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
         let pool = &mut pools[kind];
         let Some(Some(h)) = pool.heaps.get_mut(heap) else { return };
         h.free.give_back(at, len);
-        let base_spare = spare_heaps();
+        let base_spare = if crate::commit_pressure::current() == crate::commit_pressure::CommitPressure::Critical {
+            0
+        } else {
+            spare_heaps()
+        };
         let small = crate::cardmem::small_card();
         let spare = match Kind::from_index(kind) {
             Some(k @ Kind::CardTilesFixed) => spare_for_put_back(base_spare, small, false, false, k),
@@ -605,6 +612,36 @@ pub(crate) fn trim_for_watch() -> u64 {
         drop(h);
     }
     n
+}
+
+/// Non-blocking emergency trim releasing all currently empty buffer heaps across
+/// every heap kind (card + upload + readback + shared) outside `POOLS`, returning
+/// total bytes released. Safe to call from emergency OOM reclaim without risking
+/// lock inversion.
+pub(crate) fn trim_empty_all() -> u64 {
+    let gone: Vec<(Kind, Heap)> = {
+        let Ok(mut pools) = POOLS.try_lock() else {
+            return 0;
+        };
+        let mut gone = Vec::new();
+        for kind in [Kind::Card, Kind::Upload, Kind::ReadBack, Kind::Shared, Kind::CardTilesFixed] {
+            let pool = &mut pools[kind as usize];
+            for slot in &mut pool.heaps {
+                if let Some(h) = slot.take_if(|h| h.empty()) {
+                    gone.push((kind, h));
+                }
+            }
+        }
+        gone
+    };
+    let mut freed_bytes = 0u64;
+    for (kind, h) in gone {
+        freed_bytes = freed_bytes.saturating_add(h.size);
+        crate::hostmem::heap_of_pieces_gone(kind.place(), h.size);
+        COUNT[3].fetch_add(1, Ordering::Relaxed);
+        drop(h);
+    }
+    freed_bytes
 }
 
 /// The piece a placed buffer lies in, given back when the host destroys the

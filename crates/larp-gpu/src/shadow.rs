@@ -847,6 +847,18 @@ fn clip_exact(mut ranges: Vec<(usize, usize)>, start: usize, end: usize) -> Vec<
     joined_in_place(ranges)
 }
 
+/// Releases all cached CPU snapshot buffers outside [`POOL`]'s lock
+/// (non-blocking `try_lock`), returning total capacity bytes freed.
+pub(crate) fn trim_snapshots() -> u64 {
+    let drained = match POOL.try_lock() {
+        Ok(mut pool) => std::mem::take(&mut *pool),
+        Err(_) => return 0,
+    };
+    let bytes: u64 = drained.iter().map(|v| v.capacity() as u64).sum();
+    drop(drained);
+    bytes
+}
+
 /// Snapshot memory kept for reuse (already touched, so no page faults).
 static POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 
@@ -1797,8 +1809,9 @@ fn windows_held(windows: impl Iterator<Item = (usize, u64, usize, u32)>) -> [u64
 
 /// Every build's memory line, once a minute and at the first report: the
 /// process's memory beside what of the layer's grows with the time played
-/// and what keeps it (a run whose memory grows for hours says here which of
-/// these grew with it).
+/// and what keeps it. Dispatched onto the dedicated `larp-memory-report`
+/// thread so neither `K32GetProcessMemoryInfo` nor pagefile/owner queries
+/// ever run on the presenting thread.
 pub(crate) fn memory_line() {
     const EVERY_MS: u64 = 60_000;
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -1807,6 +1820,10 @@ pub(crate) fn memory_line() {
     if now < next || NEXT.compare_exchange(next, now + EVERY_MS, Ordering::Relaxed, Ordering::Relaxed).is_err() {
         return;
     }
+    crate::memdiag::schedule(emit_memory_line);
+}
+
+fn emit_memory_line() {
     let windows = {
         let loose = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
         windows_held(loose.values().map(|s| {
@@ -1817,17 +1834,18 @@ pub(crate) fn memory_line() {
     let numbered = crate::memory::held();
     let (started, finished) = crate::host::submissions();
     let waiting = crate::host::retired_waiting();
+    let proc_mem = crate::host::process_memory();
     tracing::info!(
-        "memory: process {} MB private and resident; host copies of title memory {} alive {} MB; placed textures kept \
+        "memory: process {}; host copies of title memory {} alive {} MB; placed textures kept \
          {}; snapshot buffers kept {} MB; submissions started and not finished {}; objects waiting for one to finish {}{}",
-        crate::host::private_resident() >> 20,
+        crate::host::resident_field(proc_mem.private_resident),
         LIVE[0].load(Ordering::Relaxed),
         LIVE[1].load(Ordering::Relaxed) >> 20,
         crate::resource::placed_textures(),
         kept >> 20,
         started.saturating_sub(finished),
         waiting,
-        crate::host::commit_fields(crate::host::private_bytes(), crate::host::system_commit()),
+        crate::host::commit_fields(proc_mem.private_commit.unwrap_or(0), crate::host::system_commit()),
     );
     tracing::info!(
         "  windows of title memory outside buffers {} alive {} MB ({} MB mapped in the card's memory), {} of them {} MB \
@@ -1852,6 +1870,7 @@ pub(crate) fn memory_line() {
         numbered[4],
         numbered[5] >> 20,
     );
+    crate::memdiag::log_after_memory_line(proc_mem);
 }
 
 /// For the memory line: host copies alive and their bytes, of them the
@@ -4210,6 +4229,19 @@ pub(crate) fn trim_uploads(finished: u64, now: u64) {
     };
     if !released.is_empty() {
         tracing::debug!(arenas = released.len(), "buffer objects: released idle upload arenas");
+    }
+}
+
+pub(crate) fn trim_uploads_aggressive(finished: u64, now: u64) {
+    let released = match OWNED_SENDS.try_lock() {
+        Ok(mut sends) => sends.staging.trim_aggressive(finished, now),
+        Err(_) => return,
+    };
+    if !released.is_empty() {
+        tracing::debug!(
+            arenas = released.len(),
+            "buffer objects: released idle upload arenas under commit pressure"
+        );
     }
 }
 

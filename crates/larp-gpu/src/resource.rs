@@ -2943,22 +2943,25 @@ fn host_texture(
             }
         }
         let _zone = larp_tracy::zone!("host texture: CreateCommittedResource3");
-        // SAFETY: a description of the host's layout, a clear value of the
-        // same (format, then color or depth and stencil), the formats as
-        // many as given; the out pointer is ours.
-        let made = unsafe {
-            device.CreateCommittedResource3(
-                &heap,
-                D3D12_HEAP_FLAG_NONE,
-                &desc1,
-                D3D12_BARRIER_LAYOUT(state as i32),
-                clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
-                None::<&ID3D12ProtectedResourceSession>,
-                (!formats.is_empty()).then_some(formats.as_slice()),
-                &mut texture,
-            )
-        };
-        made.map(|()| texture)
+        crate::cardmem::commit::retry_d3d12_oom(&host.device, "committed texture", 0, || {
+            let mut tex: Option<ID3D12Resource> = None;
+            // SAFETY: a description of the host's layout, a clear value of the
+            // same (format, then color or depth and stencil), the formats as
+            // many as given; the out pointer is ours.
+            unsafe {
+                device.CreateCommittedResource3(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc1,
+                    D3D12_BARRIER_LAYOUT(state as i32),
+                    clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
+                    None::<&ID3D12ProtectedResourceSession>,
+                    (!formats.is_empty()).then_some(formats.as_slice()),
+                    &mut tex,
+                )
+            }
+            .map(|()| tex)
+        })
     };
     let mut made = match emulated {
         Some(t) => {

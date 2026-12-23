@@ -64,6 +64,8 @@ unsafe extern "C" {
         saved: *mut u64,
     ) -> HRESULT;
     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
+    fn larp_d3d12ma_empty_bytes(heaps: *mut c_void) -> u64;
+    fn larp_d3d12ma_keep_empty(heaps: *mut c_void, max_bytes: u64) -> u64;
     fn larp_d3d12ma_aside_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
     fn larp_d3d12ma_has_aside(heaps: *mut c_void) -> i32;
     fn larp_d3d12ma_aside_probe(
@@ -274,9 +276,8 @@ pub(crate) fn texture(
     state: D3D12_RESOURCE_STATES,
 ) -> Option<ID3D12Resource> {
     let allocator = allocator(host)?;
-    let mut texture = std::ptr::null_mut();
-    let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
-    let may_grow = crate::cardmem::may_grow(block_bytes());
+    let block = block_bytes();
+    let may_grow = crate::cardmem::may_grow(block);
     let grow = if may_grow {
         1
     } else if crate::cardmem::small_card_for_host(host) && has_aside() {
@@ -284,32 +285,51 @@ pub(crate) fn texture(
     } else {
         0
     };
-    // SAFETY: the allocator and the device are live; `desc` is a whole
-    // description the caller holds; the out pointers are ours.
-    let made = unsafe {
-        larp_d3d12ma_texture(
-            allocator.0,
-            host.device.as_raw(),
-            desc,
-            state.0,
-            grow,
-            &mut texture,
-            &mut bytes,
-            &mut how,
-            &mut saved,
-        )
+    let (texture, bytes, how, saved) = match crate::cardmem::commit::retry_hresult_oom(
+        &host.device,
+        "placed texture",
+        block,
+        || {
+            let mut texture = std::ptr::null_mut();
+            let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
+            // SAFETY: the allocator and the device are live; `desc` is a whole
+            // description the caller holds; the out pointers are ours.
+            let made = unsafe {
+                larp_d3d12ma_texture(
+                    allocator.0,
+                    host.device.as_raw(),
+                    desc,
+                    state.0,
+                    grow,
+                    &mut texture,
+                    &mut bytes,
+                    &mut how,
+                    &mut saved,
+                )
+            };
+            if made.is_ok() && !texture.is_null() {
+                Ok((texture, bytes, how, saved))
+            } else {
+                Err(if made.is_err() {
+                    made
+                } else {
+                    windows::Win32::Foundation::E_FAIL
+                })
+            }
+        },
+    ) {
+        Ok(placed) => placed,
+        Err(made) => {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::error!(
+                    error = %windows::core::Error::from(made),
+                    "placed textures: a host texture could not be placed in a heap: none is made (said once)"
+                );
+            });
+            return None;
+        }
     };
-    if made.is_err() || texture.is_null() {
-        static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| {
-            tracing::error!(
-                error = %windows::core::Error::from(made),
-                bytes,
-                "placed textures: a host texture could not be placed in a heap: none is made (said once)"
-            );
-        });
-        return None;
-    }
     if how & 8 == 0 {
         match how & 3 {
             1 => crate::cardmem::add(crate::cardmem::PAST_TARGET, 1),
@@ -508,6 +528,61 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
     block_usage().map(|[count, pooled, all, _]| [count, pooled, all])
 }
 
+/// Total bytes currently held in completely empty blocks across all texture
+/// pools; `0` before the allocator initializes.
+pub(crate) fn empty_bytes() -> u64 {
+    let Some(Some(allocator)) = ALLOCATOR.get() else {
+        return 0;
+    };
+    // SAFETY: the allocator is live for the run.
+    unsafe { larp_d3d12ma_empty_bytes(allocator.0) }
+}
+
+/// Releases spare empty texture-pool blocks until total empty bytes is at or
+/// below `max_bytes`, returning bytes freed. Never alters block sizing.
+pub(crate) fn trim_empty(max_bytes: u64) -> u64 {
+    let Some(Some(allocator)) = ALLOCATOR.get() else {
+        return 0;
+    };
+    // SAFETY: the allocator is live for the run; empty blocks are freed outside D3D12MA's lock.
+    unsafe { larp_d3d12ma_keep_empty(allocator.0, max_bytes) }
+}
+
+/// Ceiling for spare empty texture heaps at commit `pressure` for a pool block
+/// size `block` (preserves 64 MiB block sizing on B580):
+/// - `Normal`: caller ceiling `most`
+/// - `Tight`: `most.min(2 * block)` (floor: 128 MiB on B580, 8 MiB on 8 GB cards)
+/// - `Critical`: `0` (release all spare empty heaps)
+fn empty_ceiling(most: u64, block: u64, pressure: crate::commit_pressure::CommitPressure) -> u64 {
+    use crate::commit_pressure::CommitPressure;
+    match pressure {
+        CommitPressure::Normal => most,
+        CommitPressure::Tight => most.min(block.saturating_mul(2)),
+        CommitPressure::Critical => 0,
+    }
+}
+
+/// Called once a frame from `cardmem::look()` (outside `LOOK`): under commit
+/// pressure trims spare empty texture heaps down to [`empty_ceiling`].
+pub(crate) fn keep_empty(most: u64) {
+    let pressure = crate::commit_pressure::current();
+    if pressure == crate::commit_pressure::CommitPressure::Normal {
+        return;
+    }
+    let ceiling = empty_ceiling(most, block_bytes(), pressure);
+    let _ = trim_empty(ceiling);
+}
+
+/// Called immediately on a rising commit-pressure transition (`commit_pressure::note`).
+pub(crate) fn trim_empty_for_pressure(pressure: crate::commit_pressure::CommitPressure) {
+    if pressure == crate::commit_pressure::CommitPressure::Normal {
+        return;
+    }
+    let block = block_bytes();
+    let ceiling = empty_ceiling(u64::MAX, block, pressure);
+    let _ = trim_empty(ceiling);
+}
+
 /// Same pass, including allocated bytes for compaction.
 pub(crate) fn block_usage() -> Option<[u64; 4]> {
     let allocator = ALLOCATOR.get()?.as_ref()?;
@@ -535,10 +610,25 @@ mod tests {
 
     use super::{
         ASIDE_OFF, ASIDE_ON, AsideMode, BLOCK_LARGE, BLOCK_SMALL_CARD, INFO_CACHE, NARROW_SEARCH,
-        aside_flag_for, is_card_committed, larp_d3d12ma_aside_bytes, larp_d3d12ma_bytes,
+        aside_flag_for, empty_ceiling, is_card_committed, larp_d3d12ma_aside_bytes, larp_d3d12ma_bytes,
         larp_d3d12ma_create, larp_d3d12ma_has_aside, larp_d3d12ma_move, larp_d3d12ma_sparse,
         larp_d3d12ma_texture, larp_d3d12ma_where, parse_aside_mode, resolve_block_bytes,
     };
+
+    #[test]
+    fn commit_pressure_empty_ceiling_preserves_b580_floor_and_empties_on_critical() {
+        use crate::commit_pressure::CommitPressure::{Critical, Normal, Tight};
+        // B580 (64 MiB blocks): Normal unchanged, Tight floors at 2*64 = 128 MiB, Critical = 0.
+        let b580_most = 512 << 20;
+        assert_eq!(empty_ceiling(b580_most, BLOCK_LARGE, Normal), b580_most);
+        assert_eq!(empty_ceiling(b580_most, BLOCK_LARGE, Tight), 2 * BLOCK_LARGE);
+        assert_eq!(empty_ceiling(64 << 20, BLOCK_LARGE, Tight), 64 << 20);
+        assert_eq!(empty_ceiling(b580_most, BLOCK_LARGE, Critical), 0);
+
+        // Small card (4 MiB blocks): Tight floors at 8 MiB, Critical = 0.
+        assert_eq!(empty_ceiling(32 << 20, BLOCK_SMALL_CARD, Tight), 2 * BLOCK_SMALL_CARD);
+        assert_eq!(empty_ceiling(32 << 20, BLOCK_SMALL_CARD, Critical), 0);
+    }
 
     /// Serializes tests that exercise the process-global `fail_growths` hook or `growth()`.
     static SHIM_GROWTH_TEST_LOCK: Mutex<()> = Mutex::new(());

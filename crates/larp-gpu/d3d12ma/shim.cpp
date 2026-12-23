@@ -769,6 +769,57 @@ extern "C" void larp_d3d12ma_bytes(Heaps* heaps, UINT64* all, UINT64* taken) {
     }
 }
 
+// Total bytes held in completely empty blocks across all texture pools.
+extern "C" UINT64 larp_d3d12ma_empty_bytes(Heaps* heaps) {
+    if (!heaps) return 0;
+    UINT64 empty = 0;
+    for (D3D12MA::Pool* pool : heaps->pools) {
+        if (pool) empty += pool->GetEmptyBlockBytes();
+    }
+    if (heaps->pc_ready) {
+        for (D3D12MA::Pool* pool : heaps->pc_pools) {
+            if (pool) empty += pool->GetEmptyBlockBytes();
+        }
+    }
+    return empty;
+}
+
+// Releases spare empty blocks across texture pools (largest empty pool first)
+// until total empty block bytes is at or below `max_bytes`, returning total bytes freed.
+extern "C" UINT64 larp_d3d12ma_keep_empty(Heaps* heaps, UINT64 max_bytes) {
+    if (!heaps) return 0;
+    UINT64 total_freed = 0;
+    UINT64 empty = larp_d3d12ma_empty_bytes(heaps);
+    while (empty > max_bytes) {
+        D3D12MA::Pool* best = nullptr;
+        UINT64 best_bytes = 0;
+        for (D3D12MA::Pool* pool : heaps->pools) {
+            if (!pool) continue;
+            const UINT64 b = pool->GetEmptyBlockBytes();
+            if (b > best_bytes) {
+                best_bytes = b;
+                best = pool;
+            }
+        }
+        if (heaps->pc_ready) {
+            for (D3D12MA::Pool* pool : heaps->pc_pools) {
+                if (!pool) continue;
+                const UINT64 b = pool->GetEmptyBlockBytes();
+                if (b > best_bytes) {
+                    best_bytes = b;
+                    best = pool;
+                }
+            }
+        }
+        if (!best || best_bytes == 0) break;
+        UINT64 freed = 0;
+        if (!best->ReleaseOneEmptyBlock(&freed)) break;
+        total_freed += freed;
+        empty = (freed < empty) ? (empty - freed) : 0;
+    }
+    return total_freed;
+}
+
 // L0 ASIDE bytes (`pc_pools[0..2]` + `aside_committed`), strictly isolated from card stats.
 extern "C" void larp_d3d12ma_aside_bytes(Heaps* heaps, UINT64* all, UINT64* taken) {
     *all = 0;

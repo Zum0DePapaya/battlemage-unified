@@ -289,6 +289,19 @@ pub(crate) fn trim_uploads(finished: u64, now: u64) {
     }
 }
 
+pub(crate) fn trim_uploads_aggressive(finished: u64, now: u64) {
+    let released = match FEED.try_lock() {
+        Ok(mut feed) => feed.staging.trim_aggressive(finished, now),
+        Err(_) => return,
+    };
+    if !released.is_empty() {
+        tracing::debug!(
+            arenas = released.len(),
+            "fed graphics heap: released idle upload arenas under commit pressure"
+        );
+    }
+}
+
 /// The heap's title range `[start, end)` once its card buffer is made (0, 0
 /// before): asked with no lock. Set once, under the feed's lock.
 static RANGE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];

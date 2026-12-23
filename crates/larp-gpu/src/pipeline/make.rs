@@ -857,6 +857,8 @@ const DRAWN_LOW_COMMIT_HEADROOM_BYTES: u64 = 4 << 30;
 const DRAWN_RESUME_COMMIT_HEADROOM_BYTES: u64 = 6 << 30;
 const DRAWN_COMMIT_CHECK_STRIDE: u64 = 64;
 const COMMIT_SAMPLE_INTERVAL: Duration = Duration::from_secs(30);
+/// Off-thread polling cadence for `crate::commit_pressure` (every 5 seconds).
+const PRESSURE_SAMPLE_INTERVAL: Duration = Duration::from_secs(5);
 
 static GUARDED_BUILDS: AtomicU64 = AtomicU64::new(0);
 static DRAWN_COMMIT_LOW: AtomicBool = AtomicBool::new(false);
@@ -1082,6 +1084,7 @@ struct SystemCommit {
 
 /// One page file: its size now, the most Windows may grow it to, and the
 /// free space on its volume (all bytes).
+#[cfg(test)]
 #[derive(Clone, Copy, Debug)]
 struct PageFile {
     size: u64,
@@ -1092,6 +1095,7 @@ struct PageFile {
 /// How much `files` can still grow: per file, its maximum less its size
 /// now, never more than its volume's free space (a volume shared by two
 /// files is counted once).
+#[cfg(test)]
 fn growth_of(files: &[(PageFile, char)]) -> u64 {
     let mut per_volume: Vec<(char, u64, u64)> = Vec::new();
     for &(f, volume) in files {
@@ -1108,6 +1112,7 @@ fn growth_of(files: &[(PageFile, char)]) -> u64 {
 
 /// The drive letter of a page file named as the system names it
 /// (`\??\C:\pagefile.sys`).
+#[cfg(test)]
 fn page_file_volume(name: &str) -> Option<char> {
     let path = name.strip_prefix("\\??\\").unwrap_or(name);
     let mut chars = path.chars();
@@ -1119,14 +1124,12 @@ fn page_file_volume(name: &str) -> Option<char> {
     }
 }
 
-/// [`SystemCommit::ceiling`], `limit` (read now) and [`page_file_growth`]
-/// added, read at most once every [`COMMIT_SAMPLE_INTERVAL`]: the guard is
-/// refreshed from pipeline workers every [`DRAWN_COMMIT_CHECK_STRIDE`]
-/// pipelines kept, and the page files' query with a free-space query per
-/// volume is not for every one of those. The sum, not the growth, is kept:
-/// a page file that grows after the reading moves commit from the growth
-/// to the limit, and a kept growth added to the fresh limit would count it
-/// twice.
+fn page_file_growth() -> u64 {
+    crate::commit_pressure::page_file_growth(crate::commit_pressure::PAGE_FILE_DRIVE_RESERVE)
+}
+
+/// [`SystemCommit::ceiling`], `limit` (read now) and usable pagefile growth
+/// added, read at most once every [`COMMIT_SAMPLE_INTERVAL`].
 fn commit_ceiling_cached(limit: u64) -> u64 {
     static LAST: Mutex<Option<(Instant, u64)>> = Mutex::new(None);
     cached(&LAST, Instant::now(), COMMIT_SAMPLE_INTERVAL, || {
@@ -1154,136 +1157,7 @@ fn cached<T: Copy>(
     }
 }
 
-/// How much the system's page files can still grow (`SystemPageFileInformationEx`:
-/// each file's size now and maximum, a system-managed one's included),
-/// capped by its volume's free space. 0 if it cannot be read: the reading
-/// without it, the safe side.
-fn page_file_growth() -> u64 {
-    #[repr(C)]
-    struct UnicodeString {
-        length: u16,
-        maximum_length: u16,
-        buffer: *const u16,
-    }
-    #[repr(C)]
-    struct PageFileInformationEx {
-        next_entry_offset: u32,
-        total_size: u32,
-        total_in_use: u32,
-        peak_usage: u32,
-        page_file_name: UnicodeString,
-        minimum_size: u32,
-        maximum_size: u32,
-    }
-    const SYSTEM_PAGE_FILE_INFORMATION_EX: u32 = 144;
-    #[link(name = "ntdll")]
-    unsafe extern "system" {
-        fn NtQuerySystemInformation(
-            class: u32,
-            info: *mut std::ffi::c_void,
-            length: u32,
-            returned: *mut u32,
-        ) -> i32;
-    }
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetDiskFreeSpaceExW(
-            root: *const u16,
-            free_to_caller: *mut u64,
-            total: *mut u64,
-            free: *mut u64,
-        ) -> i32;
-    }
-    use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
-    // SAFETY: a plain query into a local.
-    let page = unsafe {
-        let mut info: SYSTEM_INFO = std::mem::zeroed();
-        GetSystemInfo(&mut info);
-        u64::from(info.dwPageSize)
-    };
-    /// `STATUS_INFO_LENGTH_MISMATCH`: the buffer is too small for the list.
-    const LENGTH_MISMATCH: i32 = 0xC000_0004_u32 as i32;
-    // u64s keep the entries (pointers inside) aligned. 4 KiB holds about a
-    // hundred files; a longer list is asked for again in a buffer its size.
-    let mut buffer = vec![0u64; 512];
-    let mut returned = 0u32;
-    let mut status = 0;
-    for _ in 0..3 {
-        // SAFETY: the buffer and its byte length describe writable memory.
-        status = unsafe {
-            NtQuerySystemInformation(
-                SYSTEM_PAGE_FILE_INFORMATION_EX,
-                buffer.as_mut_ptr().cast(),
-                (buffer.len() * 8) as u32,
-                &mut returned,
-            )
-        };
-        if status != LENGTH_MISMATCH {
-            break;
-        }
-        let wanted = (returned as usize).div_ceil(8).max(buffer.len() * 2);
-        buffer = vec![0u64; wanted];
-    }
-    if status < 0 || returned == 0 || page == 0 {
-        tracing::debug!(
-            status = format_args!("{status:#x}"),
-            returned,
-            "pipelines: the page files' sizes are not read; the commit guard counts no growth"
-        );
-        return 0;
-    }
-    let bytes = (returned as usize).min(buffer.len() * 8);
-    let base = buffer.as_ptr().cast::<u8>();
-    let mut files = Vec::new();
-    let entries = entry_offsets(bytes, size_of::<PageFileInformationEx>(), |at| {
-        // SAFETY: inside the buffer: `entry_offsets` asks only where a whole
-        // entry fits; its first field, 8-aligned.
-        unsafe { base.add(at).cast::<u32>().read() }
-    });
-    for at in entries {
-        // SAFETY: an entry the system wrote inside the buffer, 8-aligned.
-        let entry = unsafe { &*base.add(at).cast::<PageFileInformationEx>() };
-        // SAFETY: the name the system points the entry at, `length` bytes.
-        let name = unsafe {
-            String::from_utf16_lossy(std::slice::from_raw_parts(
-                entry.page_file_name.buffer,
-                usize::from(entry.page_file_name.length) / 2,
-            ))
-        };
-        if let Some(volume) = page_file_volume(&name) {
-            let root: Vec<u16> = format!("{volume}:\\").encode_utf16().chain([0]).collect();
-            let mut free = 0u64;
-            // SAFETY: a NUL-terminated root and a local to write.
-            let known = unsafe {
-                GetDiskFreeSpaceExW(
-                    root.as_ptr(),
-                    &mut free,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                )
-            } != 0;
-            let file = PageFile {
-                size: u64::from(entry.total_size) * page,
-                most: u64::from(entry.maximum_size) * page,
-                volume_free: if known { free } else { 0 },
-            };
-            files.push((file, volume));
-        } else if !UNNAMED_SAID.swap(true, Ordering::Relaxed) {
-            // The system names page files `\??\X:\...`; one named another
-            // way (a volume device path) has its growth not counted.
-            tracing::debug!(name = %name, "pipelines: a page file named without a drive letter; its growth is not counted");
-        }
-    }
-    growth_of(&files)
-}
-
-static UNNAMED_SAID: AtomicBool = AtomicBool::new(false);
-
-/// Where the entries of a list the system wrote lie: `bytes` long, entries
-/// of `entry` bytes, each giving (`next`, from its place) how far on the
-/// next one begins (0: the last). Only entries that fit whole are given;
-/// an offset that would not move past the entry (a loop or an overlap)
-/// ends the walk.
+#[cfg(test)]
 fn entry_offsets(bytes: usize, entry: usize, next: impl Fn(usize) -> u32) -> Vec<usize> {
     let mut out = Vec::new();
     let mut at = 0usize;
@@ -2638,31 +2512,51 @@ fn progress() {
         let mut empty_since: Option<Instant> = None;
         let mut shown: Option<(u64, u64, bool)> = None;
         let mut last_commit_sample = Instant::now();
+        let mut last_pressure_sample = Instant::now();
         let mut commit_warning_active = false;
         // All that was finished when one was last made, and when that was ([`HOLD_STUCK`]).
         let mut still = (FINISHED.load(Ordering::Relaxed), Instant::now());
         loop {
             std::thread::sleep(Duration::from_millis(250));
             let paused = DRAWN_COMMIT_LOW.load(Ordering::Relaxed);
-            if commit_sample_wanted(keep_graphics_pipelines(), keep_drawn_pipelines_enabled(), paused)
-                && last_commit_sample.elapsed() >= COMMIT_SAMPLE_INTERVAL
-            {
-                last_commit_sample = Instant::now();
-                let _one = GUARD_REFRESH.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(commit) = SystemCommit::sample() {
-                    if keep_graphics_pipelines() {
-                        let low = commit.headroom() < LOW_COMMIT_HEADROOM_BYTES;
-                        if low && !commit_warning_active {
-                            commit.report(LOW_COMMIT_HEADROOM_BYTES, "running");
+            let guard_due = commit_sample_wanted(keep_graphics_pipelines(), keep_drawn_pipelines_enabled(), paused)
+                && last_commit_sample.elapsed() >= COMMIT_SAMPLE_INTERVAL;
+            let pressure_due = crate::commit_pressure::enabled()
+                && last_pressure_sample.elapsed() >= PRESSURE_SAMPLE_INTERVAL;
+            if guard_due || pressure_due {
+                let commit = {
+                    let _one = guard_due.then(|| GUARD_REFRESH.lock().unwrap_or_else(|e| e.into_inner()));
+                    let commit = SystemCommit::sample();
+                    if guard_due {
+                        last_commit_sample = Instant::now();
+                        if let Some(commit) = &commit {
+                            if keep_graphics_pipelines() {
+                                let low = commit.headroom() < LOW_COMMIT_HEADROOM_BYTES;
+                                if low && !commit_warning_active {
+                                    commit.report(LOW_COMMIT_HEADROOM_BYTES, "running");
+                                }
+                                commit_warning_active = low;
+                            }
+                            // Every sample, not only a low one: a pause ends once
+                            // the headroom is back (#2446). A paused guard is
+                            // looked at whatever the settings: a quad mask variant's
+                            // worker pauses it with drawn-pipeline retention off.
+                            if keep_drawn_pipelines_enabled() || DRAWN_COMMIT_LOW.load(Ordering::Relaxed) {
+                                apply_drawn_commit_guard(commit);
+                            }
                         }
-                        commit_warning_active = low;
                     }
-                    // Every sample, not only a low one: a pause ends once
-                    // the headroom is back (#2446). A paused guard is
-                    // looked at whatever the settings: a quad mask variant's
-                    // worker pauses it with drawn-pipeline retention off.
-                    if keep_drawn_pipelines_enabled() || DRAWN_COMMIT_LOW.load(Ordering::Relaxed) {
-                        apply_drawn_commit_guard(&commit);
+                    commit
+                };
+                // `GUARD_REFRESH` is released: `commit_pressure::note` may shed caches.
+                if pressure_due {
+                    last_pressure_sample = Instant::now();
+                    if let Some(commit) = commit {
+                        crate::commit_pressure::note(crate::commit_pressure::Reading {
+                            used: commit.used,
+                            limit: commit.limit,
+                            ceiling: commit.ceiling,
+                        });
                     }
                 }
             }
