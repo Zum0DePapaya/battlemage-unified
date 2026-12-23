@@ -73,6 +73,13 @@ debug = "line-tables-only"
 # `larp-gpu`, and without this nothing is inlined over that line.
 lto = "thin"
 
+# Shipping release build: full Fat LTO + single codegen unit for maximum
+# cross-crate inlining while keeping `[profile.release]` fast for local dev.
+[profile.ship]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+
 # The development build: release code generation plus the `diagnostics`
 # feature (`cargo build --profile diag -p larp --features diagnostics`),
 # kept in its own folder so it does not evict the plain release build.

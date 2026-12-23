@@ -897,6 +897,7 @@ pub(crate) struct Plane {
 const _: () = assert!(std::mem::size_of::<Plane>() == 72);
 /// The colour space a plane in HDR10 has: PQ over BT.2020
 /// (`DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020`).
+#[cfg(test)]
 const HDR10_COLOUR_SPACE: u32 = 12;
 /// Submission tagged with the frame it belongs to `(count, lists, frame
 /// token, flags)`; frames are paced elsewhere, so it runs as a plain one.
@@ -1212,15 +1213,23 @@ pub(crate) fn presented() -> u64 {
 /// format (8 bits, so HDR10 never on) and the opaque scene would cover it.
 /// Otherwise (SDR, where the scene comes first, or a first plane in the
 /// HDR10 colour space) the first plane stays the base.
-fn base_plane(planes: &[Plane]) -> usize {
-    planes
+fn base_plane_for(planes: &[Plane], title_hdr_enabled: bool) -> usize {
+    let entries: Vec<_> = planes
         .iter()
-        .position(|plane| {
-            plane.colour_space == HDR10_COLOUR_SPACE
-                && plane.count > 0
-                && !plane.resources.is_null()
+        .enumerate()
+        .map(|(i, plane)| {
+            let valid = (plane.count > 0 && !plane.resources.is_null()).then_some(i);
+            (valid, plane.colour_space)
         })
-        .unwrap_or(0)
+        .collect();
+    crate::planes::classify_planes(&entries, title_hdr_enabled)
+        .world
+        .map_or(0, |(idx, _)| idx)
+}
+
+#[cfg(test)]
+fn base_plane(planes: &[Plane]) -> usize {
+    base_plane_for(planes, false)
 }
 
 /// Shows the planes' first resources in our window, the others laid over
@@ -1302,7 +1311,7 @@ extern "system" fn present(
     } else {
         &[]
     };
-    let base = base_plane(all);
+    let base = base_plane_for(all, crate::hdr::hdr_active());
     if base != 0 {
         static ONCE: AtomicBool = AtomicBool::new(false);
         if !ONCE.swap(true, Ordering::Relaxed) {

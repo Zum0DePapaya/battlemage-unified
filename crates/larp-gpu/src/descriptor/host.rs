@@ -583,12 +583,6 @@ impl HostHeap {
         tracing::debug!(count, sampler, "host descriptor heap: made");
         // SAFETY: a live shader-visible heap.
         let gpu = unsafe { heap.GetGPUDescriptorHandleForHeapStart().ptr };
-        GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner()).push((
-            gpu,
-            u64::from(size) * u64::from(step),
-            u64::from(step),
-            sampler,
-        ));
         let table = |what: &'static str| {
             (!sampler)
                 .then(|| {
@@ -683,10 +677,19 @@ impl HostHeap {
         // the title wrote in a way we do not know, or a table entry no
         // used-resource entry names) read a wild address. Start every view
         // and title sampler slot null, preserving the linear-clamp tail.
+        // A failed null-fill allocation (e.g. E_OUTOFMEMORY) must be retried
+        // like a failed visible heap; register GPU_RANGES only for complete heaps.
         let started = std::time::Instant::now();
         if let Err(e) = h.fill_null(kind, null_fill_count(sampler, count, size)) {
             tracing::warn!(error = %e, "host descriptor heap: its slots not made null");
+            return None;
         }
+        GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner()).push((
+            gpu,
+            u64::from(size) * u64::from(step),
+            u64::from(step),
+            sampler,
+        ));
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap: its slots made null");
         if !sampler {
             let shifts = h.shifts.as_ref().map(|s| s.1.clone());
@@ -750,7 +753,7 @@ impl HostHeap {
 
 /// Sampler slots in `count..size` already hold linear-clamp fallbacks.
 fn null_fill_count(sampler: bool, count: u32, size: u32) -> u32 {
-    if sampler { count } else { size }
+    if sampler { count.min(size) } else { size }
 }
 
 fn null_fill_block_size(total: u32) -> u32 {
@@ -4916,11 +4919,13 @@ mod tests {
         let title = null_fill_count(true, 128, 2048);
         assert_eq!(title, 128);
         assert_eq!(null_fill_block_size(title), 128);
+        assert_eq!(null_fill_count(true, 2048 + 10, 2048), 2048);
         let empty = null_fill_count(true, 0, 2048);
         assert_eq!(empty, 0);
         assert_eq!(null_fill_block_size(empty), 0);
 
         assert_eq!(null_fill_count(false, 0, 2048), 2048);
+        assert_eq!(null_fill_count(false, 2048 + 10, 2048), 2048);
         let views = null_fill_count(false, 128, 131_072);
         assert_eq!(views, 131_072);
         assert_eq!(null_fill_block_size(views), 1 << 16);

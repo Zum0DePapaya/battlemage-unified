@@ -220,6 +220,51 @@ fn host_blend_for(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY, int
     host
 }
 
+/// The cable mesh program (`MSNC_VS_Cable`) and its dithered cross-fade pixel
+/// program: AMD's Windows driver hangs RDNA 3 cards in this pipeline's draws
+/// when conservative rasterization is enabled (#772).
+const CABLE_MESH: &str = "38ad582f523fd7cf";
+const CABLE_PIXEL: &str = "d42a2d8a9d2c954a";
+
+/// Whether `(vendor, device_id, on_wine)` is a native Windows AMD RDNA 3 GPU
+/// (Navi 31 `0x7440..=0x745f`, Navi 32 `0x7460..=0x747f`, Navi 33 `0x7480..=0x749f`).
+fn is_windows_rdna3(vendor: u32, device_id: u32, on_wine: bool) -> bool {
+    !on_wine && vendor == 0x1002 && (0x7440..=0x749f).contains(&device_id)
+}
+
+/// Whether a mesh pipeline drops conservative rasterization to avoid the
+/// Windows RDNA 3 cable-mesh hang (#772): strictly Windows RDNA 3 + cable mesh
+/// `38ad582f523fd7cf` + pixel `d42a2d8a9d2c954a`. Zero impact on Intel, NVIDIA,
+/// Wine/Proton, other AMD generations, or other shaders.
+fn leave_out_mesh_conservative_raster(
+    vendor: u32,
+    device_id: u32,
+    on_wine: bool,
+    mesh_hash: &str,
+    pixel_hash: Option<&str>,
+) -> bool {
+    is_windows_rdna3(vendor, device_id, on_wine)
+        && mesh_hash.eq_ignore_ascii_case(CABLE_MESH)
+        && pixel_hash.is_some_and(|ps| ps.eq_ignore_ascii_case(CABLE_PIXEL))
+}
+
+/// The rasterizer state of a mesh pipeline and the state text its blob is named by: with
+/// `leave_out`, conservative rasterization off where `raster` has it on, and the text saying
+/// so, so that the two pipelines never share a blob. Everything else, and a pipeline that does
+/// not ask for it, keeps both as they are.
+fn mesh_raster(
+    mut raster: D3D12_RASTERIZER_DESC,
+    mut state: String,
+    leave_out: bool,
+) -> (D3D12_RASTERIZER_DESC, String, bool) {
+    let changed = leave_out && raster.ConservativeRaster == D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON;
+    if changed {
+        raster.ConservativeRaster = D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF;
+        state.push_str(" conservative off");
+    }
+    (raster, state, changed)
+}
+
 impl GraphicsState {
     /// Whether a draw can set the quad sample mask with this pipeline (the
     /// title's dithered fade-in, `super::quad_pipeline`): depth-tested,
@@ -1250,6 +1295,23 @@ impl HostPipeline {
         let sample_mask = if quad { u32::MAX } else { g.sample_mask };
         let state = if quad { format!("{} quad mask", g.describe()) } else { g.describe() };
         if mesh.is_some() {
+            let leave_out = stages.first().is_some_and(|&(ms, _, _)| {
+                let ps_hash = stages.get(1).map(|&(ps, _, _)| ps.hash.as_str());
+                leave_out_mesh_conservative_raster(
+                    crate::host::host_vendor(),
+                    crate::host::host_device_id(),
+                    crate::host::on_wine(),
+                    &ms.hash,
+                    ps_hash,
+                )
+            });
+            let (raster, state, changed) = mesh_raster(g.rasterizer, state, leave_out);
+            if changed {
+                tracing::info!(
+                    ?shaders,
+                    "host mesh pipeline: made without conservative rasterization on Windows RDNA 3 (#772)"
+                );
+            }
             let bc = |bytes: &[u8]| D3D12_SHADER_BYTECODE {
                 pShaderBytecode: bytes.as_ptr().cast(),
                 BytecodeLength: bytes.len(),
@@ -1291,6 +1353,7 @@ impl HostPipeline {
                 mesh_code,
                 pixel_code,
                 g,
+                raster,
                 sample_mask,
                 depth_bounds,
                 &name,
@@ -1802,13 +1865,15 @@ mod depth_only_ps_tests {
 /// The stream names a triangle topology, which D3D12 does not need for a
 /// mesh shader but the debug layer wants to agree with the shader (1323).
 /// The translation makes triangle mesh shaders only (`mesh_prologue`
-/// refuses others).
+/// refuses others). `raster` stands for the state's own ([`mesh_raster`]).
+#[allow(clippy::too_many_arguments)]
 fn mesh_pipeline(
     device: &ID3D12Device,
     root: &ID3D12RootSignature,
     ms: D3D12_SHADER_BYTECODE,
     ps: D3D12_SHADER_BYTECODE,
     g: &GraphicsState,
+    raster: D3D12_RASTERIZER_DESC,
     sample_mask: u32,
     depth_bounds: bool,
     name: &str,
@@ -1836,7 +1901,7 @@ fn mesh_pipeline(
             ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps),
             blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, host_blend(&g.blend, &g.targets)),
             mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, sample_mask),
-            raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.rasterizer),
+            raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, raster),
             depth,
             targets: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, g.targets),
             dsv: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, g.depth_format),
@@ -1855,7 +1920,7 @@ fn mesh_pipeline(
             ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps),
             blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, host_blend(&g.blend, &g.targets)),
             mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, sample_mask),
-            raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.rasterizer),
+            raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, raster),
             depth: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, g.depth1()),
             targets: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, g.targets),
             dsv: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, g.depth_format),
@@ -2318,6 +2383,76 @@ mod host_blend_tests {
             && t.DestBlendAlpha == D3D12_BLEND_ONE
             && t.BlendOpAlpha == D3D12_BLEND_OP_ADD
             && t.RenderTargetWriteMask == ALL
+    }
+
+    /// #772: Windows RDNA 3 disables conservative rasterization ONLY on the
+    /// cable mesh (`38ad582f523fd7cf`) + pixel (`d42a2d8a9d2c954a`) pair.
+    #[test]
+    fn rdna3_cable_mesh_conservative_raster_predicate_is_strictly_gated() {
+        const CABLE_MS: &str = "38ad582f523fd7cf";
+        const CABLE_PS: &str = "d42a2d8a9d2c954a";
+        const OTHER_MS: &str = "8f690b0f5dbbce02";
+        const OTHER_PS: &str = "1111111111111111";
+
+        for id in [0x7440, 0x744c, 0x747e, 0x7480, 0x749f] {
+            assert!(
+                leave_out_mesh_conservative_raster(0x1002, id, false, CABLE_MS, Some(CABLE_PS)),
+                "Windows RDNA3 {id:#x} + target hashes"
+            );
+            assert!(
+                !leave_out_mesh_conservative_raster(0x1002, id, true, CABLE_MS, Some(CABLE_PS)),
+                "Wine RDNA3 {id:#x} stays unchanged"
+            );
+        }
+        // Non-target hashes on Windows RDNA3 stay unchanged.
+        assert!(!leave_out_mesh_conservative_raster(0x1002, 0x744c, false, OTHER_MS, Some(CABLE_PS)));
+        assert!(!leave_out_mesh_conservative_raster(0x1002, 0x744c, false, CABLE_MS, Some(OTHER_PS)));
+        assert!(!leave_out_mesh_conservative_raster(0x1002, 0x744c, false, CABLE_MS, None));
+        // Non-RDNA3 AMD (RDNA2, RDNA4, integrated RDNA3), Intel B580, and NVIDIA stay unchanged.
+        for (vendor, id) in [
+            (0x1002, 0x73bf), // RDNA2
+            (0x1002, 0x7422), // RDNA2
+            (0x1002, 0x7550), // RDNA4
+            (0x1002, 0x15bf), // integrated RDNA3
+            (0x8086, 0xe20b), // Intel Arc B580
+            (0x8086, 0x56a0), // Intel Arc Alchemist
+            (0x10de, 0x2d05), // NVIDIA RTX 5060
+            (0x10de, 0x744c), // NVIDIA with colliding id
+        ] {
+            assert!(
+                !leave_out_mesh_conservative_raster(vendor, id, false, CABLE_MS, Some(CABLE_PS)),
+                "{vendor:#06x}:{id:#06x} must stay unchanged"
+            );
+        }
+
+        // Verify mesh_raster toggles ConservativeRaster and separates the PSO blob key.
+        let mut g = GraphicsState::default();
+        g.rasterizer.ConservativeRaster = D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON;
+        g.rasterizer.DepthBias = 7;
+        g.rasterizer.CullMode = D3D12_CULL_MODE_NONE;
+        let asked = g.describe();
+        let blob_key = |state: &str| {
+            super::super::blobs::name("mesh triangles", b"root", &[b"ms", b"ps"], state)
+        };
+
+        let (kept, state, changed) = mesh_raster(g.rasterizer, asked.clone(), false);
+        assert_eq!(kept.ConservativeRaster, D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON);
+        assert_eq!((state, changed), (asked.clone(), false));
+
+        let (off, state, changed) = mesh_raster(g.rasterizer, asked.clone(), true);
+        assert!(changed);
+        assert_eq!(off.ConservativeRaster, D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF);
+        assert_ne!(blob_key(&state), blob_key(&asked));
+        let restored = D3D12_RASTERIZER_DESC {
+            ConservativeRaster: D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON,
+            ..off
+        };
+        assert_eq!(restored, g.rasterizer);
+
+        g.rasterizer.ConservativeRaster = D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF;
+        let plain = g.describe();
+        let (same, state, changed) = mesh_raster(g.rasterizer, plain.clone(), true);
+        assert_eq!((same, state, changed), (g.rasterizer, plain, false));
     }
 
     /// #3990's case: one description per target, the first masked.
