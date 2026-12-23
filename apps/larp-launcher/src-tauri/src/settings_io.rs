@@ -31,44 +31,108 @@ pub fn decode_ini_bytes(bytes: &[u8]) -> String {
 
 /// Checks whether ANY `larp.exe` process is running (either our tracked child or an external instance).
 pub fn is_any_larp_running(tracked_running: bool) -> bool {
+    is_any_larp_running_excluding(tracked_running, &[])
+}
+
+/// Checks whether ANY `larp.exe` process is running, ignoring ephemeral launcher helper PIDs
+/// (such as short-lived read-only `larp.exe recommend` probes).
+pub fn is_any_larp_running_excluding(tracked_running: bool, ignored_pids: &[u32]) -> bool {
     if tracked_running {
         return true;
     }
-    detect_external_larp_process()
+    detect_external_larp_process_excluding(ignored_pids)
+}
+
+pub fn detect_external_larp_process() -> bool {
+    detect_external_larp_process_excluding(&[])
 }
 
 #[cfg(windows)]
-pub fn detect_external_larp_process() -> bool {
+fn is_process_still_alive(pid: u32, cnt_threads: u32) -> bool {
     use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    // A terminated zombie process awaiting handle closure reports 0 live threads.
+    if cnt_threads == 0 {
+        return false;
+    }
+    const STILL_ACTIVE_CODE: u32 = 259;
+    match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
+        Ok(handle) => {
+            let mut code: u32 = 0;
+            let alive = unsafe { GetExitCodeProcess(handle, &mut code) }
+                .map_or(true, |()| code == STILL_ACTIVE_CODE);
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
+            alive
+        }
+        // Cannot open (e.g. elevated process), but Toolhelp confirmed >0 live threads.
+        Err(_) => true,
+    }
+}
+
+#[cfg(windows)]
+pub fn detect_external_larp_process_excluding(ignored_pids: &[u32]) -> bool {
+    use windows::Win32::Foundation::{CloseHandle, ERROR_BAD_LENGTH, ERROR_NO_MORE_FILES};
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
         TH32CS_SNAPPROCESS,
     };
 
-    let Ok(snap) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
-        return true;
+    // Retry snapshot briefly on transient ERROR_BAD_LENGTH as recommended by Win32 docs.
+    let mut snap = None;
+    for _ in 0..3 {
+        match unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) } {
+            Ok(h) => {
+                snap = Some(h);
+                break;
+            }
+            Err(e) if e.code() == ERROR_BAD_LENGTH.to_hresult() => {
+                std::thread::yield_now();
+            }
+            Err(_) => return false,
+        }
+    }
+    let Some(snap) = snap else {
+        return false;
     };
+
     let mut entry = PROCESSENTRY32W {
         dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
         ..Default::default()
     };
-    let mut found = true;
-    if unsafe { Process32FirstW(snap, &mut entry) }.is_ok() {
-        loop {
+    let mut found = false;
+    match unsafe { Process32FirstW(snap, &mut entry) } {
+        Ok(()) => loop {
             let end = entry
                 .szExeFile
                 .iter()
                 .position(|&c| c == 0)
                 .unwrap_or(entry.szExeFile.len());
             let name = String::from_utf16_lossy(&entry.szExeFile[..end]);
-            if name.eq_ignore_ascii_case("larp.exe") {
+            if name.eq_ignore_ascii_case("larp.exe")
+                && !ignored_pids.contains(&entry.th32ProcessID)
+                && is_process_still_alive(entry.th32ProcessID, entry.cntThreads)
+            {
                 found = true;
                 break;
             }
             if let Err(e) = unsafe { Process32NextW(snap, &mut entry) } {
-                found = e.code() != windows::Win32::Foundation::ERROR_NO_MORE_FILES.to_hresult();
+                if e.code() != ERROR_NO_MORE_FILES.to_hresult() {
+                    // Unexpected enumeration error: fail open rather than permanently locking settings.
+                    found = false;
+                }
                 break;
             }
+        },
+        Err(e) if e.code() == ERROR_NO_MORE_FILES.to_hresult() => {
+            found = false;
+        }
+        Err(_) => {
+            found = false;
         }
     }
     unsafe {
@@ -78,7 +142,7 @@ pub fn detect_external_larp_process() -> bool {
 }
 
 #[cfg(not(windows))]
-pub fn detect_external_larp_process() -> bool {
+pub fn detect_external_larp_process_excluding(_ignored_pids: &[u32]) -> bool {
     false
 }
 

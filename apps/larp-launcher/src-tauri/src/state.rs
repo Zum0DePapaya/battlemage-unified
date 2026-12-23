@@ -1,6 +1,7 @@
 //! Persistent launcher state under `%LOCALAPPDATA%\larp-launcher\state.json`
 //! with same-directory atomic writes (`tmp` + `sync_all` + atomic replace).
 
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -106,6 +107,143 @@ pub struct LaunchPrefs {
     pub lite_rt: Option<bool>,
     #[serde(default)]
     pub dispatch_overlap: Option<String>,
+    #[serde(default)]
+    pub custom_env: BTreeMap<String, String>,
+}
+
+/// Launcher-managed path env vars that custom launch options may never hijack.
+pub const CUSTOM_ENV_PATH_DENYLIST: &[&str] = &[
+    "LARP_GAME_DIR",
+    "LARP_DATA_DIR",
+    "LARP_CACHE_DIR",
+    "LARP_SHADER_REPLACE",
+    "LARP_XESS_PATH",
+    "LARP_FSR_PATH",
+    "LARP_DLSS_PATH",
+    "LARP_STREAMLINE_DIR",
+];
+
+/// Proven-bad Intel Arc / B580 trap env vars that are unconditionally blocked.
+pub const CUSTOM_ENV_TRAP_DENYLIST: &[&str] = &[
+    "LARP_UAV_ORDER",
+    "LARP_BARRIER_NARROW",
+    "LARP_OPT_BUFFER_BARRIERS",
+    "LARP_FAST_LEGACY_MUL",
+];
+
+/// Checks whether a custom env variable name matches `^LARP_[A-Z0-9_]+$`.
+pub fn is_valid_custom_env_key(key: &str) -> bool {
+    let Some(suffix) = key.strip_prefix("LARP_") else {
+        return false;
+    };
+    !suffix.is_empty()
+        && suffix
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+}
+
+/// Validates a single custom `LARP_*` environment variable entry.
+/// Rejects malformed names, empty/control-char values, path hijacks, and proven-bad traps.
+pub fn validate_custom_env_entry(key: &str, value: &str) -> Result<(String, String), String> {
+    let k = key.trim();
+    if k.contains('\0') || k.contains('\r') || k.contains('\n') {
+        return Err("Custom env key cannot contain NUL or newline characters.".to_owned());
+    }
+    if !is_valid_custom_env_key(k) {
+        return Err(format!(
+            "Invalid env var '{k}': must match ^LARP_[A-Z0-9_]+$ (uppercase ASCII letters, digits, underscores)."
+        ));
+    }
+    if value.contains('\0') || value.contains('\r') || value.contains('\n') {
+        return Err(format!(
+            "Invalid value for {k}: NUL, CR, and LF characters are not allowed."
+        ));
+    }
+    let v = value.trim();
+    if v.is_empty() {
+        return Err(format!("Invalid value for {k}: value cannot be empty."));
+    }
+    if CUSTOM_ENV_PATH_DENYLIST.contains(&k) {
+        return Err(format!(
+            "{k} is managed by the launcher and cannot be overridden in Custom Launch Options."
+        ));
+    }
+    if CUSTOM_ENV_TRAP_DENYLIST.contains(&k) {
+        return Err(format!(
+            "{k} is blocked because it causes proven stability or rendering regressions."
+        ));
+    }
+    let lower_v = v.to_ascii_lowercase();
+    if k == "LARP_RT"
+        && matches!(
+            lower_v.as_str(),
+            "0" | "off" | "false" | "no" | "none" | "disabled"
+        )
+    {
+        return Err(
+            "LARP_RT=off/0/false is blocked (proven stability trap). Use the Lite RT toggle (LARP_RT=gi) instead."
+                .to_owned(),
+        );
+    }
+    if k == "LARP_NO_LIVE_QUADS" && lower_v == "all" {
+        return Err(
+            "LARP_NO_LIVE_QUADS=all is blocked because it causes proven Wave32/Xe2 rendering regressions."
+                .to_owned(),
+        );
+    }
+    Ok((k.to_owned(), v.to_owned()))
+}
+
+/// Validates a map of custom `LARP_*` env vars, returning the normalized map or the first error.
+pub fn validate_custom_env_map(
+    raw: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, String>, String> {
+    let mut out = BTreeMap::new();
+    for (k, v) in raw {
+        let (nk, nv) = validate_custom_env_entry(k, v)?;
+        out.insert(nk, nv);
+    }
+    Ok(out)
+}
+
+/// Parses newline-delimited `KEY=VALUE` lines (ignoring blank lines and `#`/`;` comments)
+/// and validates every entry against the allow-regex and hard denylist.
+pub fn parse_custom_env_lines(input: &str) -> Result<BTreeMap<String, String>, String> {
+    let mut out = BTreeMap::new();
+    for (idx, raw_line) in input.lines().enumerate() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            return Err(format!(
+                "Line {}: expected KEY=VALUE format (e.g. LARP_SDL=0).",
+                idx + 1
+            ));
+        };
+        let (nk, nv) = validate_custom_env_entry(k, v)?;
+        out.insert(nk, nv);
+    }
+    Ok(out)
+}
+
+/// Returns only valid/allowed entries from a persisted `custom_env` map (defense-in-depth at launch
+/// time if `state.json` was hand-edited on disk).
+pub fn filter_valid_custom_env(raw: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for (k, v) in raw {
+        if let Ok((nk, nv)) = validate_custom_env_entry(k, v) {
+            out.insert(nk, nv);
+        }
+    }
+    out
+}
+
+/// Returns a privacy-sanitized copy of `env` safe for `incident.json` and `effective-env.txt`.
+pub fn sanitize_custom_env(env: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    env.iter()
+        .map(|(k, v)| (k.clone(), crate::doctor::sanitize_privacy(v)))
+        .collect()
 }
 
 /// Normalizes a user-supplied `dispatch_overlap` preference into `"off"`, `"skinning"`, or `"all"`.
@@ -483,6 +621,7 @@ mod tests {
             card_budget_override: Some(4096),
             lite_rt: None,
             dispatch_overlap: None,
+            custom_env: BTreeMap::new(),
         };
 
         assert!(!prefs.clear_overrides_for_keys(&["resolution", "upscaler"]));
@@ -510,6 +649,7 @@ mod tests {
             card_budget_override: Some(8192),
             lite_rt: None,
             dispatch_overlap: None,
+            custom_env: BTreeMap::new(),
         };
         assert!(budgets.clear_budget_overrides());
         assert_eq!(budgets.stream_budget_override, None);
@@ -648,5 +788,84 @@ mod tests {
             assert_eq!(effective_dispatch_overlap(Some("skinning"), vendor_id), "off");
             assert_eq!(effective_dispatch_overlap(Some("all"), vendor_id), "off");
         }
+    }
+
+    #[test]
+    fn custom_env_parser_validator_denylist_and_redaction() {
+        // Valid entries accepted (including LARP_LIST_CUT for tester A/B like 512 on Alchemist).
+        let parsed = parse_custom_env_lines(
+            "# comment\n; comment\nLARP_SDL=0\nLARP_CONTROLS=mnk\nLARP_LIST_CUT=512\nLARP_RT=gi\n",
+        )
+        .expect("valid custom env lines must parse");
+        assert_eq!(parsed.get("LARP_SDL").map(String::as_str), Some("0"));
+        assert_eq!(parsed.get("LARP_CONTROLS").map(String::as_str), Some("mnk"));
+        assert_eq!(parsed.get("LARP_LIST_CUT").map(String::as_str), Some("512"));
+        assert_eq!(parsed.get("LARP_RT").map(String::as_str), Some("gi"));
+
+        // Invalid names / empty / control chars rejected.
+        for (k, v) in [
+            ("PATH", "C:\\evil"),
+            ("larp_sdl", "0"),
+            ("LARP_", "1"),
+            ("LARP_BAD-KEY", "1"),
+            ("LARP_EMPTY", "   "),
+            ("LARP_NUL", "a\0b"),
+            ("LARP_CR", "a\rb"),
+            ("LARP_LF", "a\nb"),
+        ] {
+            assert!(
+                validate_custom_env_entry(k, v).is_err(),
+                "expected ({k:?}, {v:?}) to be rejected"
+            );
+        }
+
+        // All path hijacks rejected.
+        for key in CUSTOM_ENV_PATH_DENYLIST {
+            assert!(
+                validate_custom_env_entry(key, r"C:\hijack").is_err(),
+                "path hijack {key} must be rejected"
+            );
+        }
+
+        // All proven-bad traps rejected.
+        for (k, v) in [
+            ("LARP_RT", "0"),
+            ("LARP_RT", "off"),
+            ("LARP_RT", "FALSE"),
+            ("LARP_UAV_ORDER", "1"),
+            ("LARP_BARRIER_NARROW", "1"),
+            ("LARP_OPT_BUFFER_BARRIERS", "1"),
+            ("LARP_NO_LIVE_QUADS", "all"),
+            ("LARP_NO_LIVE_QUADS", "ALL"),
+            ("LARP_FAST_LEGACY_MUL", "1"),
+        ] {
+            assert!(
+                validate_custom_env_entry(k, v).is_err(),
+                "proven-bad trap {k}={v} must be rejected"
+            );
+        }
+
+        // Non-"all" LARP_NO_LIVE_QUADS is not blocked by the "all" rule.
+        assert!(validate_custom_env_entry("LARP_NO_LIVE_QUADS", "none").is_ok());
+
+        // Defense-in-depth filter drops tampered entries while keeping valid ones.
+        let mut tampered = BTreeMap::new();
+        tampered.insert("LARP_SDL".into(), "0".into());
+        tampered.insert("LARP_UAV_ORDER".into(), "1".into());
+        tampered.insert("LARP_GAME_DIR".into(), r"C:\evil".into());
+        let filtered = filter_valid_custom_env(&tampered);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered.get("LARP_SDL").map(String::as_str), Some("0"));
+
+        // Privacy sanitization redacts Windows user profile paths.
+        let mut raw_priv = BTreeMap::new();
+        raw_priv.insert(
+            "LARP_TEST_NOTE".into(),
+            r"C:\Users\PrivateUser\capture.log".into(),
+        );
+        let sanitized = sanitize_custom_env(&raw_priv);
+        let val = sanitized.get("LARP_TEST_NOTE").unwrap();
+        assert!(!val.contains("PrivateUser"), "username leaked: {val}");
+        assert!(val.contains("<REDACTED>"), "expected redaction marker: {val}");
     }
 }

@@ -1080,12 +1080,167 @@ fn run_elevated_exe(file: &str, params: &str, dir: Option<&str>) -> ElevatedOutc
     ElevatedOutcome::Completed(exit_code)
 }
 
+/// Maps well-known Windows power scheme GUIDs to canonical English fallback names
+/// when `PowerReadFriendlyName` is unavailable or returns empty.
+pub fn canonical_power_plan_name(guid: &str) -> Option<&'static str> {
+    match guid.trim().to_ascii_lowercase().as_str() {
+        "381b4222-f694-41f0-9685-ff5bb260df2e" => Some("Balanced"),
+        "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c" => Some("High Performance"),
+        "a1841308-3541-4fab-bc81-f71556f20b4a" => Some("Power Saver"),
+        "e9a42b02-d5df-448d-aa00-03f14749eb61" => Some("Ultimate Performance"),
+        _ => None,
+    }
+}
+
+/// Decodes a NUL-terminated UTF-16LE byte slice (as returned by `PowerReadFriendlyName`).
+pub fn decode_utf16le_z(bytes: &[u8]) -> String {
+    let units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .take_while(|&u| u != 0)
+        .collect();
+    String::from_utf16_lossy(&units).trim().to_owned()
+}
+
+/// Resolves the display name for a power scheme from an optional UTF-16LE friendly name
+/// and its canonical GUID string.
+pub fn resolve_power_plan_name(friendly_utf16: Option<&[u8]>, guid: Option<&str>) -> String {
+    if let Some(raw) = friendly_utf16 {
+        let decoded = decode_utf16le_z(raw);
+        if !decoded.is_empty() {
+            return decoded;
+        }
+    }
+    if let Some(g) = guid {
+        if let Some(canonical) = canonical_power_plan_name(g) {
+            return canonical.to_owned();
+        }
+        return "Custom Power Plan".to_owned();
+    }
+    "Unknown".to_owned()
+}
+
+#[cfg(windows)]
+fn format_win32_guid_lower(g: &windows::core::GUID) -> String {
+    format!(
+        "{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        g.data1,
+        g.data2,
+        g.data3,
+        g.data4[0],
+        g.data4[1],
+        g.data4[2],
+        g.data4[3],
+        g.data4[4],
+        g.data4[5],
+        g.data4[6],
+        g.data4[7],
+    )
+}
+
+/// Queries the active Windows power plan via Win32 `PowerGetActiveScheme` + `PowerReadFriendlyName`
+/// (`powrprof.dll`), decoding UTF-16LE directly (no `powercfg` subprocess or OEM codepage mojibake)
+/// with canonical GUID fallback.
+#[cfg(windows)]
 pub fn query_power_plan() -> (String, Option<String>) {
-    let Ok(output) = hidden_command("powercfg").arg("/getactivescheme").output() else {
+    use windows::Win32::Foundation::{ERROR_MORE_DATA, ERROR_SUCCESS, HLOCAL, LocalFree};
+    use windows::Win32::System::Power::{PowerGetActiveScheme, PowerReadFriendlyName};
+    use windows::core::GUID;
+
+    let mut scheme_ptr: *mut GUID = std::ptr::null_mut();
+    let err = unsafe { PowerGetActiveScheme(None, &mut scheme_ptr) };
+    if err != ERROR_SUCCESS || scheme_ptr.is_null() {
         return ("Unknown".to_owned(), None);
+    }
+    let guid = unsafe { *scheme_ptr };
+    unsafe {
+        let _ = LocalFree(Some(HLOCAL(scheme_ptr.cast())));
+    }
+
+    let guid_str = format_win32_guid_lower(&guid);
+    let mut size: u32 = 0;
+    let probe = unsafe { PowerReadFriendlyName(None, Some(&guid), None, None, None, &mut size) };
+    let friendly_bytes = if (probe == ERROR_SUCCESS || probe == ERROR_MORE_DATA)
+        && size >= 2
+        && size <= 4096
+    {
+        let mut buf = vec![0u8; size as usize];
+        let mut out_size = size;
+        let read_err = unsafe {
+            PowerReadFriendlyName(
+                None,
+                Some(&guid),
+                None,
+                None,
+                Some(buf.as_mut_ptr()),
+                &mut out_size,
+            )
+        };
+        if read_err == ERROR_SUCCESS {
+            buf.truncate((out_size as usize).min(buf.len()));
+            Some(buf)
+        } else {
+            None
+        }
+    } else {
+        None
     };
-    let text = String::from_utf8_lossy(&output.stdout);
-    parse_powercfg_output(&text)
+
+    let name = resolve_power_plan_name(friendly_bytes.as_deref(), Some(&guid_str));
+    (name, Some(guid_str))
+}
+
+#[cfg(not(windows))]
+pub fn query_power_plan() -> (String, Option<String>) {
+    ("Unknown".to_owned(), None)
+}
+
+/// Strictly advisory commit-limit and pagefile check. Warns clearly when commit limit is
+/// `< 32 GB` or configured pagefile (`commit_limit - total_ram`) is `< 16 GB` to prevent
+/// `#20560` OOM crashes. NEVER mutates Windows registry (`action: None`).
+pub fn commit_limit_pagefile_check(total_ram_mb: u64, commit_limit_mb: u64) -> DoctorCheck {
+    const MIN_COMMIT_MB: u64 = 32 * 1024;
+    const MIN_PAGEFILE_MB: u64 = 16 * 1024;
+    const INSTRUCTIONS: &str = "Open Windows System Properties -> Advanced -> Performance Settings -> Advanced -> Virtual memory -> Change, and set a system-managed or at least 16 GB pagefile (32 GB+ total commit limit).";
+
+    let commit_gb = commit_limit_mb / 1024;
+    let ram_gb = total_ram_mb / 1024;
+    let pagefile_mb = commit_limit_mb.saturating_sub(total_ram_mb);
+    let pagefile_gb = pagefile_mb / 1024;
+
+    let (severity, detail) = if commit_limit_mb == 0 {
+        (
+            DoctorSeverity::Warn,
+            "Could not query Windows virtual memory commit limit.".to_owned(),
+        )
+    } else if commit_limit_mb < MIN_COMMIT_MB {
+        (
+            DoctorSeverity::Problem,
+            format!(
+                "Total commit limit is {commit_gb} GB (< 32 GB recommended; RAM {ram_gb} GB, pagefile ~{pagefile_gb} GB). Low virtual memory causes out-of-memory crashes. {INSTRUCTIONS}"
+            ),
+        )
+    } else if total_ram_mb > 0 && pagefile_mb < MIN_PAGEFILE_MB {
+        (
+            DoctorSeverity::Warn,
+            format!(
+                "Windows pagefile is ~{pagefile_gb} GB (< 16 GB recommended; RAM {ram_gb} GB, commit limit {commit_gb} GB). Increase pagefile size to prevent out-of-memory crashes during shader/streaming spikes. {INSTRUCTIONS}"
+            ),
+        )
+    } else {
+        (
+            DoctorSeverity::Ok,
+            format!("RAM: {ram_gb} GB, Pagefile: ~{pagefile_gb} GB, Commit limit: {commit_gb} GB."),
+        )
+    };
+
+    DoctorCheck {
+        id: "commit_limit".to_owned(),
+        title: "System Memory & Pagefile".to_owned(),
+        severity,
+        detail,
+        action: None,
+    }
 }
 
 pub fn parse_powercfg_output(output: &str) -> (String, Option<String>) {
@@ -1312,39 +1467,11 @@ pub fn run_doctor(resolved: &ResolvedPaths) -> DoctorReport {
         action: dev_action,
     });
 
-    // 4. Commit limit / Pagefile
-    let commit_gb = hw.commit_limit_mb / 1024;
-    let (mem_sev, mem_detail) = if hw.commit_limit_mb == 0 {
-        (
-            DoctorSeverity::Warn,
-            "Could not query Windows virtual memory commit limit.".to_owned(),
-        )
-    } else if hw.commit_limit_mb < 28 * 1024 {
-        (
-            DoctorSeverity::Problem,
-            format!("Total commit limit is {commit_gb} GB (< 28 GB). Increase pagefile size to prevent out-of-memory crashes."),
-        )
-    } else if hw.commit_limit_mb < 48 * 1024 {
-        (
-            DoctorSeverity::Warn,
-            format!("Total commit limit is {commit_gb} GB (< 48 GB recommended)."),
-        )
-    } else {
-        (
-            DoctorSeverity::Ok,
-            format!(
-                "RAM: {} GB, Commit limit: {commit_gb} GB.",
-                hw.total_ram_mb / 1024
-            ),
-        )
-    };
-    checks.push(DoctorCheck {
-        id: "commit_limit".to_owned(),
-        title: "System Memory & Pagefile".to_owned(),
-        severity: mem_sev,
-        detail: mem_detail,
-        action: None,
-    });
+    // 4. Commit limit / Pagefile (strictly advisory — NEVER mutate Windows registry)
+    checks.push(commit_limit_pagefile_check(
+        hw.total_ram_mb,
+        hw.commit_limit_mb,
+    ));
 
     // 5. NVIDIA shader heap check
     if hw.vendor == GpuVendor::Nvidia {
@@ -5505,5 +5632,80 @@ ERROR host GPU device removed: 0x887A0006 DXGI_ERROR_DEVICE_HUNG
         assert_eq!(hang.title, "Window Not Responding (Closed)");
         assert_eq!(hang.reason_code.as_deref(), Some("0xCFFFFFFF"));
         assert_eq!(hang.exit_code, Some(-805_306_369));
+    }
+
+    #[test]
+    fn power_plan_utf16_decoding_and_canonical_guid_fallback() {
+        // Cyrillic UTF-16LE power plan name decodes without mojibake.
+        let cyrillic = "Высокая производительность";
+        let mut utf16le: Vec<u8> = cyrillic
+            .encode_utf16()
+            .chain(Some(0u16))
+            .flat_map(|u| u.to_le_bytes())
+            .collect();
+        assert_eq!(decode_utf16le_z(&utf16le), cyrillic);
+        assert_eq!(
+            resolve_power_plan_name(Some(&utf16le), Some("8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c")),
+            cyrillic
+        );
+
+        // Trailing garbage after NUL is ignored.
+        utf16le.extend_from_slice(&[b'X', 0, b'Y', 0]);
+        assert_eq!(decode_utf16le_z(&utf16le), cyrillic);
+
+        // Missing or empty friendly name falls back cleanly to canonical GUID names.
+        assert_eq!(
+            resolve_power_plan_name(None, Some("381b4222-f694-41f0-9685-ff5bb260df2e")),
+            "Balanced"
+        );
+        assert_eq!(
+            resolve_power_plan_name(Some(&[0, 0]), Some("8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c")),
+            "High Performance"
+        );
+        assert_eq!(
+            resolve_power_plan_name(None, Some("a1841308-3541-4fab-bc81-f71556f20b4a")),
+            "Power Saver"
+        );
+        assert_eq!(
+            resolve_power_plan_name(None, Some("e9a42b02-d5df-448d-aa00-03f14749eb61")),
+            "Ultimate Performance"
+        );
+        assert_eq!(
+            resolve_power_plan_name(None, Some("11111111-2222-3333-4444-555555555555")),
+            "Custom Power Plan"
+        );
+        assert_eq!(resolve_power_plan_name(None, None), "Unknown");
+    }
+
+    #[test]
+    fn advisory_pagefile_warning_thresholds_never_offer_registry_action() {
+        // Unknown (0 commit) -> Warn, no action.
+        let unknown = commit_limit_pagefile_check(0, 0);
+        assert_eq!(unknown.severity, DoctorSeverity::Warn);
+        assert_eq!(unknown.action, None);
+
+        // < 32 GB commit limit (e.g. 16 GB RAM + 8 GB pagefile = 24 GB) -> Problem, advisory only.
+        let low_commit = commit_limit_pagefile_check(16 * 1024, 24 * 1024);
+        assert_eq!(low_commit.severity, DoctorSeverity::Problem);
+        assert_eq!(low_commit.action, None);
+        assert!(low_commit.detail.contains("32 GB"));
+        assert!(low_commit.detail.contains("Virtual memory"));
+
+        // >= 32 GB commit limit but < 16 GB pagefile (e.g. 32 GB RAM + 4 GB pagefile = 36 GB) -> Warn.
+        let small_pagefile = commit_limit_pagefile_check(32 * 1024, 36 * 1024);
+        assert_eq!(small_pagefile.severity, DoctorSeverity::Warn);
+        assert_eq!(small_pagefile.action, None);
+        assert!(small_pagefile.detail.contains("16 GB"));
+        assert!(small_pagefile.detail.contains("Virtual memory"));
+
+        // 16 GB RAM + 16 GB pagefile = 32 GB commit -> Ok.
+        let ok_16_16 = commit_limit_pagefile_check(16 * 1024, 32 * 1024);
+        assert_eq!(ok_16_16.severity, DoctorSeverity::Ok);
+        assert_eq!(ok_16_16.action, None);
+
+        // 32 GB RAM + 16 GB pagefile = 48 GB commit -> Ok.
+        let ok_32_16 = commit_limit_pagefile_check(32 * 1024, 48 * 1024);
+        assert_eq!(ok_32_16.severity, DoctorSeverity::Ok);
+        assert_eq!(ok_32_16.action, None);
     }
 }

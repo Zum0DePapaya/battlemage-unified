@@ -1,6 +1,7 @@
 use crate::{doctor, paths::ResolvedPaths, state::atomic_write};
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
     fs,
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
@@ -68,12 +69,26 @@ pub fn crashes(logs: &Path, r: &ResolvedPaths) -> Vec<u8> {
     .unwrap_or_default()
 }
 
+pub fn format_effective_env_txt(effective_env: &BTreeMap<String, String>) -> String {
+    let mut out = String::new();
+    for (k, v) in effective_env {
+        let clean = doctor::sanitize_privacy(v);
+        out.push_str(k);
+        out.push('=');
+        out.push_str(&clean);
+        out.push('\n');
+    }
+    out
+}
+
 pub fn begin(
     data: &Path,
     logs: &Path,
     r: &ResolvedPaths,
     pid: u32,
     profile: Option<&str>,
+    custom_env: &BTreeMap<String, String>,
+    effective_env: &BTreeMap<String, String>,
 ) -> Result<(), String> {
     let active = logs.join("incidents/active");
     fs::create_dir_all(&active).map_err(|e| e.to_string())?;
@@ -87,6 +102,9 @@ pub fn begin(
             .unwrap_or_default();
         atomic_write(&active.join(name), &bytes)?;
     }
+    let sanitized_custom = crate::state::sanitize_custom_env(custom_env);
+    let effective_txt = format_effective_env_txt(effective_env);
+    atomic_write(&active.join("effective-env.txt"), effective_txt.as_bytes())?;
     let menu = fs::read_to_string(active.join("menu_style.ini")).unwrap_or_default();
     let console = profile
         .or_else(|| {
@@ -109,6 +127,7 @@ pub fn begin(
         "schema_version": 1, "incident_id": format!("{start:012}-{:09}-{pid}",timestamp.subsec_nanos()),
         "utc": doctor::format_utc_timestamp(start), "started": start, "pid": pid,
         "larp_exe": r.larp_exe, "profile": console, "runtime_commit": null,
+        "custom_env": sanitized_custom,
         "effective_settings_known": false, "repair_attempted": false
     });
     if let Err(e) = crate::repair::retry(data, &active, &mut meta, true, r) {
@@ -262,8 +281,9 @@ pub fn finish(
 fn recovery_before_truncation_and_retention() {
     let logs = std::env::temp_dir().join(format!("incident-test-{}-{}", std::process::id(), now()));
     let r = ResolvedPaths::default();
+    let empty = BTreeMap::new();
     for pid in 1..=4 {
-        begin(&logs, &logs, &r, pid, None).unwrap();
+        begin(&logs, &logs, &r, pid, None, &empty, &empty).unwrap();
         fs::write(
             logs.join("play.log"),
             format!(
@@ -314,7 +334,8 @@ fn corrupt_active_incident_and_missing_play_log_do_not_fail_finish() {
     assert!(!active.exists());
 
     // Valid active/incident.json with missing play.log finalizes cleanly without NotFound failure.
-    begin(&logs, &logs, &r, 4242, None).unwrap();
+    let empty = BTreeMap::new();
+    begin(&logs, &logs, &r, 4242, None, &empty, &empty).unwrap();
     assert!(!logs.join("play.log").exists());
     finish(&logs, &logs, &r, Some(0)).unwrap();
     assert!(!active.exists());
@@ -331,9 +352,22 @@ fn corrupt_active_incident_and_missing_play_log_do_not_fail_finish() {
         menu_style_ini: Some(menu_path.display().to_string()),
         ..Default::default()
     };
-    begin(&logs, &logs, &r_menu, 4243, None).unwrap();
+    let mut custom = BTreeMap::new();
+    custom.insert("LARP_SDL".into(), "0".into());
+    custom.insert("LARP_TEST_PATH".into(), r"C:\Users\SecretName\out.txt".into());
+    begin(&logs, &logs, &r_menu, 4243, None, &custom, &custom).unwrap();
     let meta: Value = serde_json::from_slice(&fs::read(active.join("incident.json")).unwrap()).unwrap();
     assert_eq!(meta["profile"].as_str(), Some("series-s"));
+    assert_eq!(meta["custom_env"]["LARP_SDL"].as_str(), Some("0"));
+    assert!(
+        meta["custom_env"]["LARP_TEST_PATH"]
+            .as_str()
+            .unwrap()
+            .contains("<REDACTED>")
+    );
+    let eff = fs::read_to_string(active.join("effective-env.txt")).unwrap();
+    assert!(eff.contains("LARP_SDL=0"));
+    assert!(!eff.contains("SecretName"));
 
     fs::remove_dir_all(logs).unwrap();
 }

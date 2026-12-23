@@ -337,6 +337,27 @@ fn prepare(r: &ResolvedPaths, data: &Path, symptom: &str, mut check: Value) -> I
         );
     }
     files.insert("incident.json", meta.to_string().into_bytes());
+    let eff_env_path = dir.join("effective-env.txt");
+    if let Ok(bytes) = fs::read(&eff_env_path)
+        && !bytes.is_empty()
+    {
+        files.insert("effective-env.txt", text(&bytes));
+    } else if let Some(custom_obj) = meta.get("custom_env").and_then(|v| v.as_object())
+        && !custom_obj.is_empty()
+    {
+        let mut lines = String::new();
+        for (k, v) in custom_obj {
+            if let Some(s) = v.as_str() {
+                lines.push_str(k);
+                lines.push('=');
+                lines.push_str(s);
+                lines.push('\n');
+            }
+        }
+        if !lines.is_empty() {
+            files.insert("effective-env.txt", text(lines.as_bytes()));
+        }
+    }
     files.insert(
         "diagnostics/system-check.json",
         check.to_string().into_bytes(),
@@ -790,5 +811,59 @@ fn report_bundles_warm_bad_when_present_and_omits_when_absent() {
     assert!(scoped_wb.contains("plain-marker"));
     assert!(!scoped_wb.contains("pix-marker"));
 
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn report_bundles_redacted_effective_env_and_custom_env() {
+    let base = std::env::temp_dir().join(format!("report-eff-env-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let logs = base.join("logs");
+    let last = logs.join("incidents/last");
+    fs::create_dir_all(&last).unwrap();
+    fs::write(
+        last.join("incident.json"),
+        json!({
+            "incident_id": "env-test",
+            "custom_env": {
+                "LARP_SDL": "0",
+                "LARP_TRACE_OUT": r"C:\Users\AlicePrivate\trace.log"
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        last.join("effective-env.txt"),
+        "LARP_SDL=0\nLARP_TRACE_OUT=C:\\Users\\AlicePrivate\\trace.log\n",
+    )
+    .unwrap();
+
+    let r = ResolvedPaths {
+        logs_dir: Some(logs.display().to_string()),
+        ..Default::default()
+    };
+    let rep = prepare(&r, &base, "Crashed or froze", json!({}));
+    assert!(rep.files.contains_key("effective-env.txt"));
+    let zip_path = rep.save(String::new(), false, false).unwrap();
+    let mut zip = zip::ZipArchive::new(fs::File::open(zip_path).unwrap()).unwrap();
+    let mut eff = String::new();
+    zip.by_name("effective-env.txt")
+        .unwrap()
+        .read_to_string(&mut eff)
+        .unwrap();
+    assert!(eff.contains("LARP_SDL=0"));
+    assert!(eff.contains("<REDACTED>"));
+    assert!(!eff.contains("AlicePrivate"));
+
+    let mut inc = String::new();
+    zip.by_name("incident.json")
+        .unwrap()
+        .read_to_string(&mut inc)
+        .unwrap();
+    assert!(inc.contains("LARP_SDL"));
+    assert!(!inc.contains("AlicePrivate"));
+
+    drop(zip);
     let _ = fs::remove_dir_all(&base);
 }

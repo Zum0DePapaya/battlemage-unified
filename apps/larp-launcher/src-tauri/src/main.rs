@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod bench;
+mod dll_search;
 mod doctor;
 mod incidents;
 mod report;
@@ -319,6 +320,7 @@ async fn save_launch_prefs(app: State<'_, AppState>, mut launch: LaunchPrefs) ->
         launch.dispatch_overlap =
             state::normalize_dispatch_overlap(launch.dispatch_overlap.as_deref())
                 .map(str::to_owned);
+        launch.custom_env = state::validate_custom_env_map(&launch.custom_env)?;
         let mut guard = st.state.lock().unwrap();
         guard.launch = launch;
         save_state(&st.data_dir, &guard)?;
@@ -1378,6 +1380,7 @@ async fn diagnose_last_crash(
 }
 
 fn main() {
+    dll_search::restrict();
     tauri::Builder::default()
         // Register single-instance FIRST so duplicate launches focus the existing window.
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {

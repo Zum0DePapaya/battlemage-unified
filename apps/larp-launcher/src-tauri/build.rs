@@ -3,7 +3,19 @@ use std::path::{Path, PathBuf};
 
 fn main() {
     embed_locales();
+    limit_imports_to_system32();
     tauri_build::build();
+}
+
+/// Restricts static DLL imports to System32 (`LOAD_LIBRARY_SEARCH_SYSTEM32` = `0x800`),
+/// preventing mod proxy DLLs (`winmm.dll`, `dxgi.dll`, `d3d12.dll`, `version.dll`) beside
+/// the launcher executable from being loaded into the launcher process. Process-local only;
+/// child processes (`larp.exe`) keep normal DLL search behavior.
+fn limit_imports_to_system32() {
+    let target = |key: &str| std::env::var(key).unwrap_or_default();
+    if target("CARGO_CFG_TARGET_OS") == "windows" && target("CARGO_CFG_TARGET_ENV") == "msvc" {
+        println!("cargo:rustc-link-arg-bin=larp-launcher=/DEPENDENTLOADFLAG:0x800");
+    }
 }
 
 fn embed_locales() {

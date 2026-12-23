@@ -28,7 +28,9 @@ import { errText, fmtBytes, fmtEpoch } from "../lib/format";
 import {
   effectiveDispatchOverlap,
   effectiveLiteRt,
+  formatCustomEnvText,
   normalizeDispatchOverlap,
+  parseAndValidateCustomEnvText,
   type DispatchOverlapMode,
 } from "../lib/launchPrefs";
 import { formatGb } from "../lib/vram";
@@ -93,6 +95,11 @@ export default function PlayPage() {
   const [savingSkipIntro, setSavingSkipIntro] = useState(false);
   const [savingLiteRt, setSavingLiteRt] = useState(false);
   const [savingDispatchOverlap, setSavingDispatchOverlap] = useState(false);
+  const [savingCustomEnv, setSavingCustomEnv] = useState(false);
+  const [customEnvOpen, setCustomEnvOpen] = useState(false);
+  const [customEnvText, setCustomEnvText] = useState("");
+  const [customEnvDirty, setCustomEnvDirty] = useState(false);
+  const [customEnvServerErr, setCustomEnvServerErr] = useState<string | null>(null);
   const [savingConsole, setSavingConsole] = useState(false);
   const [clearingBudgetOverrides, setClearingBudgetOverrides] = useState(false);
   const [doctorAlertDismissed, setDoctorAlertDismissed] = useState(false);
@@ -133,6 +140,56 @@ export default function PlayPage() {
       presentmonExe: dirty.presentmonExe ? prev.presentmonExe : (r?.presentmonExe ?? p?.presentmonExe ?? ""),
     }));
   }, [ctx.state, ctx.resolved]);
+
+  useEffect(() => {
+    if (!customEnvDirty) {
+      setCustomEnvText(formatCustomEnvText(ctx.state?.launch?.customEnv));
+    }
+  }, [ctx.state?.launch?.customEnv, customEnvDirty]);
+
+  const customEnvParsed = useMemo(
+    () => parseAndValidateCustomEnvText(customEnvText),
+    [customEnvText],
+  );
+  const savedCustomEnvCount = Object.keys(ctx.state?.launch?.customEnv ?? {}).length;
+
+  const saveCustomEnv = async (overrideMap?: Record<string, string>) => {
+    if (savingCustomEnv) return;
+    if (!overrideMap && customEnvParsed.error) {
+      setCustomEnvServerErr(customEnvParsed.error);
+      return;
+    }
+    const base = ctx.state?.launch ?? {
+      skipToIis: false,
+      consoleOverride: null,
+      streamBudgetOverride: null,
+      cardBudgetOverride: null,
+      liteRt: null,
+      dispatchOverlap: null,
+      customEnv: {},
+    };
+    const nextEnv = overrideMap ?? customEnvParsed.env;
+    setSavingCustomEnv(true);
+    setCustomEnvServerErr(null);
+    try {
+      await ipc.saveLaunchPrefs({ ...base, customEnv: nextEnv });
+      setCustomEnvDirty(false);
+      setCustomEnvText(formatCustomEnvText(nextEnv));
+      await ctx.refreshBootstrap();
+      const count = Object.keys(nextEnv).length;
+      ctx.notify(
+        count > 0
+          ? `Saved ${count} custom launch env var${count === 1 ? "" : "s"}.`
+          : "Custom launch env vars cleared.",
+      );
+    } catch (e) {
+      const msg = errText(e);
+      setCustomEnvServerErr(msg);
+      ctx.notify(msg);
+    } finally {
+      setSavingCustomEnv(false);
+    }
+  };
 
   const skipToIis = Boolean(ctx.state?.launch?.skipToIis);
   const liteRtAuto = ctx.state?.launch?.liteRt == null;
@@ -1652,6 +1709,109 @@ export default function PlayPage() {
             </div>
           )}
         </div>
+      </section>
+
+      {/* Collapsible Custom Launch Options (LARP_* env vars) */}
+      <section className="l-card overflow-hidden">
+        <div className="flex items-center justify-between px-4 py-2.5">
+          <button
+            type="button"
+            aria-expanded={customEnvOpen}
+            onClick={() => setCustomEnvOpen((o) => !o)}
+            className="flex items-center gap-2 text-[13px] font-semibold cursor-pointer"
+          >
+            {customEnvOpen ? <ChevronDown size={15} /> : <ChevronRight size={15} />}
+            <span>Custom Launch Options (LARP_*)</span>
+            <span
+              className="mono-sm text-[11px] px-1.5 py-0.5 rounded"
+              style={{
+                background: savedCustomEnvCount > 0 ? "var(--accent-soft)" : "var(--bg-high)",
+                color: savedCustomEnvCount > 0 ? "var(--accent-2)" : "var(--text-faint)",
+              }}
+            >
+              {savedCustomEnvCount > 0 ? `${savedCustomEnvCount} active` : "None"}
+            </span>
+          </button>
+          <span className="text-[11px] hidden sm:inline" style={{ color: "var(--text-faint)" }}>
+            e.g. LARP_SDL=0 · LARP_CONTROLS=mnk
+          </span>
+        </div>
+        {customEnvOpen && (
+          <div
+            className="px-4 py-3 flex flex-col gap-2.5"
+            style={{ borderTop: "var(--border-width) solid var(--border-subtle)" }}
+          >
+            <p className="text-[11.5px] leading-relaxed" style={{ color: "var(--text-muted)" }}>
+              One <span className="mono-sm">LARP_KEY=VALUE</span> per line (applied after launcher-managed paths and SDKs; path hijacks and proven-bad Arc traps are blocked). Applied overrides are recorded (privacy-redacted) in incident reports.
+            </p>
+            <textarea
+              value={customEnvText}
+              onChange={(e) => {
+                setCustomEnvText(e.target.value);
+                setCustomEnvDirty(true);
+                setCustomEnvServerErr(null);
+              }}
+              rows={3}
+              spellCheck={false}
+              placeholder={"LARP_SDL=0\nLARP_CONTROLS=mnk"}
+              aria-label="Custom LARP environment variables"
+              className="w-full rounded-md px-3 py-2 mono-sm text-[12px] leading-relaxed resize-y"
+              style={{
+                background: "var(--bg-lowest)",
+                color: "var(--text-primary)",
+                border: `var(--border-width) solid ${
+                  customEnvParsed.error || customEnvServerErr
+                    ? "var(--danger)"
+                    : "var(--border-default)"
+                }`,
+              }}
+            />
+            {(customEnvParsed.error || customEnvServerErr) && (
+              <div
+                className="text-[11.5px] px-2.5 py-1.5 rounded"
+                style={{
+                  color: "var(--danger)",
+                  background: "var(--bg-high)",
+                  border: "var(--border-width) solid var(--danger)",
+                }}
+              >
+                {customEnvServerErr ?? customEnvParsed.error}
+              </div>
+            )}
+            {!customEnvParsed.error &&
+              customEnvParsed.warnings.map((w, i) => (
+                <div
+                  key={i}
+                  className="text-[11.5px] px-2.5 py-1.5 rounded"
+                  style={{
+                    color: "var(--warn)",
+                    background: "var(--bg-high)",
+                    border: "var(--border-width) solid var(--warn)",
+                  }}
+                >
+                  {w}
+                </div>
+              ))}
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={savingCustomEnv || (savedCustomEnvCount === 0 && customEnvText.trim() === "")}
+                className="l-btn l-btn-ghost !min-h-[28px] !px-2.5 text-[11.5px] disabled:opacity-50"
+                onClick={() => void saveCustomEnv({})}
+              >
+                Clear
+              </button>
+              <button
+                type="button"
+                disabled={savingCustomEnv || Boolean(customEnvParsed.error) || !customEnvDirty}
+                className="l-btn l-btn-primary !min-h-[28px] !px-3 text-[11.5px] disabled:opacity-50"
+                onClick={() => void saveCustomEnv()}
+              >
+                {savingCustomEnv ? "Saving…" : "Save Options"}
+              </button>
+            </div>
+          </div>
+        )}
       </section>
 
       {/* Collapsible Live Log Drawer */}

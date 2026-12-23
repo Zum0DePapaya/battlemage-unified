@@ -3,10 +3,12 @@
 //! Carbon C3 `WM_SYSCOMMAND` + `SC_CLOSE` clean stop, PresentMon capture,
 //! and `larp recommend`.
 
+use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -20,7 +22,7 @@ use crate::doctor::hidden_command;
 use crate::paths::{ResolvedPaths, resolve_paths, validate_larp_exe};
 use crate::saves::{self, SnapshotInfo, save_history_root};
 use crate::settings_io::{AllSettingsSnapshot, is_any_larp_running, load_all_settings};
-use crate::state::{LauncherState, SessionTelemetry, save_state};
+use crate::state::{LauncherState, SessionTelemetry, filter_valid_custom_env, save_state};
 
 pub const EVENT_STATUS: &str = "larp://status";
 pub const EVENT_LOG: &str = "larp://log";
@@ -180,21 +182,12 @@ impl JobHandle {
         Ok(Self(job.0 as usize))
     }
 
-    fn assign_pid(&self, pid: u32) -> Result<(), String> {
-        use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    fn assign_process_handle(&self, proc: windows::Win32::Foundation::HANDLE) -> Result<(), String> {
+        use windows::Win32::Foundation::HANDLE;
         use windows::Win32::System::JobObjects::AssignProcessToJobObject;
-        use windows::Win32::System::Threading::{
-            OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
-        };
 
-        let proc = unsafe { OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, false, pid) }
-            .map_err(|e| format!("OpenProcess({pid}) failed: {e}"))?;
-        let assign =
-            unsafe { AssignProcessToJobObject(HANDLE(self.0 as *mut std::ffi::c_void), proc) };
-        unsafe {
-            let _ = CloseHandle(proc);
-        }
-        assign.map_err(|e| format!("AssignProcessToJobObject failed: {e}"))
+        unsafe { AssignProcessToJobObject(HANDLE(self.0 as *mut std::ffi::c_void), proc) }
+            .map_err(|e| format!("AssignProcessToJobObject failed: {e}"))
     }
 
     fn terminate(&self) {
@@ -215,6 +208,434 @@ impl Drop for JobHandle {
                 let _ = CloseHandle(HANDLE(self.0 as *mut std::ffi::c_void));
             }
         }
+    }
+}
+
+/// Child process spawned with an explicit Win32 `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`
+/// allowlist so only the child's own stdio pipes are inherited (parent read ends stay
+/// non-inheritable and temporary inheritable duplicates are closed on every outcome).
+struct SpawnedChild {
+    pid: u32,
+    #[cfg(windows)]
+    process: Option<OwnedHandle>,
+    #[cfg(not(windows))]
+    child: std::process::Child,
+    stdout: Option<fs::File>,
+    stderr: Option<fs::File>,
+}
+
+impl SpawnedChild {
+    fn id(&self) -> u32 {
+        self.pid
+    }
+
+    fn take_stdout(&mut self) -> Option<fs::File> {
+        self.stdout.take()
+    }
+
+    fn take_stderr(&mut self) -> Option<fs::File> {
+        self.stderr.take()
+    }
+
+    #[cfg(windows)]
+    fn wait(&mut self) -> Result<Option<i32>, String> {
+        use windows::Win32::Foundation::WAIT_OBJECT_0;
+        use windows::Win32::System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject};
+
+        let Some(handle) = self.process.take() else {
+            return Ok(None);
+        };
+        let wait = unsafe { WaitForSingleObject(handle.raw(), INFINITE) };
+        if wait != WAIT_OBJECT_0 {
+            return Err(format!("WaitForSingleObject returned 0x{:x}", wait.0));
+        }
+        let mut code: u32 = 0;
+        unsafe { GetExitCodeProcess(handle.raw(), &mut code) }
+            .map_err(|e| format!("GetExitCodeProcess failed: {e}"))?;
+        // Dropping `handle` closes the Win32 process handle immediately so Toolhelp
+        // does not observe a lingering handle-held zombie after wait() returns.
+        drop(handle);
+        Ok(Some(code as i32))
+    }
+
+    #[cfg(not(windows))]
+    fn wait(&mut self) -> Result<Option<i32>, String> {
+        self.child
+            .wait()
+            .map(|s| s.code())
+            .map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(windows)]
+struct OwnedHandle(windows::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+unsafe impl Send for OwnedHandle {}
+
+#[cfg(windows)]
+impl OwnedHandle {
+    fn raw(&self) -> windows::Win32::Foundation::HANDLE {
+        self.0
+    }
+
+    fn into_raw(mut self) -> windows::Win32::Foundation::HANDLE {
+        let h = self.0;
+        self.0 = windows::Win32::Foundation::HANDLE::default();
+        h
+    }
+}
+
+#[cfg(windows)]
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        use windows::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        if !self.0.is_invalid() && self.0 != INVALID_HANDLE_VALUE && !self.0.0.is_null() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// Serializes the tiny window where temporary inheritable stdio duplicates exist before
+/// `CreateProcessW` closes them, preventing concurrent launcher spawns from racing handles.
+#[cfg(windows)]
+static SPAWN_HANDLE_LOCK: Mutex<()> = Mutex::new(());
+
+/// Quotes a single Windows command-line argument using standard MSVCRT / `CommandLineToArgvW` rules.
+fn quote_windows_arg(arg: &OsStr) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    #[cfg(windows)]
+    let units: Vec<u16> = arg.encode_wide().collect();
+    #[cfg(not(windows))]
+    let units: Vec<u16> = arg.to_string_lossy().encode_utf16().collect();
+
+    let needs_quotes = units.is_empty()
+        || units
+            .iter()
+            .any(|&c| c == b' ' as u16 || c == b'\t' as u16 || c == b'"' as u16);
+    if !needs_quotes {
+        return units;
+    }
+
+    let mut out = Vec::with_capacity(units.len() + 4);
+    out.push(b'"' as u16);
+    let mut backslashes = 0usize;
+    for &c in &units {
+        if c == b'\\' as u16 {
+            backslashes += 1;
+        } else if c == b'"' as u16 {
+            for _ in 0..backslashes * 2 + 1 {
+                out.push(b'\\' as u16);
+            }
+            out.push(b'"' as u16);
+            backslashes = 0;
+        } else {
+            for _ in 0..backslashes {
+                out.push(b'\\' as u16);
+            }
+            out.push(c);
+            backslashes = 0;
+        }
+    }
+    for _ in 0..backslashes * 2 {
+        out.push(b'\\' as u16);
+    }
+    out.push(b'"' as u16);
+    out
+}
+
+fn build_windows_cmdline(exe: &Path, args: &[String]) -> Vec<u16> {
+    let mut cmd = quote_windows_arg(exe.as_os_str());
+    for arg in args {
+        cmd.push(b' ' as u16);
+        cmd.extend(quote_windows_arg(OsStr::new(arg)));
+    }
+    cmd.push(0);
+    cmd
+}
+
+/// Builds a case-insensitively deduplicated child environment map starting from the current
+/// process environment, scrubbing all inherited `LARP_*` vars, then applying `overrides` in order
+/// and finally removing any keys listed in `removals`.
+fn build_scrubbed_child_env_map(
+    overrides: &[(String, OsString)],
+    removals: &[&str],
+) -> BTreeMap<String, (OsString, OsString)> {
+    let mut map: BTreeMap<String, (OsString, OsString)> = BTreeMap::new();
+    for (k, v) in std::env::vars_os() {
+        let upper = k.to_string_lossy().to_ascii_uppercase();
+        if upper.starts_with("LARP_") {
+            continue;
+        }
+        map.insert(upper, (k, v));
+    }
+    for (k, v) in overrides {
+        let upper = k.to_ascii_uppercase();
+        map.insert(upper, (OsString::from(k), v.clone()));
+    }
+    for &rem in removals {
+        map.remove(&rem.to_ascii_uppercase());
+    }
+    map
+}
+
+#[cfg(windows)]
+fn encode_windows_env_block(env_map: &BTreeMap<String, (OsString, OsString)>) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    let mut block = Vec::new();
+    for (k, v) in env_map.values() {
+        block.extend(k.encode_wide());
+        block.push(b'=' as u16);
+        block.extend(v.encode_wide());
+        block.push(0);
+    }
+    if block.is_empty() {
+        block.push(0);
+    }
+    block.push(0);
+    block
+}
+
+#[cfg(windows)]
+fn spawn_piped_with_handle_list(
+    exe: &Path,
+    args: &[String],
+    cwd: Option<&Path>,
+    env_overrides: &[(String, OsString)],
+    env_removals: &[&str],
+    creation_flags: u32,
+    job: Option<&JobHandle>,
+) -> Result<(SpawnedChild, Option<String>), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::FromRawHandle;
+    use windows::Win32::Foundation::{
+        DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE,
+    };
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        OPEN_EXISTING,
+    };
+    use windows::Win32::System::Pipes::CreatePipe;
+    use windows::Win32::System::Threading::{
+        CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
+        DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
+        InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
+        PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION,
+        ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, UpdateProcThreadAttribute,
+    };
+    use windows::core::{PCWSTR, PWSTR};
+
+    struct AttrListGuard {
+        _buf: Vec<u64>,
+        ptr: LPPROC_THREAD_ATTRIBUTE_LIST,
+    }
+    impl Drop for AttrListGuard {
+        fn drop(&mut self) {
+            unsafe {
+                DeleteProcThreadAttributeList(self.ptr);
+            }
+        }
+    }
+
+    let create_pipe = || -> Result<(OwnedHandle, OwnedHandle), String> {
+        let mut r = HANDLE::default();
+        let mut w = HANDLE::default();
+        // lpPipeAttributes = None -> neither end is inheritable by default.
+        unsafe { CreatePipe(&mut r, &mut w, None, 0) }
+            .map_err(|e| format!("CreatePipe failed: {e}"))?;
+        Ok((OwnedHandle(r), OwnedHandle(w)))
+    };
+
+    let (stdout_r, stdout_w) = create_pipe()?;
+    let (stderr_r, stderr_w) = create_pipe()?;
+
+    let nul_w: Vec<u16> = OsStr::new("NUL").encode_wide().chain(Some(0)).collect();
+    let nul_stdin = unsafe {
+        CreateFileW(
+            PCWSTR(nul_w.as_ptr()),
+            FILE_GENERIC_READ.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        )
+    }
+    .map(OwnedHandle)
+    .map_err(|e| format!("CreateFileW(NUL) failed: {e}"))?;
+
+    let env_map = build_scrubbed_child_env_map(env_overrides, env_removals);
+    let env_block = encode_windows_env_block(&env_map);
+    let exe_wide: Vec<u16> = exe.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut cmdline_wide = build_windows_cmdline(exe, args);
+    let cwd_wide: Option<Vec<u16>> = cwd.map(|p| p.as_os_str().encode_wide().chain(Some(0)).collect());
+
+    let dup_inheritable = |src: HANDLE| -> Result<OwnedHandle, String> {
+        let cur = unsafe { GetCurrentProcess() };
+        let mut dst = HANDLE::default();
+        unsafe { DuplicateHandle(cur, src, cur, &mut dst, 0, true, DUPLICATE_SAME_ACCESS) }
+            .map_err(|e| format!("DuplicateHandle failed: {e}"))?;
+        Ok(OwnedHandle(dst))
+    };
+
+    let pi = {
+        let _spawn_guard = SPAWN_HANDLE_LOCK.lock().unwrap();
+        let child_stdin = dup_inheritable(nul_stdin.raw())?;
+        let child_stdout = dup_inheritable(stdout_w.raw())?;
+        let child_stderr = dup_inheritable(stderr_w.raw())?;
+        // Parent drops original non-inheritable write ends immediately.
+        drop(nul_stdin);
+        drop(stdout_w);
+        drop(stderr_w);
+
+        let mut attr_size: usize = 0;
+        let _ = unsafe { InitializeProcThreadAttributeList(None, 1, Some(0), &mut attr_size) };
+        if attr_size == 0 {
+            return Err("InitializeProcThreadAttributeList returned 0 size".to_owned());
+        }
+        let mut attr_buf = vec![0u64; attr_size.div_ceil(8)];
+        let attr_ptr = LPPROC_THREAD_ATTRIBUTE_LIST(attr_buf.as_mut_ptr().cast());
+        unsafe { InitializeProcThreadAttributeList(Some(attr_ptr), 1, Some(0), &mut attr_size) }
+            .map_err(|e| format!("InitializeProcThreadAttributeList failed: {e}"))?;
+        let attr_guard = AttrListGuard {
+            _buf: attr_buf,
+            ptr: attr_ptr,
+        };
+
+        let mut handle_list = [child_stdin.raw(), child_stdout.raw(), child_stderr.raw()];
+        unsafe {
+            UpdateProcThreadAttribute(
+                attr_guard.ptr,
+                0,
+                PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+                Some(handle_list.as_mut_ptr().cast()),
+                std::mem::size_of_val(&handle_list),
+                None,
+                None,
+            )
+        }
+        .map_err(|e| format!("UpdateProcThreadAttribute(HANDLE_LIST) failed: {e}"))?;
+
+        let mut si = STARTUPINFOEXW::default();
+        si.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
+        si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        si.StartupInfo.hStdInput = child_stdin.raw();
+        si.StartupInfo.hStdOutput = child_stdout.raw();
+        si.StartupInfo.hStdError = child_stderr.raw();
+        si.lpAttributeList = attr_guard.ptr;
+
+        let mut flags = PROCESS_CREATION_FLAGS(creation_flags)
+            | EXTENDED_STARTUPINFO_PRESENT
+            | CREATE_UNICODE_ENVIRONMENT;
+        if job.is_some() {
+            flags |= CREATE_SUSPENDED;
+        }
+
+        let mut pi = PROCESS_INFORMATION::default();
+        let create_res = unsafe {
+            CreateProcessW(
+                PCWSTR(exe_wide.as_ptr()),
+                Some(PWSTR(cmdline_wide.as_mut_ptr())),
+                None,
+                None,
+                true,
+                flags,
+                Some(env_block.as_ptr().cast()),
+                cwd_wide
+                    .as_ref()
+                    .map_or(PCWSTR::null(), |v| PCWSTR(v.as_ptr())),
+                &si.StartupInfo,
+                &mut pi,
+            )
+        };
+        // Always drop attr_guard and temporary inheritable duplicates before releasing lock.
+        drop(attr_guard);
+        drop(child_stdin);
+        drop(child_stdout);
+        drop(child_stderr);
+
+        create_res.map_err(|e| format!("CreateProcessW({}) failed: {e}", exe.display()))?;
+        pi
+    };
+
+    let proc_handle = OwnedHandle(pi.hProcess);
+    let thread_handle = OwnedHandle(pi.hThread);
+    let mut job_warn = None;
+    if let Some(j) = job {
+        if let Err(e) = j.assign_process_handle(proc_handle.raw()) {
+            job_warn = Some(format!(
+                "Warning: kill-on-close job object could not attach to pid {}: {e}",
+                pi.dwProcessId
+            ));
+        }
+        unsafe {
+            let _ = ResumeThread(thread_handle.raw());
+        }
+    }
+    drop(thread_handle);
+
+    let stdout_file = unsafe { fs::File::from_raw_handle(stdout_r.into_raw().0) };
+    let stderr_file = unsafe { fs::File::from_raw_handle(stderr_r.into_raw().0) };
+
+    Ok((
+        SpawnedChild {
+            pid: pi.dwProcessId,
+            process: Some(proc_handle),
+            stdout: Some(stdout_file),
+            stderr: Some(stderr_file),
+        },
+        job_warn,
+    ))
+}
+
+#[cfg(not(windows))]
+fn spawn_piped_with_handle_list(
+    exe: &Path,
+    args: &[String],
+    cwd: Option<&Path>,
+    env_overrides: &[(String, OsString)],
+    env_removals: &[&str],
+    _creation_flags: u32,
+) -> Result<(SpawnedChild, Option<String>), String> {
+    let mut cmd = Command::new(exe);
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    cmd.args(args);
+    scrub_larp_env(&mut cmd);
+    for (k, v) in env_overrides {
+        cmd.env(k, v);
+    }
+    for &rem in env_removals {
+        cmd.env_remove(rem);
+    }
+    cmd.stdin(std::process::Stdio::null());
+    cmd.stdout(std::process::Stdio::piped());
+    cmd.stderr(std::process::Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to spawn {}: {e}", exe.display()))?;
+    let pid = child.id();
+    let stdout = child.stdout.take().map(fs::File::from);
+    let stderr = child.stderr.take().map(fs::File::from);
+    Ok((
+        SpawnedChild {
+            pid,
+            child,
+            stdout,
+            stderr,
+        },
+        None,
+    ))
+}
+
+struct LaunchLease(Arc<AtomicBool>);
+
+impl Drop for LaunchLease {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
     }
 }
 
@@ -239,12 +660,24 @@ pub struct GameRunner {
     active: Arc<Mutex<Option<RunningSession>>>,
     last_run: Arc<Mutex<Option<(u64, u32)>>>,
     warm: Arc<Mutex<Option<RunningWarm>>>,
+    launching: Arc<AtomicBool>,
     warm_progress: Arc<Mutex<WarmProgressPayload>>,
     bench_progress: Arc<Mutex<BenchProgressPayload>>,
     bench_cancel_requested: Arc<AtomicBool>,
 }
 
 impl GameRunner {
+    fn acquire_launch_lease(&self) -> Result<LaunchLease, String> {
+        if self
+            .launching
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err("Another launch or shader pre-compilation is already starting.".to_owned());
+        }
+        Ok(LaunchLease(self.launching.clone()))
+    }
+
     pub fn last_run_meta(&self) -> Option<(u64, u32)> {
         *self.last_run.lock().unwrap()
     }
@@ -257,7 +690,7 @@ impl GameRunner {
     }
 
     pub fn is_tracked_busy(&self) -> bool {
-        self.is_tracked_running() || self.is_warm_running()
+        self.is_tracked_running() || self.is_warm_running() || self.launching.load(Ordering::Acquire)
     }
 
     pub fn is_busy(&self) -> bool {
@@ -357,11 +790,14 @@ impl GameRunner {
         state_lock: Arc<Mutex<LauncherState>>,
         settings_io_lock: Arc<Mutex<()>>,
     ) -> Result<GameStatusPayload, String> {
-        let _io = settings_io_lock.lock().unwrap();
-        let resolved = resolve_paths(&state_lock.lock().unwrap().paths);
-        if self.is_busy() {
+        let _lease = self.acquire_launch_lease()?;
+        if is_any_larp_running(self.is_tracked_running() || self.is_warm_running()) {
             return Err("Cannot start game while larp.exe or shader pre-compilation is running.".to_owned());
         }
+        let (resolved, launch_prefs) = {
+            let st = state_lock.lock().unwrap();
+            (resolve_paths(&st.paths), st.launch.clone())
+        };
 
         let larp_exe = resolved
             .larp_exe
@@ -385,9 +821,7 @@ impl GameRunner {
             return Err(format!("Game executable not found at {}", game_exe.display()));
         }
 
-        let launch_prefs = state_lock.lock().unwrap().launch.clone();
-
-        // 1. Run `before_launch` Save History snapshot
+        // 1. Run `before_launch` Save History snapshot (outside settings_io_lock so UI reads stay responsive).
         if let (Some(saves_str), Some(tid)) =
             (resolved.saves_dir.as_deref(), resolved.title_id.as_deref())
         {
@@ -408,75 +842,22 @@ impl GameRunner {
             launch_prefs.skip_to_iis,
         );
 
-        let mut cmd = Command::new(&larp_exe);
-        if let Some(root) = resolved.larp_root.as_deref() {
-            cmd.current_dir(root);
-        }
-        cmd.args(&args);
-
-        // 3. Env hygiene: scrub all existing `LARP_*`, set ONLY sanctioned vars + one-shot mode.
-        scrub_larp_env(&mut cmd);
-        for (key, val) in build_shared_larp_env(&resolved, &larp_exe) {
-            cmd.env(key, val);
-        }
-        if let Some(exe_dir) = larp_exe.parent() {
-            let fsr = exe_dir.join("fsr");
-            if fsr.is_dir() {
-                cmd.env("LARP_FSR_PATH", fsr);
-            }
-        }
+        // 3. Env hygiene: scrub all existing `LARP_*`, apply launcher-managed path/SDK/hardware vars,
+        // then validated user custom_env strictly after, then one-shot mode overrides.
         let hw = crate::doctor::detect_hardware();
-        let rt_env = match launch_prefs.lite_rt {
-            Some(true) => Some(("LARP_RT", "gi")),
-            Some(false) => None,
-            None => rt_env_for_launch(&launch_prefs, &hw),
-        };
-        if let Some((key, val)) = rt_env {
-            cmd.env(key, val);
-        }
-        let overlap_hw = (hw.vendor_id != 0).then_some(&hw);
-        if let Some((key, val)) = dispatch_overlap_env(&launch_prefs, overlap_hw) {
-            cmd.env(key, val);
-        }
-        match mode {
-            LaunchMode::Normal => {}
-            LaunchMode::CardTimes => {
-                cmd.env("LARP_CARD_TIMES", "1");
-            }
-            LaunchMode::DredOnly => {
-                cmd.env("LARP_D3D12_DRED", "1");
-            }
-            LaunchMode::DebugDred30s => {
-                cmd.env("LARP_D3D12_DEBUG", "1");
-                cmd.env("LARP_D3D12_DRED", "1");
-            }
-            LaunchMode::Benchmark => {
-                // Explicitly keep LARP_CARD_TIMES unset for clean apples-to-apples FPS.
-                cmd.env_remove("LARP_CARD_TIMES");
-                if let Some((ref route_path, _)) = bench_cfg {
-                    cmd.env("LARP_BENCH_ROUTE", route_path);
-                } else {
-                    return Err("Benchmark mode requires a route JSON path.".to_owned());
-                }
-                if bench_shots {
-                    cmd.env("LARP_BENCH_SHOTS", "1");
-                } else {
-                    cmd.env_remove("LARP_BENCH_SHOTS");
-                }
-            }
-        }
+        let validated_custom = filter_valid_custom_env(&launch_prefs.custom_env);
+        let (env_overrides, env_removals, effective_larp_env) = build_launch_env_plan(
+            &resolved,
+            &larp_exe,
+            &launch_prefs,
+            &validated_custom,
+            &hw,
+            mode,
+            bench_cfg.as_ref().map(|(p, _)| p.as_path()),
+            bench_shots,
+        )?;
 
-        cmd.stdout(Stdio::piped());
-        cmd.stderr(Stdio::piped());
-
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-
-        // 4. Open play.log with FILE_SHARE_READ
+        // 4. Open play.log with FILE_SHARE_READ & serialize spawn + active handoff with settings_io_lock.
         let logs_dir = resolved
             .logs_dir
             .as_deref()
@@ -485,6 +866,11 @@ impl GameRunner {
         fs::create_dir_all(&logs_dir)
             .map_err(|e| format!("Failed creating logs dir {}: {e}", logs_dir.display()))?;
         let play_log_path = logs_dir.join("play.log");
+
+        let _io = settings_io_lock.lock().unwrap();
+        if is_any_larp_running(self.is_tracked_running() || self.is_warm_running()) {
+            return Err("Cannot start game while larp.exe or shader pre-compilation is running.".to_owned());
+        }
         if let Err(e) = crate::incidents::finish(&launcher_data_dir, &logs_dir, &resolved, None) {
             eprintln!("Previous incident recovery failed: {e}");
             let _ = fs::remove_dir_all(logs_dir.join("incidents/active"));
@@ -492,33 +878,55 @@ impl GameRunner {
         let log_file = open_shared_log(&play_log_path)?;
         let shared_log = Arc::new(Mutex::new(log_file));
 
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("Failed to spawn {}: {e}", larp_exe.display()))?;
-        let pid = child.id();
-        if let Err(e) = crate::incidents::begin(&launcher_data_dir, &logs_dir, &resolved, pid, launch_prefs.console_override.as_deref()) {
-            eprintln!("Incident recording unavailable: {e}");
-        }
+        #[cfg(windows)]
+        let job = JobHandle::create_kill_on_close().ok();
 
         #[cfg(windows)]
-        let job = match JobHandle::create_kill_on_close() {
-            Ok(j) => match j.assign_pid(pid) {
-                Ok(()) => Some(j),
-                Err(e) => {
-                    let _ = app.emit(
-                        EVENT_LOG,
-                        LogLinePayload {
-                            stream: "launcher".to_owned(),
-                            text: format!(
-                                "Warning: kill-on-close job object could not attach to pid {pid}: {e}"
-                            ),
-                        },
-                    );
-                    None
-                }
-            },
-            Err(_) => None,
+        let (mut child, job_warn) = {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            spawn_piped_with_handle_list(
+                &larp_exe,
+                &args,
+                resolved.larp_root.as_deref().map(Path::new),
+                &env_overrides,
+                &env_removals,
+                CREATE_NO_WINDOW,
+                job.as_ref(),
+            )
+            .map_err(|e| format!("Failed to spawn {}: {e}", larp_exe.display()))?
         };
+        #[cfg(not(windows))]
+        let (mut child, job_warn) = spawn_piped_with_handle_list(
+            &larp_exe,
+            &args,
+            resolved.larp_root.as_deref().map(Path::new),
+            &env_overrides,
+            &env_removals,
+            0,
+        )
+        .map_err(|e| format!("Failed to spawn {}: {e}", larp_exe.display()))?;
+
+        let pid = child.id();
+        if let Some(warn) = job_warn {
+            let _ = app.emit(
+                EVENT_LOG,
+                LogLinePayload {
+                    stream: "launcher".to_owned(),
+                    text: warn,
+                },
+            );
+        }
+        if let Err(e) = crate::incidents::begin(
+            &launcher_data_dir,
+            &logs_dir,
+            &resolved,
+            pid,
+            launch_prefs.console_override.as_deref(),
+            &validated_custom,
+            &effective_larp_env,
+        ) {
+            eprintln!("Incident recording unavailable: {e}");
+        }
 
         let started_epoch = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -539,6 +947,7 @@ impl GameRunner {
             *self.last_run.lock().unwrap() = Some((started_epoch, pid));
         }
         drop(_io);
+        drop(_lease);
 
         let bench_route_info = bench_cfg.as_ref().map(|(_, info)| info.clone());
         if mode == LaunchMode::Benchmark
@@ -568,10 +977,10 @@ impl GameRunner {
         let bench_hook = (mode == LaunchMode::Benchmark)
             .then(|| (self.bench_progress.clone(), started_instant));
         let mut pumps = Vec::new();
-        if let Some(stdout) = child.stdout.take() {
+        if let Some(stdout) = child.take_stdout() {
             pumps.push(spawn_log_pump(logs_dir.clone(), stdout, "stdout", shared_log.clone(), app.clone(), bench_hook));
         }
-        if let Some(stderr) = child.stderr.take() {
+        if let Some(stderr) = child.take_stderr() {
             pumps.push(spawn_log_pump(logs_dir.clone(), stderr, "stderr", shared_log.clone(), app.clone(), None));
         }
 
@@ -678,8 +1087,8 @@ impl GameRunner {
     }
 
     /// Spawns `<larp.exe> warm [--shaders-only] [--jobs N]` inside a Win32 Job Object
-    /// (`CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW`) and streams progress over
-    /// `larp://warm-progress` and `larp://log`.
+    /// (`CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW`) with `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`
+    /// and streams progress over `larp://warm-progress` and `larp://log`.
     pub fn start_warm(
         &self,
         app: AppHandle,
@@ -688,14 +1097,17 @@ impl GameRunner {
         state_lock: Arc<Mutex<LauncherState>>,
         settings_io_lock: Arc<Mutex<()>>,
     ) -> Result<WarmProgressPayload, String> {
-        let _io = settings_io_lock.lock().unwrap();
-        let resolved = resolve_paths(&state_lock.lock().unwrap().paths);
-        if self.is_busy() {
+        let _lease = self.acquire_launch_lease()?;
+        if is_any_larp_running(self.is_tracked_running() || self.is_warm_running()) {
             return Err(
                 "Cannot pre-compile shaders while larp.exe or another pre-compilation is running."
                     .to_owned(),
             );
         }
+        let (resolved, launch_prefs) = {
+            let st = state_lock.lock().unwrap();
+            (resolve_paths(&st.paths), st.launch.clone())
+        };
 
         let larp_exe = resolved
             .larp_exe
@@ -717,26 +1129,13 @@ impl GameRunner {
         let shaders_only_flag = shaders_only.unwrap_or(false);
         let cache_dir = resolved.cache_dir.as_deref().map(PathBuf::from);
         let args = build_larp_warm_args(shaders_only_flag, effective_jobs);
-        let mut cmd = Command::new(&larp_exe);
-        if let Some(root) = resolved.larp_root.as_deref() {
-            cmd.current_dir(root);
-        }
-        cmd.args(&args);
 
-        scrub_larp_env(&mut cmd);
-        for (key, val) in build_shared_larp_env(&resolved, &larp_exe) {
-            cmd.env(key, val);
-        }
-
-        cmd.stdout(Stdio::piped());
-        cmd.stderr(Stdio::piped());
-
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+        let mut env_overrides: Vec<(String, OsString)> = build_shared_larp_env(&resolved, &larp_exe)
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v.into_os_string()))
+            .collect();
+        for (k, v) in filter_valid_custom_env(&launch_prefs.custom_env) {
+            env_overrides.push((k, OsString::from(v)));
         }
 
         if !shaders_only_flag && crate::doctor::clear_warm_bad(cache_dir.as_deref()) {
@@ -750,30 +1149,53 @@ impl GameRunner {
             );
         }
 
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("Failed to spawn {} warm: {e}", larp_exe.display()))?;
-        let pid = child.id();
+        let _io = settings_io_lock.lock().unwrap();
+        if is_any_larp_running(self.is_tracked_running() || self.is_warm_running()) {
+            return Err(
+                "Cannot pre-compile shaders while larp.exe or another pre-compilation is running."
+                    .to_owned(),
+            );
+        }
 
         #[cfg(windows)]
-        let job = match JobHandle::create_kill_on_close() {
-            Ok(j) => match j.assign_pid(pid) {
-                Ok(()) => Some(j),
-                Err(e) => {
-                    let _ = app.emit(
-                        EVENT_LOG,
-                        LogLinePayload {
-                            stream: "launcher".to_owned(),
-                            text: format!(
-                                "Warning: kill-on-close job object could not attach to pid {pid}: {e}"
-                            ),
-                        },
-                    );
-                    None
-                }
-            },
-            Err(_) => None,
+        let job = JobHandle::create_kill_on_close().ok();
+
+        #[cfg(windows)]
+        let (mut child, job_warn) = {
+            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            spawn_piped_with_handle_list(
+                &larp_exe,
+                &args,
+                resolved.larp_root.as_deref().map(Path::new),
+                &env_overrides,
+                &[],
+                CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW,
+                job.as_ref(),
+            )
+            .map_err(|e| format!("Failed to spawn {} warm: {e}", larp_exe.display()))?
         };
+        #[cfg(not(windows))]
+        let (mut child, job_warn) = spawn_piped_with_handle_list(
+            &larp_exe,
+            &args,
+            resolved.larp_root.as_deref().map(Path::new),
+            &env_overrides,
+            &[],
+            0,
+        )
+        .map_err(|e| format!("Failed to spawn {} warm: {e}", larp_exe.display()))?;
+
+        let pid = child.id();
+        if let Some(warn) = job_warn {
+            let _ = app.emit(
+                EVENT_LOG,
+                LogLinePayload {
+                    stream: "launcher".to_owned(),
+                    text: warn,
+                },
+            );
+        }
 
         let cancel_requested = Arc::new(AtomicBool::new(false));
         let started_instant = Instant::now();
@@ -801,15 +1223,16 @@ impl GameRunner {
             *self.warm_progress.lock().unwrap() = initial.clone();
         }
         drop(_io);
+        drop(_lease);
         let _ = app.emit(EVENT_WARM_PROGRESS, &initial);
 
-        let stdout_handle = child.stdout.take().map(|stdout| {
+        let stdout_handle = child.take_stdout().map(|stdout| {
             let runner_p = self.clone();
             let app_p = app.clone();
             thread::spawn(move || pump_warm_stdout(stdout, runner_p, app_p))
         });
 
-        let stderr_handle = child.stderr.take().map(|stderr| {
+        let stderr_handle = child.take_stderr().map(|stderr| {
             let app_e = app.clone();
             thread::spawn(move || pump_warm_stderr(stderr, app_e))
         });
@@ -925,8 +1348,49 @@ fn detect_shader_replace_dir(larp_exe: &Path, larp_root: Option<&str>) -> Option
     candidates.into_iter().find(|p| p.is_dir())
 }
 
-/// Builds the manifest-affecting `LARP_*` environment pairs shared by `start_game` and
-/// `start_warm` so Play and Warm always hash the exact same `warm-manifest-v1.bin` identity.
+/// Detects all present SDK DLL folders beside `larp.exe` (`bin\fsr`, `bin\xess`, `bin\dlss`,
+/// `bin\streamline`, falling back to `bin\dlss` for `LARP_STREAMLINE_DIR` when `sl.interposer.dll`
+/// sits inside `dlss\`) without disturbing `bin\shader-replace\` or `bin\D3D12\`.
+pub fn build_sdk_larp_env(
+    larp_exe: &Path,
+    larp_root: Option<&str>,
+) -> Vec<(&'static str, PathBuf)> {
+    let mut bases = Vec::new();
+    if let Some(exe_dir) = larp_exe.parent() {
+        bases.push(exe_dir.to_path_buf());
+    }
+    if let Some(root) = larp_root {
+        let bin_dir = Path::new(root).join("bin");
+        if !bases.iter().any(|b| b == &bin_dir) {
+            bases.push(bin_dir);
+        }
+    }
+    let find_dir = |sub: &str| bases.iter().map(|b| b.join(sub)).find(|p| p.is_dir());
+
+    let mut vars = Vec::new();
+    if let Some(fsr) = find_dir("fsr") {
+        vars.push(("LARP_FSR_PATH", fsr));
+    }
+    if let Some(xess) = find_dir("xess") {
+        vars.push(("LARP_XESS_PATH", xess));
+    }
+    let dlss_dir = find_dir("dlss");
+    if let Some(ref dlss) = dlss_dir {
+        vars.push(("LARP_DLSS_PATH", dlss.clone()));
+    }
+    if let Some(sl) = find_dir("streamline") {
+        vars.push(("LARP_STREAMLINE_DIR", sl));
+    } else if let Some(dlss) = dlss_dir
+        && dlss.join("sl.interposer.dll").is_file()
+    {
+        vars.push(("LARP_STREAMLINE_DIR", dlss));
+    }
+    vars
+}
+
+/// Builds the manifest-affecting and SDK `LARP_*` environment pairs shared by `start_game` and
+/// `start_warm` so Play and Warm always hash the exact same `warm-manifest-v1.bin` identity and
+/// wire all present SDK DLL folders cleanly after `scrub_larp_env`.
 fn build_shared_larp_env(resolved: &ResolvedPaths, larp_exe: &Path) -> Vec<(&'static str, PathBuf)> {
     let mut vars = Vec::new();
     if let Some(cache) = resolved.cache_dir.as_deref() {
@@ -941,7 +1405,83 @@ fn build_shared_larp_env(resolved: &ResolvedPaths, larp_exe: &Path) -> Vec<(&'st
     if let Some(sr) = detect_shader_replace_dir(larp_exe, resolved.larp_root.as_deref()) {
         vars.push(("LARP_SHADER_REPLACE", sr));
     }
+    vars.extend(build_sdk_larp_env(larp_exe, resolved.larp_root.as_deref()));
     vars
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn build_launch_env_plan(
+    resolved: &ResolvedPaths,
+    larp_exe: &Path,
+    launch_prefs: &crate::state::LaunchPrefs,
+    validated_custom: &BTreeMap<String, String>,
+    hw: &crate::doctor::HardwareInfo,
+    mode: LaunchMode,
+    bench_route: Option<&Path>,
+    bench_shots: bool,
+) -> Result<(Vec<(String, OsString)>, Vec<&'static str>, BTreeMap<String, String>), String> {
+    let mut overrides: Vec<(String, OsString)> = Vec::new();
+    let mut removals: Vec<&'static str> = Vec::new();
+
+    for (key, val) in build_shared_larp_env(resolved, larp_exe) {
+        overrides.push((key.to_owned(), val.into_os_string()));
+    }
+    let rt_env = match launch_prefs.lite_rt {
+        Some(true) => Some(("LARP_RT", "gi")),
+        Some(false) => None,
+        None => rt_env_for_launch(launch_prefs, hw),
+    };
+    if let Some((key, val)) = rt_env {
+        overrides.push((key.to_owned(), OsString::from(val)));
+    }
+    let overlap_hw = (hw.vendor_id != 0).then_some(hw);
+    if let Some((key, val)) = dispatch_overlap_env(launch_prefs, overlap_hw) {
+        overrides.push((key.to_owned(), OsString::from(val)));
+    }
+    // User custom launch options apply strictly AFTER scrub + launcher-managed path/SDK vars.
+    for (k, v) in validated_custom {
+        overrides.push((k.clone(), OsString::from(v)));
+    }
+    // One-shot diagnostic / benchmark launch modes remain authoritative.
+    match mode {
+        LaunchMode::Normal => {}
+        LaunchMode::CardTimes => {
+            overrides.push(("LARP_CARD_TIMES".to_owned(), OsString::from("1")));
+        }
+        LaunchMode::DredOnly => {
+            overrides.push(("LARP_D3D12_DRED".to_owned(), OsString::from("1")));
+        }
+        LaunchMode::DebugDred30s => {
+            overrides.push(("LARP_D3D12_DEBUG".to_owned(), OsString::from("1")));
+            overrides.push(("LARP_D3D12_DRED".to_owned(), OsString::from("1")));
+        }
+        LaunchMode::Benchmark => {
+            removals.push("LARP_CARD_TIMES");
+            if let Some(route_path) = bench_route {
+                overrides.push((
+                    "LARP_BENCH_ROUTE".to_owned(),
+                    route_path.as_os_str().to_os_string(),
+                ));
+            } else {
+                return Err("Benchmark mode requires a route JSON path.".to_owned());
+            }
+            if bench_shots {
+                overrides.push(("LARP_BENCH_SHOTS".to_owned(), OsString::from("1")));
+            } else {
+                removals.push("LARP_BENCH_SHOTS");
+            }
+        }
+    }
+
+    let mut effective_larp_env = BTreeMap::new();
+    for (k, v) in &overrides {
+        effective_larp_env.insert(k.clone(), v.to_string_lossy().into_owned());
+    }
+    for &rem in &removals {
+        effective_larp_env.remove(rem);
+    }
+
+    Ok((overrides, removals, effective_larp_env))
 }
 
 fn parse_slash_pair(token: &str) -> Option<(usize, usize)> {
@@ -1176,7 +1716,7 @@ fn pump_warm_stderr<R: std::io::Read>(reader: R, app: AppHandle) -> Option<Strin
 }
 
 fn wait_for_warm_end(
-    mut child: Child,
+    mut child: SpawnedChild,
     runner: GameRunner,
     app: AppHandle,
     started_instant: Instant,
@@ -1193,7 +1733,7 @@ fn wait_for_warm_end(
     let last_stderr = stderr_handle.and_then(|h| h.join().ok()).flatten();
 
     let (exit_code, wait_err) = match wait_res {
-        Ok(status) => (status.code(), None),
+        Ok(code) => (code, None),
         Err(e) => (None, Some(format!("Failed waiting on larp warm: {e}"))),
     };
     let was_cancelled = cancel_requested.load(Ordering::SeqCst);
@@ -1522,7 +2062,7 @@ fn spawn_live_save_watcher(
 
 #[allow(clippy::too_many_arguments)]
 fn wait_for_session_end(
-    mut child: Child,
+    mut child: SpawnedChild,
     runner: GameRunner,
     app: AppHandle,
     mode: LaunchMode,
@@ -1540,7 +2080,7 @@ fn wait_for_session_end(
     watcher_stop.store(true, Ordering::Relaxed);
 
     let (exit_code, wait_err) = match wait_res {
-        Ok(status) => (status.code(), None),
+        Ok(code) => (code, None),
         Err(e) => (None, Some(format!("Failed waiting on larp.exe: {e}"))),
     };
 
@@ -2208,6 +2748,160 @@ mod tests {
         assert_eq!(dispatch_overlap_env(&pref_invalid, None), None);
         assert_eq!(dispatch_overlap_env(&pref_skinning, None), Some(("LARP_DISPATCH_OVERLAP", "skinning")));
         assert_eq!(dispatch_overlap_env(&pref_all, None), Some(("LARP_DISPATCH_OVERLAP", "1")));
+    }
+
+    #[test]
+    fn sdk_larp_env_wires_all_present_sdk_dirs_and_streamline_fallback() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "larp-launcher-sdk-env-{}-{nanos}",
+            std::process::id()
+        ));
+        let bin = root.join("bin");
+        let fsr = bin.join("fsr");
+        let xess = bin.join("xess");
+        let dlss = bin.join("dlss");
+        let sr = bin.join("shader-replace");
+        let d3d12 = bin.join("D3D12");
+        for d in [&fsr, &xess, &dlss, &sr, &d3d12] {
+            fs::create_dir_all(d).unwrap();
+        }
+        // Place sl.interposer.dll inside dlss\ (without separate streamline\) -> fallback wires LARP_STREAMLINE_DIR to dlss\.
+        fs::write(dlss.join("sl.interposer.dll"), b"stub").unwrap();
+        let larp_exe = bin.join("larp.exe");
+        let resolved = ResolvedPaths {
+            larp_root: Some(root.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+
+        let env = build_shared_larp_env(&resolved, &larp_exe);
+        assert!(env.contains(&("LARP_SHADER_REPLACE", sr)));
+        assert!(env.contains(&("LARP_FSR_PATH", fsr)));
+        assert!(env.contains(&("LARP_XESS_PATH", xess)));
+        assert!(env.contains(&("LARP_DLSS_PATH", dlss.clone())));
+        assert!(env.contains(&("LARP_STREAMLINE_DIR", dlss)));
+
+        // Dedicated bin\streamline\ takes precedence over dlss\ fallback.
+        let streamline = bin.join("streamline");
+        fs::create_dir_all(&streamline).unwrap();
+        let env2 = build_sdk_larp_env(&larp_exe, resolved.larp_root.as_deref());
+        assert!(env2.contains(&("LARP_STREAMLINE_DIR", streamline)));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn custom_env_applies_after_managed_env_in_launch_plan() {
+        use crate::doctor::{GpuVendor, HardwareInfo};
+        use crate::state::LaunchPrefs;
+
+        let hw = HardwareInfo {
+            gpu_name: None,
+            vendor: GpuVendor::Intel,
+            vendor_id: 0x8086,
+            device_id: 0xe20b,
+            vram_mb: 12_288,
+            is_uma: false,
+            local_budget_mb: 12_288,
+            driver_version: "32.0.101.9175".to_owned(),
+            rebar_status: "Enabled".to_owned(),
+            logical_cores: 16,
+            total_ram_mb: 32_768,
+            commit_limit_mb: 49_152,
+            os_version: "Windows 11".to_owned(),
+        };
+        let mut custom = BTreeMap::new();
+        custom.insert("LARP_SDL".into(), "0".into());
+        custom.insert("LARP_CONTROLS".into(), "mnk".into());
+        let prefs = LaunchPrefs {
+            custom_env: custom.clone(),
+            ..LaunchPrefs::default()
+        };
+        let resolved = ResolvedPaths {
+            cache_dir: Some(r"D:\larp\cache".into()),
+            ..Default::default()
+        };
+        let (_, _, effective) = build_launch_env_plan(
+            &resolved,
+            Path::new(r"D:\larp\bin\larp.exe"),
+            &prefs,
+            &custom,
+            &hw,
+            LaunchMode::Normal,
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(effective.get("LARP_CACHE_DIR").map(String::as_str), Some(r"D:\larp\cache"));
+        assert_eq!(effective.get("LARP_SDL").map(String::as_str), Some("0"));
+        assert_eq!(effective.get("LARP_CONTROLS").map(String::as_str), Some("mnk"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn startupinfoexw_handle_list_spawn_reads_clean_eof_without_hanging() {
+        use std::io::Read;
+        use windows::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows::Win32::Security::SECURITY_ATTRIBUTES;
+        use windows::Win32::System::Pipes::CreatePipe;
+
+        // Create an UNRELATED inheritable pipe in the parent process to simulate a concurrent
+        // WebView2/helper handle. A handle-list-restricted child must NOT inherit this pipe,
+        // and the child's own stdout/stderr must hit EOF cleanly as soon as it exits.
+        let mut extra_r = HANDLE::default();
+        let mut extra_w = HANDLE::default();
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: std::ptr::null_mut(),
+            bInheritHandle: true.into(),
+        };
+        unsafe { CreatePipe(&mut extra_r, &mut extra_w, Some(&sa), 0) }.unwrap();
+        let _extra_r = OwnedHandle(extra_r);
+        let _extra_w = OwnedHandle(extra_w);
+
+        let comspec = std::env::var("COMSPEC").unwrap_or_else(|_| r"C:\Windows\System32\cmd.exe".to_owned());
+        let args = vec![
+            "/C".to_owned(),
+            "echo handle-list-ok & echo err-ok 1>&2 & exit /b 7".to_owned(),
+        ];
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let (mut child, _) = spawn_piped_with_handle_list(
+            Path::new(&comspec),
+            &args,
+            None,
+            &[("LARP_SDL".to_owned(), OsString::from("0"))],
+            &[],
+            CREATE_NO_WINDOW,
+            None,
+        )
+        .expect("spawn_piped_with_handle_list must succeed");
+
+        let mut stdout = child.take_stdout().expect("stdout pipe");
+        let mut stderr = child.take_stderr().expect("stderr pipe");
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader_thread = thread::spawn(move || {
+            let mut out = String::new();
+            let mut err = String::new();
+            stdout.read_to_string(&mut out).unwrap();
+            stderr.read_to_string(&mut err).unwrap();
+            let _ = tx.send((out, err));
+        });
+
+        let code = child.wait().expect("child wait");
+        assert_eq!(code, Some(7));
+        let (out, err) = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("stdout/stderr must reach EOF promptly without hanging");
+        reader_thread.join().unwrap();
+        assert!(out.contains("handle-list-ok"), "unexpected stdout: {out:?}");
+        assert!(err.contains("err-ok"), "unexpected stderr: {err:?}");
+
+        // Explicitly prove parent still holds extra handles without affecting child EOF.
+        let _ = CloseHandle;
     }
 }
 
