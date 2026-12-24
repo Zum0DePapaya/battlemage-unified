@@ -498,6 +498,46 @@ fn rule_for_host(h: u64, nvidia: bool, intel: bool, intel_xe_hpg: bool) -> Optio
     WHOLE.iter().find(|e| e.0 == h).map(|e| e.1)
 }
 
+/// `tiled_lighting:CS_GenerateMaterialMasks` (`#f0c91b4d2578f5bf`), by container header
+/// digest (`Container::digest`, DXBC bytes `4..20`). Strictly this one proven digest is
+/// tried first as pinned 32-lane [`Rule::LanePairs`] on native Windows Intel 32-lane hosts,
+/// with fail-closed fallback to the normal lowering path (`ASTRA_BATCH_2_SHADERS.md` Item 6.8).
+pub(super) const INTEL_PAIRS_DIGEST: [u8; 16] = [
+    0xe0, 0x06, 0xfc, 0x6e, 0x5e, 0x9c, 0xd5, 0xed,
+    0x60, 0x11, 0x32, 0xd8, 0x1d, 0x76, 0xbf, 0xc2,
+];
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: synthetic DXBC header digest matched by [`intel_pairs_digest_match`] on this thread.
+    pub(super) static TEST_INTEL_PAIRS: std::cell::Cell<Option<[u8; 16]>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether `digest` matches the sole Astra-approved native Windows Intel pairs-first entry.
+pub(super) fn intel_pairs_digest_match(digest: &[u8; 16]) -> bool {
+    #[cfg(test)]
+    if let Some(d) = TEST_INTEL_PAIRS.get() {
+        return *digest == d;
+    }
+    *digest == INTEL_PAIRS_DIGEST
+}
+
+/// Effective pairs-first predicate for `f0c91b4d2578f5bf`: native Windows Intel only,
+/// Wave32 host, Wave64 compute shader, and exact container digest match.
+pub(super) fn intel_pairs_first(
+    digest: &[u8; 16],
+    stage: crate::native::HwStage,
+    wave64: bool,
+    host_wave32: bool,
+    intel_windows: bool,
+) -> bool {
+    intel_windows
+        && host_wave32
+        && stage == crate::native::HwStage::Cs
+        && wave64
+        && intel_pairs_digest_match(digest)
+}
+
 /// [`rules_for`] of a program no table names.
 pub const NO_RULES: [u8; 32] = [0; 32];
 
@@ -569,7 +609,17 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     let program = super::translated_program(&c).ok();
     let r = rules(&c);
     let may_retry_wave32 = super::lower::host_runs_wave64() && !super::host_uses_wave32();
-    host_rules_digest(h, program.as_ref(), r, may_retry_wave32)
+    host_rules_digest_with_digest(h, c.digest, program.as_ref(), r, may_retry_wave32)
+}
+
+#[cfg(test)]
+fn host_rules_digest(
+    h: u64,
+    program: Option<&crate::native::NativeProgram>,
+    r: Rules,
+    may_retry_wave32: bool,
+) -> [u8; 32] {
+    host_rules_digest_with_digest(h, [0u8; 16], program, r, may_retry_wave32)
 }
 
 /// [`rules_digest`] on this host. `may_retry_wave32`: the host's widest waves are 64 lanes
@@ -578,15 +628,17 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
 /// that retry runs through (the 32-lane CODE rules, `own_bits.rs`, `bitcode/pairs.rs`) are
 /// then in the digest as well, or an edit to them alone would serve the retried programs a
 /// translation made before it. The digest is the host's own wherever the two agree.
-fn host_rules_digest(
+fn host_rules_digest_with_digest(
     h: u64,
+    container_digest: [u8; 16],
     program: Option<&crate::native::NativeProgram>,
     r: Rules,
     may_retry_wave32: bool,
 ) -> [u8; 32] {
     let digest = |host_wave32: bool| {
-        rules_digest(
+        rules_digest_for_digest(
             h,
+            container_digest,
             program,
             r,
             host_wave32,
@@ -608,15 +660,28 @@ fn host_rules_digest(
     *both.finalize().as_bytes()
 }
 
+#[cfg(test)]
 fn rules_digest(
     h: u64,
     program: Option<&crate::native::NativeProgram>,
     r: Rules,
     host_wave32: bool,
+    tags: Option<&mut Vec<u64>>,
+) -> [u8; 32] {
+    rules_digest_for_digest(h, [0u8; 16], program, r, host_wave32, tags)
+}
+
+fn rules_digest_for_digest(
+    h: u64,
+    container_digest: [u8; 16],
+    program: Option<&crate::native::NativeProgram>,
+    r: Rules,
+    host_wave32: bool,
     #[cfg(test)] tags: Option<&mut Vec<u64>>,
 ) -> [u8; 32] {
-    rules_digest_with_scoped(
+    rules_digest_with_scoped_and_digest(
         h,
+        container_digest,
         program,
         r,
         host_wave32,
@@ -633,9 +698,45 @@ fn rules_digest(
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn rules_digest_with_scoped(
     h: u64,
+    program: Option<&crate::native::NativeProgram>,
+    r: Rules,
+    host_wave32: bool,
+    scoped_rayquery: &[u8; 32],
+    scoped_sites_plan: &[u8; 32],
+    scoped_alike: &[u8; 32],
+    scoped_own_bits: &[u8; 32],
+    scoped_pairs: &[u8; 32],
+    scoped_intersect: &[u8; 32],
+    scoped_perm: &[u8; 32],
+    scoped_counted: &[u8; 32],
+    tags: Option<&mut Vec<u64>>,
+) -> [u8; 32] {
+    rules_digest_with_scoped_and_digest(
+        h,
+        [0u8; 16],
+        program,
+        r,
+        host_wave32,
+        scoped_rayquery,
+        scoped_sites_plan,
+        scoped_alike,
+        scoped_own_bits,
+        scoped_pairs,
+        scoped_intersect,
+        scoped_perm,
+        scoped_counted,
+        tags,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rules_digest_with_scoped_and_digest(
+    h: u64,
+    container_digest: [u8; 16],
     program: Option<&crate::native::NativeProgram>,
     r: Rules,
     host_wave32: bool,
@@ -751,10 +852,11 @@ fn rules_digest_with_scoped(
         f.bytes(scoped_sites_plan);
         any = true;
     }
-    // Wave16 eligibility also consults alike::find for unpinned/extended compute shaders.
+    // Wave16 eligibility and restricted Xe-HPG unpin also consult alike::find.
     if l.alike
         || (super::intel_forms() & (super::INTEL_WAVE16_AGNOSTIC | super::INTEL_WAVE16_EXTENDED) != 0
             && program.is_some_and(|p| p.stage == crate::native::HwStage::Cs))
+        || super::lower::xe_hpg_unpin_program_gate(program, host_wave32)
     {
         push_tag!(12);
         f.bytes(scoped_alike);
@@ -768,12 +870,19 @@ fn rules_digest_with_scoped(
         f.bytes(scoped_own_bits);
         any = true;
     }
-    if host_wave32
+    let pairs_first = super::lower::host_intel_windows()
+        && host_wave32
+        && intel_pairs_digest_match(&container_digest)
+        && program.is_none_or(|p| p.stage == crate::native::HwStage::Cs && p.wave64);
+    let pairs_by_rule = host_wave32
         && rule_of(h) == Some(Rule::LanePairs)
-        && program.is_none_or(|p| p.stage == crate::native::HwStage::Cs && p.wave64)
-    {
+        && program.is_none_or(|p| p.stage == crate::native::HwStage::Cs && p.wave64);
+    if pairs_by_rule || pairs_first {
         push_tag!(14);
         f.bytes(scoped_pairs);
+        if pairs_first {
+            f.bytes(&container_digest);
+        }
         any = true;
     }
     let features = program.map_or(crate::gfx10::CodeFeatures::ALL, |p| {
@@ -1344,5 +1453,180 @@ mod tiled_shadow_tests {
         for h in SHADOWS {
             assert!(stripped_gone_of(h), "{h:#018x}");
         }
+    }
+}
+
+#[cfg(test)]
+mod w3a_tests {
+    use super::*;
+
+    fn cs_program(wave64: bool, threads: [u32; 3]) -> crate::native::NativeProgram {
+        crate::native::NativeProgram {
+            stage: crate::native::HwStage::Cs,
+            wave64,
+            vgprs: 8,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: crate::native::StageIo::Cs(crate::native::ComputeIo { rsrc2: 0, threads }),
+            code: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn intel_pairs_f0c91b4d_digest_gate_and_tag14_cache_key() {
+        const UNLISTED: u64 = 0xDEAD_BEEF_CAFE_0077;
+        let mut near_miss = INTEL_PAIRS_DIGEST;
+        near_miss[15] ^= 1;
+        let cs64 = cs_program(true, [64, 1, 1]);
+        let cs32 = cs_program(false, [64, 1, 1]);
+
+        // Pure predicate checks: exact digest + native Windows Intel + Wave32 host + Wave64 CS only.
+        assert!(intel_pairs_first(&INTEL_PAIRS_DIGEST, crate::native::HwStage::Cs, true, true, true));
+        assert!(!intel_pairs_first(&near_miss, crate::native::HwStage::Cs, true, true, true));
+        assert!(!intel_pairs_first(&INTEL_PAIRS_DIGEST, crate::native::HwStage::Cs, true, true, false));
+        assert!(!intel_pairs_first(&INTEL_PAIRS_DIGEST, crate::native::HwStage::Cs, true, false, true));
+        assert!(!intel_pairs_first(&INTEL_PAIRS_DIGEST, crate::native::HwStage::Cs, false, true, true));
+        assert!(!intel_pairs_first(&INTEL_PAIRS_DIGEST, crate::native::HwStage::Ps, true, true, true));
+
+        struct ResetIntel(Option<bool>, Option<u32>, Option<bool>);
+        impl Drop for ResetIntel {
+            fn drop(&mut self) {
+                super::super::lower::TEST_HOST_INTEL_WINDOWS.set(self.0);
+                super::super::lower::TEST_INTEL_FORMS.set(self.1);
+                super::super::lower::TEST_HOST_INTEL_XE_HPG.set(self.2);
+            }
+        }
+        let _r = ResetIntel(
+            super::super::lower::TEST_HOST_INTEL_WINDOWS.replace(Some(true)),
+            super::super::lower::TEST_INTEL_FORMS.replace(Some(0)),
+            super::super::lower::TEST_HOST_INTEL_XE_HPG.replace(Some(false)),
+        );
+
+        let k = [0x44u8; 32];
+        let p0 = [0x55u8; 32];
+        let mut p1 = p0;
+        p1[0] ^= 1;
+
+        // Native Windows Intel + exact digest -> Tag 14 emitted even when rule_of(UNLISTED) is None,
+        // and flipping scoped_pairs perturbs the rules digest.
+        let mut tags = Vec::new();
+        let d0 = rules_digest_with_scoped_and_digest(
+            UNLISTED, INTEL_PAIRS_DIGEST, Some(&cs64), Rules::default(), true,
+            &k, &k, &k, &k, &p0, &k, &k, &k, Some(&mut tags),
+        );
+        assert!(tags.contains(&14), "INTEL_PAIRS_DIGEST on Intel W32 must emit tag 14: {tags:?}");
+        let d1 = rules_digest_with_scoped_and_digest(
+            UNLISTED, INTEL_PAIRS_DIGEST, Some(&cs64), Rules::default(), true,
+            &k, &k, &k, &k, &p1, &k, &k, &k, None,
+        );
+        assert_ne!(d0, d1, "flipping scoped_pairs must perturb INTEL_PAIRS_DIGEST key");
+
+        // Near-miss digest does NOT emit tag 14 and is unaffected by scoped_pairs.
+        tags.clear();
+        let dm0 = rules_digest_with_scoped_and_digest(
+            UNLISTED, near_miss, Some(&cs64), Rules::default(), true,
+            &k, &k, &k, &k, &p0, &k, &k, &k, Some(&mut tags),
+        );
+        let dm1 = rules_digest_with_scoped_and_digest(
+            UNLISTED, near_miss, Some(&cs64), Rules::default(), true,
+            &k, &k, &k, &k, &p1, &k, &k, &k, None,
+        );
+        assert!(!tags.contains(&14), "near-miss digest must not emit tag 14");
+        assert_eq!(dm0, dm1);
+
+        // Wave32 CS does NOT emit tag 14.
+        tags.clear();
+        let _ = rules_digest_with_scoped_and_digest(
+            UNLISTED, INTEL_PAIRS_DIGEST, Some(&cs32), Rules::default(), true,
+            &k, &k, &k, &k, &p0, &k, &k, &k, Some(&mut tags),
+        );
+        assert!(!tags.contains(&14));
+
+        // Non-Intel (NV / AMD / Wine) negative control: Tag 14 stays off even for exact digest.
+        super::super::lower::TEST_HOST_INTEL_WINDOWS.set(Some(false));
+        tags.clear();
+        let dn0 = rules_digest_with_scoped_and_digest(
+            UNLISTED, INTEL_PAIRS_DIGEST, Some(&cs64), Rules::default(), true,
+            &k, &k, &k, &k, &p0, &k, &k, &k, Some(&mut tags),
+        );
+        let dn1 = rules_digest_with_scoped_and_digest(
+            UNLISTED, INTEL_PAIRS_DIGEST, Some(&cs64), Rules::default(), true,
+            &k, &k, &k, &k, &p1, &k, &k, &k, None,
+        );
+        assert!(!tags.contains(&14), "non-Intel host must not emit tag 14 for INTEL_PAIRS_DIGEST");
+        assert_eq!(dn0, dn1);
+    }
+
+    #[test]
+    fn xe_hpg_unpin_tag12_scoped_alike_key() {
+        const UNLISTED: u64 = 0xDEAD_BEEF_CAFE_0088;
+        let cs32 = cs_program(false, [32, 1, 1]);
+        let cs64 = cs_program(true, [64, 1, 1]);
+
+        struct Reset {
+            iw: Option<bool>,
+            xh: Option<bool>,
+            mw: Option<u32>,
+            ifm: Option<u32>,
+        }
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                super::super::lower::TEST_HOST_INTEL_WINDOWS.set(self.iw);
+                super::super::lower::TEST_HOST_INTEL_XE_HPG.set(self.xh);
+                super::super::lower::TEST_HOST_MIN_WAVE.set(self.mw);
+                super::super::lower::TEST_INTEL_FORMS.set(self.ifm);
+            }
+        }
+        let _r = Reset {
+            iw: super::super::lower::TEST_HOST_INTEL_WINDOWS.replace(Some(true)),
+            xh: super::super::lower::TEST_HOST_INTEL_XE_HPG.replace(Some(true)),
+            mw: super::super::lower::TEST_HOST_MIN_WAVE.replace(Some(8)),
+            ifm: super::super::lower::TEST_INTEL_FORMS.replace(Some(0)),
+        };
+
+        let k = [0x44u8; 32];
+        let a0 = [0x22u8; 32];
+        let mut a1 = a0;
+        a1[0] ^= 1;
+
+        // Xe-HPG + min_wave=8 + Wave32 CS -> Tag 12 active.
+        let mut tags = Vec::new();
+        let d0 = rules_digest_with_scoped_and_digest(
+            UNLISTED, [0; 16], Some(&cs32), Rules::default(), true,
+            &k, &k, &a0, &k, &k, &k, &k, &k, Some(&mut tags),
+        );
+        let d1 = rules_digest_with_scoped_and_digest(
+            UNLISTED, [0; 16], Some(&cs32), Rules::default(), true,
+            &k, &k, &a1, &k, &k, &k, &k, &k, None,
+        );
+        assert!(tags.contains(&12), "Xe-HPG min_wave=8 Wave32 CS must emit tag 12: {tags:?}");
+        assert_ne!(d0, d1);
+
+        // Wave64 CS does not hit Xe-HPG Wave32 unpin tag 12.
+        tags.clear();
+        let _ = rules_digest_with_scoped_and_digest(
+            UNLISTED, [0; 16], Some(&cs64), Rules::default(), true,
+            &k, &k, &a0, &k, &k, &k, &k, &k, Some(&mut tags),
+        );
+        assert!(!tags.contains(&12));
+
+        // B580 (!xe_hpg) negative control: tag 12 stays off (with intel_forms=0).
+        super::super::lower::TEST_HOST_INTEL_XE_HPG.set(Some(false));
+        tags.clear();
+        let _ = rules_digest_with_scoped_and_digest(
+            UNLISTED, [0; 16], Some(&cs32), Rules::default(), true,
+            &k, &k, &a0, &k, &k, &k, &k, &k, Some(&mut tags),
+        );
+        assert!(!tags.contains(&12), "B580 (!xe_hpg) must not trigger Xe-HPG unpin tag 12");
+
+        // min_wave == 0 negative control: tag 12 stays off.
+        super::super::lower::TEST_HOST_INTEL_XE_HPG.set(Some(true));
+        super::super::lower::TEST_HOST_MIN_WAVE.set(Some(0));
+        tags.clear();
+        let _ = rules_digest_with_scoped_and_digest(
+            UNLISTED, [0; 16], Some(&cs32), Rules::default(), true,
+            &k, &k, &a0, &k, &k, &k, &k, &k, Some(&mut tags),
+        );
+        assert!(!tags.contains(&12), "min_wave == 0 must not trigger Xe-HPG unpin tag 12");
     }
 }

@@ -383,6 +383,103 @@ impl Module {
         reads.next().is_none() && active_ors.next().is_none()
     }
 
+    /// Whether `v` is provably a lane index within the current lane's own 4-lane quad
+    /// (`(v & !3) == (waveGetLaneIndex() & !3)`), keeping quad-local reads safe at
+    /// SIMD8/16/32 on aligned 1D compute groups.
+    fn is_same_quad_lane(&self, v: V, lane_fn: Option<u32>, depth: u8) -> bool {
+        if depth == 0 {
+            return false;
+        }
+        let V::Inst(id) = v else {
+            return false;
+        };
+        match &self.insts[id as usize].op {
+            Op::Call(f, _) => Some(*f) == lane_fn,
+            Op::Bin(Bin::And, a, b) => {
+                let keeps_quad = |k: V| {
+                    self.int_value(k)
+                        .is_some_and(|m| (m as u32 & !3u32) == !3u32)
+                };
+                (self.is_same_quad_lane(*a, lane_fn, depth - 1) && keeps_quad(*b))
+                    || (self.is_same_quad_lane(*b, lane_fn, depth - 1) && keeps_quad(*a))
+            }
+            Op::Bin(Bin::Or | Bin::Xor, a, b) => {
+                let low_two_bits = |x: V| -> bool {
+                    if self.int_value(x).is_some_and(|k| k <= 3) {
+                        return true;
+                    }
+                    if let V::Inst(i) = x
+                        && let Op::Bin(Bin::And, p, q) = self.insts[i as usize].op
+                    {
+                        return self.int_value(p).is_some_and(|k| k <= 3)
+                            || self.int_value(q).is_some_and(|k| k <= 3);
+                    }
+                    false
+                };
+                (self.is_same_quad_lane(*a, lane_fn, depth - 1) && low_two_bits(*b))
+                    || (self.is_same_quad_lane(*b, lane_fn, depth - 1) && low_two_bits(*a))
+            }
+            _ => false,
+        }
+    }
+
+    /// Fail-closed post-optimization audit for restricted Xe-HPG (`0x56xx`, `min_wave == 8`)
+    /// unpinning (`ASTRA_BATCH_2_SHADERS.md` Item 7): verifies on the final optimized DXIL
+    /// that no generated votes, ballots, wave reductions, cross-quad reads, or unproven
+    /// first-lane reads survive.
+    pub(super) fn verify_xe_hpg_unpinned(
+        &self,
+        allow_quad: bool,
+        allowed_first_reads: &[V],
+    ) -> Option<()> {
+        let reached = self.reached();
+        let lane_fn = self.func_ids.get("dx.op.waveGetLaneIndex").copied();
+        for (bi, blk) in self.blocks.iter().enumerate() {
+            if !reached[bi] {
+                continue;
+            }
+            for &id in &blk.body {
+                let Op::Call(f, args) = &self.insts[id as usize].op else {
+                    continue;
+                };
+                let name = self.funcs[*f as usize].name.as_str();
+                if !(name.starts_with("dx.op.wave") || name.starts_with("dx.op.quad")) {
+                    continue;
+                }
+                match name {
+                    "dx.op.waveReadLaneFirst.i32" => {
+                        if !allowed_first_reads.contains(&V::Inst(id)) {
+                            return None;
+                        }
+                    }
+                    "dx.op.waveGetLaneIndex" => {
+                        if !allow_quad {
+                            return None;
+                        }
+                    }
+                    "dx.op.waveReadLaneAt.i32" => {
+                        if !allow_quad
+                            || !args
+                                .get(2)
+                                .is_some_and(|&lane| self.is_same_quad_lane(lane, lane_fn, 8))
+                        {
+                            return None;
+                        }
+                    }
+                    n if n.starts_with("dx.op.quadReadLaneAt") || n.starts_with("dx.op.quadOp") => {
+                        if !allow_quad {
+                            return None;
+                        }
+                    }
+                    // Reject any vote, ballot, wave reduction, prefix op, lane count,
+                    // first-lane test, or unknown wave/quad intrinsic.
+                    _ => return None,
+                }
+            }
+        }
+        Some(())
+    }
+
     /// Model a pure loop by its last iteration with arbitrary phis. Require
     /// disjoint, single-entry intervals. The caller rejects votes and writes
     /// anywhere in an interval and ignores the edges back to its entry.

@@ -48,6 +48,9 @@ use super::{
 };
 use crate::emit::shader::{ROOT_CBV_SPACE, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES};
 
+mod bounded_loops;
+mod guarded_facts;
+
 /// Dead-code elimination.
 pub const DEAD: u32 = 1;
 /// Constants folded, identities removed.
@@ -443,7 +446,7 @@ fn resolve(repl: &[Option<V>], mut v: V) -> V {
 }
 
 /// Replaces every value `op` reads by `f` of it.
-fn map_operands(op: &mut Op, mut f: impl FnMut(V) -> V) {
+pub(super) fn map_operands(op: &mut Op, mut f: impl FnMut(V) -> V) {
     match op {
         Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::Store(a, b) | Op::AtomicRmw(_, a, b) => {
             *a = f(*a);
@@ -462,6 +465,21 @@ fn map_operands(op: &mut Op, mut f: impl FnMut(V) -> V) {
             idx.iter_mut().for_each(|i| *i = f(*i));
         }
     }
+}
+
+/// Whether block `a` dominates block `b` under immediate dominators `idom`.
+pub(super) fn dominates(idom: &[usize], a: usize, mut b: usize) -> bool {
+    if idom.get(b).copied().unwrap_or(usize::MAX) == usize::MAX {
+        return false;
+    }
+    while b != a {
+        let next = idom[b];
+        if next == b || next == usize::MAX {
+            return false;
+        }
+        b = next;
+    }
+    true
 }
 
 /// What a call does besides returning its result.
@@ -516,6 +534,7 @@ impl Module {
                 let mut reached = None;
                 if passes & FOLD != 0 {
                     changed |= self.retype_float_phis();
+                    changed |= self.simplify_guarded_uses();
                     let pruned = self.prune();
                     changed |= pruned;
                     if changed {
@@ -548,6 +567,15 @@ impl Module {
         }
         if passes & RAW_FUSE != 0 {
             let effects = effects.as_deref().expect("effects computed");
+            if passes & DEAD != 0 {
+                if !dead_clean {
+                    self.drop_dead_insts(effects);
+                    dead_clean = true;
+                }
+                if self.shrink_raw_buffer_loads() {
+                    dead_clean = false;
+                }
+            }
             let limits = (passes & BOUNDED_BIAS != 0).then(|| HeapLimits {
                 title: crate::emit::view_title_limit(),
                 heap: crate::emit::view_heap_limit(),
@@ -559,10 +587,23 @@ impl Module {
         if passes & LEGACY_MUL_CLEAN != 0 && self.clean_legacy_mul() {
             dead_clean = false;
         }
+        if passes & (FOLD | DEAD) == (FOLD | DEAD)
+            && !self.blocks.is_empty()
+            && !crate::emit::loop_report()
+            && self.strip_bounded_loop_guards()
+        {
+            let _ = self.prune();
+            let _ = self.simplify_cfg(None);
+            dead_clean = false;
+        }
         if passes & DEAD != 0 {
             if !dead_clean {
                 let effects = effects.as_deref().expect("effects computed");
                 self.drop_dead_insts(effects);
+            }
+            if self.shrink_raw_buffer_loads() {
+                let effects = self.effects();
+                self.drop_dead_insts(&effects);
             }
             self.drop_unused_functions();
             self.drop_unused_tables();
@@ -1119,6 +1160,32 @@ impl Module {
         binding().unwrap_or(false)
     }
 
+    /// [`FIXED`]: whether `i` is a bounded raw-SRV directory read of
+    /// [`crate::emit::shader::SLOT_MEMORY`] (`t254`), verified with the full
+    /// [`Self::host_table_read`] raw annotation, singleton root binding
+    /// `[254, 254, ROOT_CBV_SPACE, 0]`, exact constant index `254`, and
+    /// `nonUniform = false`. Kept separate from [`Self::fixed_read`] so
+    /// uniform atomic reduction never treats `t254` loads as uniform.
+    fn fixed_memory_directory_read(&self, i: u32) -> bool {
+        use crate::emit::shader::SLOT_MEMORY;
+        if !self.host_table_read(i) {
+            return false;
+        }
+        let Op::Call(_, args) = &self.insts[i as usize].op else {
+            return false;
+        };
+        let Some(raw) = self.raw_srv(args[1]) else {
+            return false;
+        };
+        let Some(&[_bind, index, non_uniform]) =
+            self.dx_args(raw, "dx.op.createHandleFromBinding", 217)
+        else {
+            return false;
+        };
+        self.int_k(index) == Some((32, u64::from(SLOT_MEMORY)))
+            && self.int_k(non_uniform) == Some((1, 0))
+    }
+
     /// Per instruction: how the handles `createHandleFromHeap` makes with it as their index
     /// take it, [`UNIFORM_INDEX`] and [`NON_UNIFORM_INDEX`] (0: none does).
     ///
@@ -1345,9 +1412,9 @@ impl Module {
                 let class = self.class(effects, i);
                 let unchanging = match class {
                     Effect::Pure => passes & REUSE != 0,
-                    Effect::Reads => fixed
-                        .as_ref()
-                        .is_some_and(|(every, ff)| self.fixed_read(i, *every, ff)),
+                    Effect::Reads => fixed.as_ref().is_some_and(|(every, ff)| {
+                        self.fixed_read(i, *every, ff) || self.fixed_memory_directory_read(i)
+                    }),
                     _ => false,
                 };
                 if unchanging {
@@ -1887,8 +1954,48 @@ impl Module {
         any_changed
     }
 
+    /// Whether a `dx.op.*` name and arguments represent a pure value-only math
+    /// intrinsic safe to execute speculatively (never accesses descriptors,
+    /// resources, inputs, memory, or neighbor quad lanes, and never traps on
+    /// any bit pattern).
+    pub(super) fn is_speculatable_pure_call(&self, name: &str, args: &[V]) -> bool {
+        let base = name.split('.').next().unwrap_or(name);
+        let const_opcode = || match args.first() {
+            Some(&V::Const(c)) => match self.consts.get(c as usize) {
+                Some((_, Const::Int(op))) => Some(*op),
+                _ => None,
+            },
+            _ => None,
+        };
+        match base {
+            // Allow only pure per-lane math opcodes (6..=30); screen
+            // derivatives (`DerivCoarseX/Y` = 83..=84, `DerivFineX/Y` = 85..=86)
+            // read neighbor quad lanes and must not unwrap guarded operands.
+            "unary" => matches!(const_opcode(), Some(6..=30)),
+            // Allow only verified non-trapping `dx.op.binary` opcodes:
+            // `FMax` (35), `FMin` (36), `IMax` (37), `IMin` (38), `UMax` (39), `UMin` (40).
+            // Fail closed on any unknown or non-constant opcode.
+            "binary" => matches!(const_opcode(), Some(35..=40)),
+            "unaryBits"
+            | "tertiary"
+            | "quaternary"
+            | "isSpecialFloat"
+            | "legacyF16ToF32"
+            | "legacyF32ToF16"
+            | "bitcastI16toF16"
+            | "bitcastF16toI16"
+            | "makeDouble"
+            | "splitDouble"
+            | "dot2AddHalf"
+            | "dot2"
+            | "dot3"
+            | "dot4" => true,
+            _ => false,
+        }
+    }
+
     /// Whether instruction `i` must stay whatever reads it.
-    fn has_effect(&self, effects: &[Effect], i: u32) -> bool {
+    pub(super) fn has_effect(&self, effects: &[Effect], i: u32) -> bool {
         match &self.insts[i as usize].op {
             Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => true,
             Op::Call(f, _) => effects[*f as usize] == Effect::Writes,
@@ -3023,6 +3130,147 @@ impl Module {
             max,
             delta,
         })
+    }
+
+    /// Tightens `dx.op.rawBufferLoad.*` masks to the smallest legal contiguous
+    /// prefix `{1, 3, 7, 15}` covering all live in-mask extracted data lanes (`0..=3`),
+    /// preserving the exact byte address, element offset, alignment, and extract
+    /// indices (NO single-lane address rebase; `ASTRA_BATCH_2_SHADERS.md` Item 6.10).
+    fn shrink_raw_buffer_loads(&mut self) -> bool {
+        let n = self.insts.len();
+        if n == 0 || self.blocks.is_empty() {
+            return false;
+        }
+        let is_raw_load: Vec<bool> = self
+            .funcs
+            .iter()
+            .map(|f| f.name.starts_with("dx.op.rawBufferLoad.") && effect(f) == Effect::Reads)
+            .collect();
+        if !is_raw_load.iter().any(|&b| b) {
+            return false;
+        }
+
+        let reached = self.reached();
+        // Count live uses so dead `Extract` instructions before DCE do not pin high lanes.
+        let mut inst_uses = vec![0u32; n];
+        for (bi, blk) in self.blocks.iter().enumerate() {
+            if !reached[bi] {
+                continue;
+            }
+            for &id in blk.phis.iter().chain(&blk.body) {
+                for_each_operand(&self.insts[id as usize].op, |v| {
+                    if let V::Inst(src) = v {
+                        inst_uses[src as usize] = inst_uses[src as usize].saturating_add(1);
+                    }
+                });
+            }
+            if let Some(Term::CondBr(V::Inst(c), ..)) = blk.term {
+                inst_uses[c as usize] = inst_uses[c as usize].saturating_add(1);
+            }
+        }
+
+        // Bitmask of live extracted data lanes (bits 0..=3); `UNSAFE` marks any
+        // residency/status extract (`lane >= 4`) or aggregate/non-extract user.
+        const UNSAFE: u8 = 0xFF;
+        let mut lane_mask = vec![0u8; n];
+        let mut dead_extracts: Vec<(u32, u32, u32)> = Vec::new();
+
+        for (bi, blk) in self.blocks.iter().enumerate() {
+            if !reached[bi] {
+                continue;
+            }
+            for &id in blk.phis.iter().chain(&blk.body) {
+                match &self.insts[id as usize].op {
+                    Op::Extract(V::Inst(src), lane) if *lane < 4 => {
+                        if inst_uses[id as usize] == 0 {
+                            dead_extracts.push((id, *src, *lane));
+                            continue;
+                        }
+                        let slot = &mut lane_mask[*src as usize];
+                        if *slot != UNSAFE {
+                            *slot |= 1u8 << (*lane as u8);
+                        }
+                    }
+                    other => {
+                        for_each_operand(other, |v| {
+                            if let V::Inst(src) = v {
+                                lane_mask[src as usize] = UNSAFE;
+                            }
+                        });
+                    }
+                }
+            }
+            if let Some(Term::CondBr(V::Inst(c), ..)) = blk.term {
+                lane_mask[c as usize] = UNSAFE;
+            }
+        }
+
+        let mut patches: Vec<(usize, u8, u32)> = Vec::new();
+        for (bi, blk) in self.blocks.iter().enumerate() {
+            if !reached[bi] {
+                continue;
+            }
+            for &id in &blk.body {
+                let lm = lane_mask[id as usize];
+                if lm == 0 || lm == UNSAFE {
+                    continue;
+                }
+                let Op::Call(f, args) = &self.insts[id as usize].op else {
+                    continue;
+                };
+                if !is_raw_load[*f as usize] || args.len() != 6 {
+                    continue;
+                }
+                if self.int_k(args[0]) != Some((32, 139)) {
+                    continue;
+                }
+                // Strictly require a legal contiguous DXIL prefix mask `{1, 3, 7, 15}`
+                // and every live extract strictly inside `cur_mask`.
+                let Some((8, cur_mask @ (1 | 3 | 7 | 15))) = self.int_k(args[4]) else {
+                    continue;
+                };
+                let cur_mask = cur_mask as u8;
+                if (lm & !cur_mask) != 0 {
+                    continue;
+                }
+                let hi = 7 - lm.leading_zeros() as u8;
+                if hi >= 3 {
+                    continue;
+                }
+                let needed_mask = (1u8 << (hi + 1)) - 1;
+                if (needed_mask & !cur_mask) == 0 && needed_mask < cur_mask {
+                    patches.push((id as usize, needed_mask, u32::from(hi)));
+                }
+            }
+        }
+
+        if patches.is_empty() {
+            return false;
+        }
+
+        let mut drop_dead_ext = vec![false; n];
+        for (id, needed_mask, hi) in patches {
+            let mask_val = self.i8(needed_mask);
+            if let Op::Call(_, args) = &mut self.insts[id].op {
+                args[4] = mask_val;
+            }
+            for &(ext_id, src_id, lane) in &dead_extracts {
+                if src_id == id as u32 && lane > hi {
+                    drop_dead_ext[ext_id as usize] = true;
+                }
+            }
+        }
+
+        if drop_dead_ext.iter().any(|&d| d) {
+            for (bi, blk) in self.blocks.iter_mut().enumerate() {
+                if reached[bi] {
+                    blk.body.retain(|&id| {
+                        (id as usize) >= drop_dead_ext.len() || !drop_dead_ext[id as usize]
+                    });
+                }
+            }
+        }
+        true
     }
 
     /// [`RAW_FUSE`]: fuses consecutive same-block `dx.op.rawBufferLoad.{f32,i32}` calls
@@ -7839,5 +8087,426 @@ mod tests {
         assert_eq!(run_case(pos_k, Src::Raw, Sink::Log), 1);
         assert_eq!(run_case(pos_k, Src::Raw, Sink::MemStore), 1);
         assert_eq!(run_case(pos_k, Src::Raw, Sink::IndirectBitcast), 1);
+    }
+
+    #[test]
+    fn t254_fixed_read_singleton_mismatches_alias_stores_and_uniform_atomics() {
+        use crate::emit::shader::{MEMORY_PAGES, SLOT_FAULTS, SLOT_MEMORY};
+
+        let make_raw_load_pair = |lower: u32,
+                                  upper: u32,
+                                  space: u32,
+                                  class: u8,
+                                  index: Option<u32>,
+                                  non_uniform: bool,
+                                  props: [u32; 2],
+                                  bounded_offset: bool,
+                                  store_slot: u8|
+         -> usize {
+            let mut s = Shader::new(false);
+            s.threads = Some([32, 1, 1]);
+            let b = s.entry;
+            let b2 = s.m.new_block();
+            let (z, k3, k4, undef, mask3) = (
+                s.m.i32(0),
+                s.m.i32(3),
+                s.m.i32(4),
+                s.m.undef(s.t.i32),
+                s.m.i8(3),
+            );
+            let tid = s.op(b, "threadId.i32", Attr::ReadNone, s.t.i32, 93, &[z]);
+            let off = if bounded_offset {
+                let last = s.m.i32(MEMORY_PAGES - 1);
+                let page = s.op(b, "binary.i32", Attr::ReadNone, s.t.i32, 40, &[tid, last]);
+                s.m.bin(b, Bin::Shl, page, k3)
+            } else {
+                tid
+            };
+            let (c_lo, c_hi, c_sp, c_cl) = (
+                s.m.i32(lower),
+                s.m.i32(upper),
+                s.m.i32(space),
+                s.m.i8(class),
+            );
+            let bind = s.m.aggregate(s.t.bind, &[c_lo, c_hi, c_sp, c_cl]);
+            let idx = index.map_or(tid, |k| s.m.i32(k));
+            let nu = s.m.bool(non_uniform);
+            let h = s.op(
+                b,
+                "createHandleFromBinding",
+                Attr::ReadNone,
+                s.t.handle,
+                217,
+                &[bind, idx, nu],
+            );
+            let h = s.annotate(b, h, props[0], props[1]);
+            let l1 = s.op(
+                b,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                s.t.res_ret,
+                139,
+                &[h, off, undef, mask3, k4],
+            );
+            let e1 = s.m.extract(b, l1, 0);
+            let v1 = s.m.cast(b, Cast::Bitcast, e1, s.t.i32);
+            // Intervening unrelated UAV store (or fault UAV store u254).
+            let uav = s.root_uav_handle(store_slot);
+            let mask1 = s.m.i8(1);
+            s.op(
+                b,
+                "rawBufferStore.i32",
+                Attr::NoUnwind,
+                s.t.void,
+                140,
+                &[uav, z, undef, v1, undef, undef, undef, mask1, k4],
+            );
+            s.m.terminate(b, Term::Br(b2));
+            let l2 = s.op(
+                b2,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                s.t.res_ret,
+                139,
+                &[h, off, undef, mask3, k4],
+            );
+            let e2 = s.m.extract(b2, l2, 0);
+            let v2 = s.m.cast(b2, Cast::Bitcast, e2, s.t.i32);
+            let sum = s.m.bin(b2, Bin::Add, v1, v2);
+            s.op(
+                b2,
+                "rawBufferStore.i32",
+                Attr::NoUnwind,
+                s.t.void,
+                140,
+                &[uav, k4, undef, sum, undef, undef, undef, mask1, k4],
+            );
+            s.m.terminate(b2, Term::Ret);
+            s.m.optimise(FIXED | REUSE | FOLD | DEAD);
+            raw_loads_in(&s.m, b).len() + raw_loads_in(&s.m, b2).len()
+        };
+
+        let m = u32::from(SLOT_MEMORY);
+        // Valid singleton t254 raw SRV directory read IS reused across unrelated title UAV and fault UAV stores.
+        assert_eq!(make_raw_load_pair(m, m, ROOT_CBV_SPACE, 0, Some(m), false, [11, 0], true, 0), 1);
+        assert_eq!(make_raw_load_pair(m, m, ROOT_CBV_SPACE, 0, Some(m), false, [11, 0], true, SLOT_FAULTS), 1);
+
+        // Mismatched class (UAV=1), space (0), range ([254, 255]), index (0 or dynamic),
+        // non-uniform (true), non-raw annotation ({10, 0}), or unbounded offset MUST NOT reuse across stores.
+        assert_eq!(make_raw_load_pair(m, m, ROOT_CBV_SPACE, 1, Some(m), false, [11, 0], true, 0), 2);
+        assert_eq!(make_raw_load_pair(m, m, 0, 0, Some(m), false, [11, 0], true, 0), 2);
+        assert_eq!(make_raw_load_pair(m, m + 1, ROOT_CBV_SPACE, 0, Some(m), false, [11, 0], true, 0), 2);
+        assert_eq!(make_raw_load_pair(m, m, ROOT_CBV_SPACE, 0, Some(0), false, [11, 0], true, 0), 2);
+        assert_eq!(make_raw_load_pair(m, m, ROOT_CBV_SPACE, 0, None, false, [11, 0], true, 0), 2);
+        assert_eq!(make_raw_load_pair(m, m, ROOT_CBV_SPACE, 0, Some(m), true, [11, 0], true, 0), 2);
+        assert_eq!(make_raw_load_pair(m, m, ROOT_CBV_SPACE, 0, Some(m), false, [10, 0], true, 0), 2);
+        assert_eq!(make_raw_load_pair(m, m, ROOT_CBV_SPACE, 0, Some(m), false, [11, 0], false, 0), 2);
+
+        // Alias store to writable heap buffer MUST NOT reuse across stores.
+        {
+            let mut s = Shader::new(false);
+            let b = s.entry;
+            let (z, k4, undef, mask1) = (s.m.i32(0), s.m.i32(4), s.m.undef(s.t.i32), s.m.i8(1));
+            let h_uav = s.heap_handle(b, z, false, false, (0x100b, 0));
+            let l1 = s.op(b, "rawBufferLoad.i32", Attr::ReadOnly, s.t.res_ret, 139, &[h_uav, z, undef, mask1, k4]);
+            let v1 = s.m.extract(b, l1, 0);
+            s.op(b, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140, &[h_uav, z, undef, k4, undef, undef, undef, mask1, k4]);
+            let l2 = s.op(b, "rawBufferLoad.i32", Attr::ReadOnly, s.t.res_ret, 139, &[h_uav, z, undef, mask1, k4]);
+            let v2 = s.m.extract(b, l2, 0);
+            let sum = s.m.bin(b, Bin::Add, v1, v2);
+            s.op(b, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140, &[h_uav, k4, undef, sum, undef, undef, undef, mask1, k4]);
+            s.m.terminate(b, Term::Ret);
+            s.m.optimise(FIXED | LOADS | REUSE | FOLD | DEAD);
+            assert_eq!(raw_loads_in(&s.m, b).len(), 2, "heap alias load across store must not CSE");
+        }
+
+        // Uniform atomic reduction MUST stay untouched by t254 loads (even at uniform offset 0).
+        {
+            let mut s = Shader::new(false);
+            s.threads = Some([32, 1, 1]);
+            let b = s.entry;
+            let (z, k1, k4, undef, mask1) = (s.m.i32(0), s.m.i32(1), s.m.i32(4), s.m.undef(s.t.i32), s.m.i8(1));
+            let dir = s.root_srv_handle(SLOT_MEMORY);
+            let entry = s.op(b, "rawBufferLoad.i32", Attr::ReadOnly, s.t.res_ret, 139, &[dir, z, undef, mask1, k4]);
+            let addr = s.m.extract(b, entry, 0);
+            let uav = s.root_uav_handle(0);
+            s.op(b, "atomicBinOp.i32", Attr::NoUnwind, s.t.i32, 78, &[uav, z, addr, undef, undef, k1]);
+            s.m.terminate(b, Term::Ret);
+            assert!(
+                !s.m.reduce_uniform_atomic_adds([32, 1, 1]),
+                "t254 load must NEVER feed uniform atomic add reduction"
+            );
+        }
+    }
+
+    #[test]
+    fn guarded_facts_select_chains_phi_dominance_poison_and_boundaries() {
+        let count_selects_all = |m: &Module| -> usize {
+            m.blocks
+                .iter()
+                .flat_map(|b| &b.body)
+                .filter(|&&id| matches!(m.insts[id as usize].op, Op::Select(..)))
+                .count()
+        };
+
+        // 1. Nested select chain unwraps when inner select is only demanded under matching guard.
+        {
+            let Kit { mut m, b, reads, writes } = kit();
+            let (z, k1, k2, k3) = (m.i32(0), m.i32(1), m.i32(2), m.i32(3));
+            let r0 = m.call(b, reads, vec![z, k1]);
+            let x = m.call(b, reads, vec![z, k2]);
+            let y = m.call(b, reads, vec![z, k3]);
+            let g = m.cmp(b, pred::NE, r0, z);
+            let inner = m.select(b, g, x, y);
+            let outer = m.select(b, g, inner, k3);
+            m.call(b, writes, vec![outer, z]);
+            m.terminate(b, Term::Ret);
+            m.optimise(FOLD | DEAD);
+            assert_eq!(count_selects_all(&m), 1, "inner select must unwrap into x");
+        }
+
+        // 2. Mixed-user intersection: select used under `g` AND unguarded MUST NOT unwrap.
+        {
+            let Kit { mut m, b, reads, writes } = kit();
+            let (z, k1, k2, k3) = (m.i32(0), m.i32(1), m.i32(2), m.i32(3));
+            let r0 = m.call(b, reads, vec![z, k1]);
+            let x = m.call(b, reads, vec![z, k2]);
+            let y = m.call(b, reads, vec![z, k3]);
+            let g = m.cmp(b, pred::NE, r0, z);
+            let shared = m.select(b, g, x, y);
+            let outer = m.select(b, g, shared, k3);
+            m.call(b, writes, vec![outer, shared]);
+            m.terminate(b, Term::Ret);
+            m.optimise(FOLD | DEAD);
+            assert_eq!(count_selects_all(&m), 2, "mixed-user select must stay intact");
+        }
+
+        // 3. Strict PHI dominance: header condition `c` defined in same block as PHI `p`
+        //    must NOT unwrap back-edge `select(c, a, b)`.
+        {
+            let Kit { mut m, b, reads, writes } = kit();
+            let i32t = m.int(32);
+            let (z, k1, k2, k3) = (m.i32(0), m.i32(1), m.i32(2), m.i32(3));
+            let init_v = m.call(b, reads, vec![z, k1]);
+            let a = m.call(b, reads, vec![z, k2]);
+            let b_val = m.call(b, reads, vec![z, k3]);
+            let head = m.new_block();
+            let latch = m.new_block();
+            let exit = m.new_block();
+            m.terminate(b, Term::Br(head));
+            let p = m.phi(head, i32t);
+            let step = m.call(head, reads, vec![k1, z]);
+            let c = m.cmp(head, pred::NE, step, z);
+            m.terminate(head, Term::CondBr(c, latch, exit));
+            let v = m.select(latch, c, a, b_val);
+            m.terminate(latch, Term::Br(head));
+            m.set_phi(p, vec![(init_v, b), (v, latch)]);
+            let out = m.select(exit, c, p, k3);
+            m.call(exit, writes, vec![out, z]);
+            m.terminate(exit, Term::Ret);
+            m.optimise(FOLD | DEAD);
+            let V::Inst(pid) = p else { unreachable!() };
+            let Op::Phi(inc) = &m.insts[pid as usize].op else { panic!() };
+            assert!(
+                inc.iter().any(|&(val, from)| from == latch && val == v),
+                "same-block header condition must not unwrap back-edge select"
+            );
+        }
+
+        // 4. Astra poison fix (`guarded_facts.rs:287-288`): eager `and(g, rhs)` MUST NOT
+        //    unwrap selects when `rhs` depends on `Op::Load`, an `Effect::Reads` call,
+        //    integer shift, or `FpToSi` (false `g` cannot hide poison in `rhs`).
+        for kind in 0..4u8 {
+            let Kit { mut m, b, reads, writes } = kit();
+            let (i32t, f32t) = (m.int(32), m.float());
+            let (z, k1, k2) = (m.i32(0), m.i32(1), m.i32(2));
+            let r0 = m.call(b, reads, vec![z, k1]);
+            let g = m.cmp(b, pred::NE, r0, z);
+            let leaf = match kind {
+                0 => {
+                    let arr = m.array(4, i32t);
+                    let glb = m.global("lds_leaf", arr, 3);
+                    let ptr = m.element(b, glb, z);
+                    m.load(b, ptr)
+                }
+                _ => m.call(b, reads, vec![z, k2]),
+            };
+            let rhs = match kind {
+                0 | 1 => {
+                    let inner = m.select(b, g, leaf, z);
+                    m.cmp(b, pred::NE, inner, z)
+                }
+                2 => {
+                    let inner = m.select(b, g, leaf, z);
+                    let shifted = m.bin(b, Bin::Shl, k1, inner);
+                    m.cmp(b, pred::NE, shifted, z)
+                }
+                _ => {
+                    let xf = m.cast(b, Cast::Bitcast, leaf, f32t);
+                    let zf = m.f32(0.0f32.to_bits());
+                    let inner = m.select(b, g, xf, zf);
+                    let conv = m.cast(b, Cast::FpToSi, inner, i32t);
+                    m.cmp(b, pred::NE, conv, z)
+                }
+            };
+            let cond = m.bin(b, Bin::And, g, rhs);
+            let (tb, fb) = (m.new_block(), m.new_block());
+            m.terminate(b, Term::CondBr(cond, tb, fb));
+            m.call(tb, writes, vec![k1, z]);
+            m.terminate(tb, Term::Ret);
+            m.call(fb, writes, vec![z, z]);
+            m.terminate(fb, Term::Ret);
+            m.optimise(FOLD | DEAD);
+            assert_eq!(
+                count_selects_all(&m),
+                1,
+                "kind={kind}: eager `and` must NOT unwrap select over unproved/poison leaf"
+            );
+        }
+
+        // 5. Wave and screen-derivative boundaries MUST block demand propagation.
+        for is_deriv in [false, true] {
+            let Kit { mut m, b, reads, writes } = kit();
+            let i32t = m.int(32);
+            let (z, k1, k2, k3) = (m.i32(0), m.i32(1), m.i32(2), m.i32(3));
+            let r0 = m.call(b, reads, vec![z, k1]);
+            let x = m.call(b, reads, vec![z, k2]);
+            let y = m.call(b, reads, vec![z, k3]);
+            let g = m.cmp(b, pred::NE, r0, z);
+            let inner = m.select(b, g, x, y);
+            let crossed = if is_deriv {
+                let ft = m.func_ty(i32t, vec![i32t, i32t]);
+                let d_fn = m.function("dx.op.unary.f32", ft, Some(Attr::ReadNone), false);
+                let op83 = m.i32(83); // DerivCoarseX
+                m.call(b, d_fn, vec![op83, inner])
+            } else {
+                let ft = m.func_ty(i32t, vec![i32t, i32t]);
+                let w_fn = m.function("dx.op.waveReadLaneFirst.i32", ft, Some(Attr::NoUnwind), false);
+                let op118 = m.i32(118);
+                m.call(b, w_fn, vec![op118, inner])
+            };
+            let outer = m.select(b, g, crossed, k3);
+            m.call(b, writes, vec![outer, z]);
+            m.terminate(b, Term::Ret);
+            m.optimise(FOLD | DEAD);
+            assert_eq!(
+                count_selects_all(&m),
+                2,
+                "is_deriv={is_deriv}: wave/derivative call must block guarded demand propagation"
+            );
+        }
+    }
+
+    #[test]
+    fn raw_load_prefix_shrink_live_dead_status_malformed_no_rebase_and_fuse_order() {
+        let mask_and_off = |m: &Module, v: V| -> (u64, V) {
+            let V::Inst(id) = v else { panic!("expected inst") };
+            let Op::Call(_, args) = &m.insts[id as usize].op else { panic!("expected call") };
+            (m.int_k(args[4]).unwrap().1, args[2])
+        };
+
+        // 1. Live/dead extracts, status bit refusal, aggregate refusal, malformed mask refusal,
+        //    and single non-zero lane MUST NOT rebase (keeps byte offset + prefix mask 7).
+        {
+            let mut s = Shader::new(false);
+            let b = s.entry;
+            let h = s.root_srv_handle(SLOT_TABLES);
+            let uav = s.root_uav_handle(0);
+            let (off0, off16, off32, off48, off64, off80, undef, k4) = (
+                s.m.i32(0),
+                s.m.i32(16),
+                s.m.i32(32),
+                s.m.i32(48),
+                s.m.i32(64),
+                s.m.i32(80),
+                s.m.undef(s.t.i32),
+                s.m.i32(4),
+            );
+            let m15 = s.m.i8(15);
+            let m_bad = s.m.i8(6); // malformed non-prefix mask 0b0110
+            let m1 = s.m.i8(1);
+
+            // A: live lane 0 + dead extract of lane 3 -> shrinks to mask 1, dead extract dropped.
+            let r_a = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[h, off0, undef, m15, k4]);
+            let orig_off_a = mask_and_off(&s.m, r_a).1;
+            let xa = s.m.extract(b, r_a, 0);
+            let _dead_a3 = s.m.extract(b, r_a, 3);
+
+            // B: single non-zero lane 2 at offset 16 -> shrinks to prefix mask 7, MUST NOT rebase!
+            let r_b = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[h, off16, undef, m15, k4]);
+            let orig_off_b = mask_and_off(&s.m, r_b).1;
+            let xb = s.m.extract(b, r_b, 2);
+
+            // C: lane 4 residency status used -> must stay mask 15.
+            let r_c = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[h, off32, undef, m15, k4]);
+            let orig_off_c = mask_and_off(&s.m, r_c).1;
+            let xc = s.m.extract(b, r_c, 0);
+            let st_raw = s.m.extract(b, r_c, 4);
+            let st_c = s.m.cast(b, Cast::Bitcast, st_raw, s.t.f32);
+
+            // D: aggregate use via Select -> must stay mask 15.
+            let r_d = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[h, off48, undef, m15, k4]);
+            let orig_off_d = mask_and_off(&s.m, r_d).1;
+            let r_d2 = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[h, off64, undef, m15, k4]);
+            let tid = s.op(b, "threadId.i32", Attr::ReadNone, s.t.i32, 93, &[off0]);
+            let cond = s.m.cmp(b, pred::NE, tid, off0);
+            let picked = s.m.select(b, cond, r_d, r_d2);
+            let xd = s.m.extract(b, picked, 0);
+
+            // E: malformed mask 6 (0b0110) -> must stay untouched (6).
+            let r_e = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[h, off80, undef, m_bad, k4]);
+            let orig_off_e = mask_and_off(&s.m, r_e).1;
+            let xe = s.m.extract(b, r_e, 1);
+
+            let s1 = s.m.bin(b, Bin::Add, xa, xb);
+            let s2 = s.m.bin(b, Bin::Add, xc, st_c);
+            let s3 = s.m.bin(b, Bin::Add, xd, xe);
+            let s12 = s.m.bin(b, Bin::Add, s1, s2);
+            let tot = s.m.bin(b, Bin::Add, s12, s3);
+            let out = s.m.cast(b, Cast::Bitcast, tot, s.t.i32);
+            s.op(b, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140, &[uav, off0, undef, out, undef, undef, undef, m1, k4]);
+            s.m.terminate(b, Term::Ret);
+
+            s.m.optimise(ALL);
+
+            assert_eq!(mask_and_off(&s.m, r_a), (1, orig_off_a), "live lane 0 shrinks to mask 1");
+            assert_eq!(mask_and_off(&s.m, r_b), (7, orig_off_b), "single lane 2 shrinks to prefix 7 with identical offset (NO rebase)");
+            let V::Inst(xb_id) = xb else { panic!() };
+            assert!(matches!(s.m.insts[xb_id as usize].op, Op::Extract(_, 2)), "extract lane 2 must stay 2 (NO rebase)");
+            assert_eq!(mask_and_off(&s.m, r_c), (15, orig_off_c), "status bit lane 4 must keep mask 15");
+            assert_eq!(mask_and_off(&s.m, r_d), (15, orig_off_d), "aggregate use must keep mask 15");
+            assert_eq!(mask_and_off(&s.m, r_e), (6, orig_off_e), "malformed mask must not be rewritten");
+        }
+
+        // 2. Fusion ordering: mask=15 with only lane 0 live shrinks to mask=1 BEFORE RAW_FUSE,
+        //    enabling fusion with adjacent off=4 mask=1 into a single off=0 mask=3 load!
+        {
+            let mut s = Shader::new(false);
+            let b = s.entry;
+            let h = s.root_srv_handle(SLOT_TABLES);
+            let uav = s.root_uav_handle(0);
+            let (off0, off4, undef, k4, m15, m1) = (
+                s.m.i32(0),
+                s.m.i32(4),
+                s.m.undef(s.t.i32),
+                s.m.i32(4),
+                s.m.i8(15),
+                s.m.i8(1),
+            );
+            let l0 = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[h, off0, undef, m15, k4]);
+            let x0 = s.m.extract(b, l0, 0);
+            let l1 = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[h, off4, undef, m1, k4]);
+            let x1 = s.m.extract(b, l1, 0);
+            let sum_f = s.m.bin(b, Bin::Add, x0, x1);
+            let sum = s.m.cast(b, Cast::Bitcast, sum_f, s.t.i32);
+            s.op(b, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140, &[uav, off0, undef, sum, undef, undef, undef, m1, k4]);
+            s.m.terminate(b, Term::Ret);
+
+            s.m.optimise(MODULE | RAW_FUSE);
+            let loads = raw_loads_in(&s.m, b);
+            assert_eq!(loads.len(), 1, "shrunk mask=15 -> 1 must fuse with adjacent off=4 mask=1");
+            assert_eq!(loads[0].1, 3, "fused rawBufferLoad must have mask 3");
+            assert_eq!(loads[0].2, 4, "fused rawBufferLoad must have align 4");
+        }
     }
 }

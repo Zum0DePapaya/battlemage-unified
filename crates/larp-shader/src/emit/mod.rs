@@ -902,6 +902,20 @@ fn emit_forms(
             return local.map(|(shader, _)| shader);
         }
     }
+    // Native Windows Intel (`f0c91b4d2578f5bf` only): try pinned Wave32 lane-pairs first;
+    // on refusal or non-Wave32 width, fall back cleanly to the normal lowering path.
+    if by_hash::intel_pairs_first(
+        &c.digest,
+        native.stage,
+        native.wave64,
+        host_uses_wave32(),
+        lower::host_intel_windows(),
+    ) {
+        let paired = lane_pairs(c, native, p);
+        if matches!(&paired, Ok((_, Some(32)))) {
+            return paired.map(|(shader, _)| shader);
+        }
+    }
     let original = emit_program(c, native, p, st, io, res);
     // A console wave64 compute program on a host that runs the console's waves (64 lanes,
     // AMD) refused where not every lane runs: once more without its early-outs, then
@@ -1865,5 +1879,130 @@ mod no_live_quads_tests {
         assert!(is_depth_only_ps(&make(vec![Part { fourcc: FourCC::OSG1, offset: 0, data: &[] }])));
         // OSG1 with >= 1 elements (color output or explicit SV_Depth) -> depth_only = false.
         assert!(!is_depth_only_ps(&make(vec![Part { fourcc: FourCC::OSG1, offset: 0, data: &one }])));
+    }
+
+    #[test]
+    fn intel_pairs_first_pins_wave32_and_falls_back_on_refusal() {
+        use super::{by_hash, emit_forms, lower, shader};
+        use crate::native::{ComputeIo, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource};
+        use crate::{HwStage, io, ir, resource, structure};
+
+        let make_native = |body: &[u32], lds_dwords: u32| -> NativeProgram {
+            let mut words = vec![
+                0xBE80_0380u32 | (5 << 16), // s_mov_b32 s5, 0
+                (0x3Du32 << 26) | (0x02 << 18) | (8 << 6) | (4 >> 1),
+                125u32 << 25, // s_load_dwordx4 s[8:11], s[4:5], 0
+            ];
+            words.extend_from_slice(body);
+            words.extend_from_slice(&[
+                (0x38u32 << 26) | (0x1Cu32 << 18), // buffer_store_dword v0, off, s[8:11], 0
+                (128u32 << 24) | ((8u32 >> 2) << 16),
+                0xBF81_0000, // s_endpgm
+            ]);
+            let lds_blocks = lds_dwords.div_ceil(128);
+            NativeProgram {
+                stage: HwStage::Cs,
+                wave64: true,
+                vgprs: 4,
+                layout: vec![RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 0,
+                }],
+                used: vec![UsedResource {
+                    kind: ResourceType::Uav,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 4,
+                    slot: 0,
+                }],
+                io: StageIo::Cs(ComputeIo {
+                    rsrc2: (lds_blocks << 15) | (5 << 1),
+                    threads: [64, 1, 1],
+                }),
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            }
+        };
+
+        let synth_digest = [0xA5u8; 16];
+        let raw = [0u8; 32];
+        let container = Container {
+            digest: synth_digest,
+            version: (1, 0),
+            size: raw.len(),
+            parts: Vec::new(),
+            raw: &raw,
+        };
+
+        struct Reset {
+            iw: Option<bool>,
+            w32: Option<bool>,
+            ip: Option<[u8; 16]>,
+        }
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                lower::TEST_HOST_INTEL_WINDOWS.set(self.iw);
+                lower::TEST_HOST_WAVE32.set(self.w32);
+                by_hash::TEST_INTEL_PAIRS.set(self.ip);
+            }
+        }
+        let _r = Reset {
+            iw: lower::TEST_HOST_INTEL_WINDOWS.replace(Some(true)),
+            w32: lower::TEST_HOST_WAVE32.replace(Some(true)),
+            ip: by_hash::TEST_INTEL_PAIRS.replace(Some(synth_digest)),
+        };
+
+        // 1. Plain Wave64 [64,1,1] CS with cross-half `v_mbcnt_lo` + exact digest on Intel:
+        //    takes pinned Wave32 `lane_pairs` first (zero barriers, no LDS exchange!).
+        let pairable = make_native(&[0xD765_0000, 193 | (128 << 9)], 0); // v_mbcnt_lo_u32_b32 v0, -1, 0
+        let p = ir::build(&pairable.code, pairable.wave64, pairable.vgprs).expect("ir");
+        let st = structure::structure(&p).expect("st");
+        let io = io::raise(&p, &pairable).expect("io");
+        let res = resource::track(&p, &pairable.layout, pairable.stage, Some(&st)).expect("res");
+
+        let (intel_shader, intel_ops) = shader::recording(|| {
+            emit_forms(&container, &pairable, &p, &st, &io, &res).expect("intel paired")
+        });
+        assert_eq!(lower::dxil_wave_tag(&intel_shader.dxil), Some(32));
+        assert!(
+            !intel_ops.iter().any(|o| o == "barrier"),
+            "paired 64-thread CS must eliminate split-wave exchange barriers: {intel_ops:?}"
+        );
+
+        // Non-Intel (NV/AMD/Wine) bypasses pairs-first and keeps the normal split-wave path.
+        lower::TEST_HOST_INTEL_WINDOWS.set(Some(false));
+        let (other_shader, other_ops) = shader::recording(|| {
+            emit_forms(&container, &pairable, &p, &st, &io, &res).expect("non-intel normal")
+        });
+        assert_ne!(intel_shader.dxil, other_shader.dxil);
+        assert!(
+            other_ops.iter().any(|o| o == "barrier"),
+            "non-Intel host must bypass pairs-first: {other_ops:?}"
+        );
+
+        // 2. Refusal fallback: Wave64 [64,1,1] CS using real LDS (`ds_write_b32` + `ds_read_b32`)
+        //    is refused by `lane_pairs` and falls back cleanly to normal translation.
+        lower::TEST_HOST_INTEL_WINDOWS.set(Some(true));
+        let lds_refused = make_native(
+            &[
+                0x7E02_0280,             // v_mov_b32 v1, 0
+                0xD834_0000, 0x0000_0001, // ds_write_b32 v1, v0 (DS op 0x0D)
+                0xD8D8_0000, 0x0000_0001, // ds_read_b32 v0, v1  (DS op 0x36)
+            ],
+            16,
+        );
+        let p2 = ir::build(&lds_refused.code, lds_refused.wave64, lds_refused.vgprs).expect("ir2");
+        let st2 = structure::structure(&p2).expect("st2");
+        let io2 = io::raise(&p2, &lds_refused).expect("io2");
+        let res2 = resource::track(&p2, &lds_refused.layout, lds_refused.stage, Some(&st2)).expect("res2");
+        let fallback = emit_forms(&container, &lds_refused, &p2, &st2, &io2, &res2)
+            .expect("lane_pairs refusal must fall back cleanly to normal path");
+        assert!(!fallback.dxil.is_empty());
     }
 }

@@ -195,7 +195,7 @@ fn core_reaches_scoped_only_at_known_sites() {
         ("emit/lower.rs", "own_bits = super::own_bits::find(p, x.st);"),
         // Strike 2's unpinned compute check & Commit 1's extended Wave16 check are covered by rules_for tag 12.
         ("emit/lower.rs", "let Some(alike) = super::alike::find(self.x.p, self.x.st, &self.x.res.waterfall.reads) else {"),
-        ("emit/lower.rs", "&& counted.get_or_insert_with(|| super::counted::Counted::new(p)).passes(b, back).is_none();"),
+        ("emit/lower.rs", ".get_or_insert_with(|| super::counted::Counted::new(p, self.x.st))"),
         ("emit/lower.rs", "self.s.pair_lanes(MEETING_MODE).map_err(|w| unsupported(0, w))?;"),
         ("emit/lower.rs", "self.spanned(inst, live, |l| l.bvh(inst, b, i)).map_err(|why| unsupported(offset, why))?;"),
         ("emit/lower.rs", "return self.synthetic(inst, b, i, s).map_err(|why| unsupported(offset, why));"),
@@ -324,7 +324,7 @@ fn d1_test_harnesses_do_not_enter_sources_or_cache_keys() {
     let aux = larp_shader::aux_sources();
 
     // Exact source bucket cardinalities so accidental additions are caught immediately.
-    assert_eq!(core.len(), 30, "core sources() count changed unexpectedly");
+    assert_eq!(core.len(), 33, "core sources() count changed unexpectedly");
     assert_eq!(scoped.len(), 8, "scoped_sources() count changed unexpectedly");
     assert_eq!(aux.len(), 5, "aux_sources() count changed unexpectedly");
 

@@ -849,10 +849,14 @@ impl Shader {
 
     /// The finished container.
     pub fn finish(self) -> Vec<u8> {
-        self.finish_checked(None).expect("no speculative wave size")
+        self.finish_checked(None, None).expect("no speculative wave size")
     }
 
-    pub(super) fn finish_checked(mut self, wide_votes: Option<(usize, bool)>) -> Option<Vec<u8>> {
+    pub(super) fn finish_checked(
+        mut self,
+        wide_votes: Option<(usize, bool)>,
+        xe_hpg_unpinned: Option<(bool, &[V])>,
+    ) -> Option<Vec<u8>> {
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
         // The clean-up, before anything is declared about the code: a
@@ -874,6 +878,9 @@ impl Shader {
         }
         if let Some((count, allow_uniform_first_read)) = wide_votes {
             self.m.prove_wide_skips(count, allow_uniform_first_read)?;
+        }
+        if let Some((allow_quad, allowed_first_reads)) = xe_hpg_unpinned {
+            self.m.verify_xe_hpg_unpinned(allow_quad, allowed_first_reads)?;
         }
         let mut reduced_atomics = false;
         if passes != 0

@@ -38,6 +38,9 @@ mod perm;
 /// Dead old-lane-select elision on guarded VGPR writes (`INTEL_KEEP_OLD`).
 #[path = "lower/keep_old.rs"]
 mod keep_old;
+/// `v_dot4_i32_i8` and `v_dot4c_i32_i8` lowering, a child module likewise.
+#[path = "lower/dot.rs"]
+mod dot;
 #[cfg(test)]
 pub(super) use int_image_load_tests::{
     dxil_binops, dxil_entry_binops, dxil_raw_buffer_loads, dxil_selects,
@@ -718,6 +721,13 @@ struct Lower<'a> {
     /// Pre-lowering `WaveSize=16` for zero-LDS `wave32` compute shaders whose only cross-lane
     /// work is [`super::own_bits`]-proven `WaveActiveBitOr` loops (`INTEL_WAVE16_EXTENDED`).
     own_wave16: bool,
+    /// True on the [`Stop::ConsoleWave`] retry pass: disables speculative unpinning/wave16.
+    retry_console: bool,
+    /// Restricted Xe-HPG (`0x56xx`, `min_wave == 8`) speculative unpin (`wave_size = None`),
+    /// verified post-optimization on final DXIL or retried pinned via [`Stop::ConsoleWave`].
+    xe_hpg_unpinned: bool,
+    /// Whether the unpinned Xe-HPG compute shader uses proven 1D quad-local ops.
+    xe_hpg_quad: bool,
     /// Mesh: the thread index in the group (made in the entry block).
     flat: Option<V>,
     /// Mesh: emulated barycentrics' triangle outputs and LDS scratch ([`Self::tri_setup`]).
@@ -729,6 +739,8 @@ struct Lower<'a> {
     /// A group barrier before every LDS access (a console wave run as two host waves), but where
     /// `lds_left` leaves it out.
     split_lds: bool,
+    /// Guest LDS allocation is provably write-only via whitelisted disposable writes (`DEAD_LDS`).
+    dead_lds: bool,
     /// With `split_lds`, LDS accesses in lane branches: per IR block whether every lane runs
     /// it, and where the host waves meet at its start and before its exit ([`lds_meetings`]).
     lds_meet: Option<(Vec<bool>, Vec<Meetings>)>,
@@ -2262,6 +2274,52 @@ enum LdsFenceState {
     AfterWrite,
 }
 
+/// Explicit whitelist of disposable private LDS writes that have no destination,
+/// no GDS/GWS/sync/atomic/subword-RMW side effect, and only write full dwords to
+/// thread-group shared memory (`ASTRA_BATCH_2_SHADERS.md` Item 6.5).
+fn is_disposable_lds_write(inst: &Inst) -> bool {
+    let Fields::Ds { dst: None, gds: false, .. } = inst.fields else {
+        return false;
+    };
+    matches!(
+        inst.name(),
+        "ds_write_b32"
+            | "ds_write2_b32"
+            | "ds_write2st64_b32"
+            | "ds_write_b64"
+            | "ds_write2_b64"
+            | "ds_write2st64_b64"
+            | "ds_write_b96"
+            | "ds_write_b128"
+    )
+}
+
+/// Non-LDS DS lane-shuffle instructions that never touch thread-group memory.
+fn is_ds_lane_shuffle(inst: &Inst) -> bool {
+    matches!(inst.fields, Fields::Ds { gds: false, .. })
+        && matches!(
+            inst.name(),
+            "ds_swizzle_b32" | "ds_permute_b32" | "ds_bpermute_b32"
+        )
+}
+
+/// Whether `p`'s guest LDS allocation (`lds_dwords > 0`) is provably write-only
+/// and disposable: every `Fields::Ds` instruction is either a non-LDS lane shuffle
+/// or an explicitly whitelisted plain private LDS write, and no buffer/flat
+/// instruction can reach LDS indirectly.
+fn can_erase_dead_lds(p: &Program, lds_dwords: u32) -> bool {
+    if lds_dwords == 0 || super::by_hash::current_lowering() != Default::default() {
+        return false;
+    }
+    p.blocks.iter().flat_map(|b| &b.insts).all(|i| match &i.fields {
+        Fields::Ds { .. } => is_ds_lane_shuffle(i) || is_disposable_lds_write(i),
+        Fields::Buffer { lds: true, .. } | Fields::Flat { lds: true, .. } => false,
+        // Non-global FLAT instructions can alias LDS via the flat aperture.
+        Fields::Flat { .. } => i.name().starts_with("global_"),
+        _ => true,
+    })
+}
+
 /// Real LDS memory instruction (excluding `ds_swizzle`, `ds_(b)permute`, and `ds_nop`):
 /// `(reads, writes)`. Sub-dword writes (`ds_write_b8*`, `ds_write_b16*`) lower to atomic
 /// And/Or RMW on the containing dword and are classified as `(true, true)`.
@@ -2588,11 +2646,62 @@ static BARY_EMULATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 
 #[cfg(test)]
 thread_local! {
+    pub(super) static TEST_HOST_INTEL_WINDOWS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(super) static TEST_HOST_MIN_WAVE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
     pub(super) static TEST_HOST_INTEL_XE_HPG: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     pub(super) static TEST_HOST_DOUBLES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     pub(super) static TEST_BARYCENTRICS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     pub(super) static TEST_BARY_APPROX: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     pub(super) static TEST_BARY_EMULATE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Pure predicate: true only on native Windows Intel (never NVIDIA, AMD, Linux, or Wine/Proton).
+pub(super) fn host_intel_windows_for(intel: bool, wine: bool) -> bool {
+    cfg!(windows) && intel && !wine
+}
+
+/// Whether the host GPU is native Windows Intel (`cfg!(windows) && host_is_intel() && !on_wine()`).
+pub(super) fn host_intel_windows() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HOST_INTEL_WINDOWS.get() {
+        return on;
+    }
+    host_intel_windows_for(host_is_intel(), super::on_wine())
+}
+
+/// Hard outer gate for restricted Xe-HPG (`0x56xx` & `min_wave == 8`) compute unpinning
+/// (`ASTRA_BATCH_2_SHADERS.md` Item 7): checked BEFORE any analysis or resource adjustment.
+/// B580 (`!xe_hpg`), unknown `min_wave` (`0`), Wine, AMD, NVIDIA, Wave64, non-CS, and
+/// lane-pairs fail this gate unconditionally.
+pub(super) fn xe_hpg_unpin_gate_for(
+    intel_windows: bool,
+    xe_hpg: bool,
+    min_wave: u32,
+    host_wave32: bool,
+    stage: HwStage,
+    wave64: bool,
+    lane_pairs: bool,
+) -> bool {
+    intel_windows
+        && xe_hpg
+        && min_wave == 8
+        && host_wave32
+        && stage == HwStage::Cs
+        && !wave64
+        && !lane_pairs
+}
+
+/// Cache-key Tag 12 predicate mirroring [`xe_hpg_unpin_gate_for`] so edits to
+/// `emit/alike.rs` invalidate matching Xe-HPG Wave32 compute shaders.
+pub(super) fn xe_hpg_unpin_program_gate(
+    program: Option<&NativeProgram>,
+    host_wave32: bool,
+) -> bool {
+    host_intel_windows()
+        && host_intel_xe_hpg()
+        && host_min_wave() == 8
+        && host_wave32
+        && program.is_none_or(|p| p.stage == HwStage::Cs && !p.wave64)
 }
 
 thread_local! {
@@ -2855,10 +2964,11 @@ pub(super) fn xe2_forms(intel: bool, wine: bool, xe_hpg: bool, min_wave: u32) ->
     if !cfg!(windows) || !intel || wine {
         return 0;
     }
+    // `INTEL_MESH_ALLOC_COUNTS` (bit 18) stays reserved and off by default on native
+    // Windows Intel (`ASTRA_BATCH_2_SHADERS.md` Item 5 rollback).
     let mut forms = INTEL_SIZE_UNIFORM
         | INTEL_BARRIER_GROUP
         | INTEL_LEGACY_MUL_CONST
-        | INTEL_MESH_ALLOC_COUNTS
         | INTEL_ATOMIC_ADD_REDUCE;
     // Zero means the capability probe did not succeed.
     // `INTEL_WAVE16_EXTENDED` stays off by default after Virage regression testing.
@@ -3264,11 +3374,28 @@ pub fn set_host_max_wave(lanes: u32) {
     HOST_MAX_WAVE.store(lanes, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Known host `WaveLaneCountMax` (0 when unknown or not safe to assume Wave32).
+/// Never reports 32 when `LANE_PAIRS` is active or a test forces Wave64.
+pub(super) fn host_max_wave() -> u32 {
+    if LANE_PAIRS.get() {
+        return 64;
+    }
+    #[cfg(test)]
+    if let Some(wave32) = TEST_HOST_WAVE32.get() {
+        return if wave32 { 32 } else { 64 };
+    }
+    HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub fn set_host_min_wave(lanes: u32) {
     HOST_MIN_WAVE.store(lanes, std::sync::atomic::Ordering::Relaxed);
 }
 
 pub fn host_min_wave() -> u32 {
+    #[cfg(test)]
+    if let Some(min) = TEST_HOST_MIN_WAVE.get() {
+        return min;
+    }
     HOST_MIN_WAVE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
@@ -3852,6 +3979,8 @@ impl<'a> Lower<'a> {
         let ext_wave16 = !retry_console && intel_forms() & INTEL_WAVE16_EXTENDED != 0;
         // LDS accesses get a group barrier each (a console wave split in two host waves)
         let mut split_lds = false;
+        // Guest LDS written only via whitelisted disposable writes and never read.
+        let mut dead_lds = false;
         // with `split_lds`, LDS accesses in lane branches: the blocks every lane runs, and
         // where the host waves meet around those branches (`lds_meetings`)
         let mut lds_meet: Option<(Vec<bool>, Vec<Meetings>)> = None;
@@ -3875,6 +4004,12 @@ impl<'a> Lower<'a> {
             }
             // each host wave on its own, with no barrier but the console's ([`super::by_hash::OWN_BARRIERS`])
             let own_barriers = own_barriers.is_some() && LOCAL_WAVES.get();
+            // Whitelisted write-only private LDS: zero guest LDS before generated
+            // scratch (`exchange`, `halves`, `gone_slot`, `batch_slots`) is allocated.
+            dead_lds = can_erase_dead_lds(p, s.lds_dwords);
+            if dead_lds {
+                s.lds_dwords = 0;
+            }
             // Code reading other lanes needs the console's wave size and
             // lane order; so do lane masks read as numbers, and LDS shared
             // within one wave, where the console compiler leaves out barriers.
@@ -4154,6 +4289,7 @@ impl<'a> Lower<'a> {
         };
         let eligible_lds_fence = x.native.stage == HwStage::Cs
             && !split_lds
+            && !dead_lds
             && s.threads.is_some()
             && s.lds_dwords > 0
             && !super::by_hash::current_no_lds_fence();
@@ -4216,7 +4352,11 @@ impl<'a> Lower<'a> {
             wide_skip,
             flat_wave16,
             own_wave16,
+            retry_console,
+            xe_hpg_unpinned: false,
+            xe_hpg_quad: false,
             split_lds,
+            dead_lds,
             lds_meet,
             lds_left,
             lds_counts: [0; 2],
@@ -5342,6 +5482,200 @@ impl<'a> Lower<'a> {
         })
     }
 
+    /// Whether the compute threadgroup's host quad layout provably matches the console's
+    /// 4-lane linear quads (`[x, 1, 1]` with `x >= 8` and `x % 8 == 0`, no flattening hack).
+    fn quad_layout_matches(&self) -> bool {
+        matches!(self.s.threads, Some([x, 1, 1]) if x >= 8 && x % 8 == 0)
+    }
+
+    fn lane_constant_masks_outside_sections(&self) -> bool {
+        let st = self.x.st;
+        let whens = st.exits.iter().filter_map(|e| match *e {
+            LaneExit::Branch { when, .. } => Some(when),
+            _ => None,
+        });
+        let mut work: Vec<Bool> = st
+            .guards
+            .iter()
+            .enumerate()
+            .flat_map(|(b, g)| {
+                let b_secs = self.sections.get(&b);
+                g.iter().enumerate().filter_map(move |(i, &guard)| {
+                    if b_secs.is_some_and(|m| m.iter().any(|(&s, sec)| i >= s && i < sec.end)) {
+                        return None;
+                    }
+                    guard
+                })
+            })
+            .chain(whens)
+            .collect();
+        let (mut seen, mut joins) = (HashSet::new(), HashSet::new());
+        while let Some(g) = work.pop() {
+            if !seen.insert(g) {
+                continue;
+            }
+            for a in st.bools.support(g) {
+                match a {
+                    Atom::Opaque(..) | Atom::Constant(_) => return true,
+                    Atom::Phi(id) if joins.insert(id) => {
+                        if let Some(edges) = st.phi_masks.get(&id) {
+                            work.extend(edges.iter().copied());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        false
+    }
+
+    /// Restricted Xe-HPG (`0x56xx` & `min_wave == 8`) compute unpin (`wave_size = None`):
+    /// preserves pins for split exchanges, WaveWide, mask data, cross-quad reads,
+    /// wave-dependent reductions, LDS lockstep, fixed scratch, and derivatives without
+    /// proven 1D quad layout. Verified again on the final optimized DXIL in
+    /// [`Shader::finish_checked`] with fail-closed fallback via [`Stop::ConsoleWave`].
+    fn try_xe_hpg_unpin(&mut self, order: &[usize]) -> bool {
+        use super::wave::Shape;
+        if self.retry_console
+            || !xe_hpg_unpin_gate_for(
+                host_intel_windows(),
+                host_intel_xe_hpg(),
+                host_min_wave(),
+                host_uses_wave32(),
+                self.x.native.stage,
+                self.x.native.wave64,
+                LANE_PAIRS.get(),
+            )
+        {
+            return false;
+        }
+        if self.s.wave_size != Some(32)
+            || self.s.lds_dwords != 0
+            || self.split_lds
+            || self.intra_wave_lds
+            || self.blind_lds_fence
+            || self.exchange.is_some()
+            || self.halves.is_some()
+            || self.gone_slot.is_some()
+            || !self.x.st.wide.is_empty()
+            || !self.x.st.left.is_empty()
+            || self.wide_skip
+            || self.flat_wave16
+            || self.own_wave16
+            || self.lane_constant_masks_outside_sections()
+        {
+            return false;
+        }
+        let p = self.x.p;
+        let st = self.x.st;
+        let bool_has_lane_constant = |root: Bool| -> bool {
+            let mut work = vec![root];
+            let (mut seen, mut joins) = (HashSet::new(), HashSet::new());
+            while let Some(g) = work.pop() {
+                if !seen.insert(g) {
+                    continue;
+                }
+                for a in st.bools.support(g) {
+                    match a {
+                        Atom::Opaque(..) | Atom::Constant(_) => return true,
+                        Atom::Phi(id) if joins.insert(id) => {
+                            if let Some(edges) = st.phi_masks.get(&id) {
+                                work.extend(edges.iter().copied());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            false
+        };
+        let mut uses_quad = false;
+        for &b in order {
+            let b_secs = self.sections.get(&b);
+            for (i, inst) in p.blocks[b].insts.iter().enumerate() {
+                if let Some((&s, sec)) =
+                    b_secs.and_then(|m| m.iter().find(|&(&s, sec)| i >= s && i < sec.end))
+                {
+                    if i == s {
+                        // Reject any wave-dependent reduction/prefix/ballot leaving a section.
+                        for (&w, &shape) in &sec.shapes {
+                            if !self.section_out.contains(&w) {
+                                continue;
+                            }
+                            if !matches!(shape, Shape::K(_) | Shape::Value(_) | Shape::Masked(..)) {
+                                return false;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                let n = inst.name();
+                if implicit_derivatives(n) {
+                    if !self.quad_layout_matches() {
+                        return false;
+                    }
+                    uses_quad = true;
+                }
+                if n.starts_with("v_mbcnt")
+                    || matches!(n, "v_readlane_b32" | "v_writelane_b32")
+                    || n.contains("permute")
+                    || n.starts_with("v_permlane")
+                    || reads_mask_as_data(st, inst)
+                {
+                    return false;
+                }
+                if let Fields::Ds { offset0, offset1, .. } = &inst.fields {
+                    if n == "ds_swizzle_b32" {
+                        let offset = u32::from(*offset0) | (u32::from(*offset1) << 8);
+                        if !quad_swizzle(offset) || !self.quad_layout_matches() {
+                            return false;
+                        }
+                        uses_quad = true;
+                    } else if self.dead_lds && is_disposable_lds_write(inst) {
+                        // Erased private LDS write: no lockstep or communication.
+                    } else {
+                        return false;
+                    }
+                }
+                if let Fields::Valu(v) = &inst.fields {
+                    if let Some(dpp) = v.dpp {
+                        let is_quad = matches!(
+                            dpp,
+                            Dpp::Row {
+                                ctrl: 0..=0xFF,
+                                row_mask: 0xF,
+                                bank_mask: 0xF,
+                                ..
+                            }
+                        );
+                        if !is_quad || !self.quad_layout_matches() {
+                            return false;
+                        }
+                        uses_quad = true;
+                    }
+                    if n == "v_cndmask_b32"
+                        && matches!(
+                            v.src.get(2),
+                            Some(&Operand::Scalar { code, .. }) if inst
+                                .read(Reg::S(code))
+                                .is_some_and(|m| match st.masks.get(&m) {
+                                    None => true,
+                                    Some(&mb) => bool_has_lane_constant(mb),
+                                })
+                        )
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+        self.console_lanes = false;
+        self.s.wave_size = None;
+        self.xe_hpg_unpinned = true;
+        self.xe_hpg_quad = uses_quad;
+        true
+    }
+
     fn wave16_agnostic(&self) -> bool {
         // console_lanes already covers derivatives, DPP, swizzles, permutations,
         // mask data, lane constants and wide branches. Never undo a wave pin.
@@ -5389,13 +5723,17 @@ impl<'a> Lower<'a> {
             });
         }
         // Loop headers count iterations (`LOOP_LIMIT`), but those of loops
-        // that count to a literal (`super::counted`): they end by what
-        // the code states.
+        // that count to a literal or mask exit (`super::counted`): they end by what
+        // the code states. Preserve any explicit `LARP_SHADER_LOOP_LIMIT` diagnostic cap.
         let mut counted = None;
+        let explicit_limit = (super::loop_limit() != LOOP_LIMIT).then(super::loop_limit);
         for &b in &order {
             let back = |q: usize| self.block[q].is_some() && self.rpo[b] <= self.rpo[q];
-            let header = p.blocks[b].preds.iter().any(|&q| back(q))
-                && counted.get_or_insert_with(|| super::counted::Counted::new(p)).passes(b, back).is_none();
+            let proved = counted
+                .get_or_insert_with(|| super::counted::Counted::new(p, self.x.st))
+                .passes(b, back);
+            let within_cap = proved.is_some_and(|n| explicit_limit.is_none_or(|cap| n <= cap));
+            let header = p.blocks[b].preds.iter().any(|&q| back(q)) && !within_cap;
             if header {
                 let blk = self.block[b].expect("reachable");
                 let phi = self.s.m.phi(blk, self.s.t.i32);
@@ -5417,6 +5755,7 @@ impl<'a> Lower<'a> {
         }
         self.cur = self.s.entry;
         self.find_sections();
+        self.try_xe_hpg_unpin(&order);
         self.inputs()?;
         if self.s.pixel && QUAD_MASK.get() {
             let position = self.s.inputs.iter().position(|e| e.kind == 3).expect("declared in `Lower::new`");
@@ -5581,6 +5920,25 @@ impl<'a> Lower<'a> {
             }
             None
         };
+        let allowed_first_reads: Vec<V> = if self.xe_hpg_unpinned {
+            if self.s.wave_size.is_some()
+                || self.s.lds_dwords != 0
+                || self.split_lds
+                || self.intra_wave_lds
+                || self.exchange.is_some()
+                || self.halves.is_some()
+                || self.gone_slot.is_some()
+                || !self.first_reads_alike(true)
+            {
+                return Err(Stop::ConsoleWave);
+            }
+            self.first_reads.iter().map(|&(v, _)| v).collect()
+        } else {
+            Vec::new()
+        };
+        let xe_hpg_check = self
+            .xe_hpg_unpinned
+            .then_some((self.xe_hpg_quad, allowed_first_reads.as_slice()));
         let wave_size = self.s.wave_size;
         #[cfg(all(test, windows))]
         let typed_buffer_accesses = self.s.m.typed_buffer_accesses()
@@ -5590,7 +5948,7 @@ impl<'a> Lower<'a> {
         let user_rows = self.user_data.map_or_else(Vec::new, |h| self.s.m.cbuffer_rows(h));
         let dxil = {
             let _zone = larp_tracy::zone!("shader: write DXIL");
-            self.s.finish_checked(wide_votes)
+            self.s.finish_checked(wide_votes, xe_hpg_check)
                 .ok_or(Stop::ConsoleWave)?
         };
         Ok(Lowered {
@@ -8385,7 +8743,14 @@ impl<'a> Lower<'a> {
         if self.s.threads.is_none() && !(quad && self.s.pixel) {
             return Err("a cross-lane operation outside compute");
         }
-        debug_assert!(self.s.threads.is_none() || self.console_lanes);
+        if self.xe_hpg_unpinned && !self.console_lanes && (!quad || !self.quad_layout_matches()) {
+            return Err("a cross-quad operation in an unpinned compute shader");
+        }
+        debug_assert!(
+            self.s.threads.is_none()
+                || self.console_lanes
+                || (self.xe_hpg_unpinned && quad && self.quad_layout_matches())
+        );
         self.s.flags |= flags::WAVE_OPS;
         Ok(())
     }
@@ -9335,6 +9700,9 @@ impl<'a> Lower<'a> {
             self.write(inst, Reg::V(reg), r, guard);
             return Ok(());
         }
+        if self.dead_lds && is_disposable_lds_write(inst) {
+            return Ok(());
+        }
         if self.s.lds_dwords == 0 {
             return Err("LDS the program does not allocate");
         }
@@ -9700,15 +10068,17 @@ impl<'a> Lower<'a> {
             // each host wave answers for itself.
             MaskData::None => self.uniform_test(inst),
         };
+        let dead_lds_write = self.dead_lds && is_disposable_lds_write(inst);
         let effect = matches!(inst.fields, Fields::Exp { .. })
             || matches!(inst.fields, Fields::Flat { .. }) && !name.starts_with("global_load_")
             || name.contains("store")
             || name.contains("atomic")
             || name == "s_barrier"
-            || matches!(inst.fields, Fields::Ds { .. })
+            || (matches!(inst.fields, Fields::Ds { .. })
+                && !dead_lds_write
                 && !(name.starts_with("ds_read")
                     || name.starts_with("ds_swizzle")
-                    || name.contains("permute"));
+                    || name.contains("permute")));
         // Memory loads behind a branch a stripped form left out: skipped by a wave with no
         // lane left (`gone`), runs of them together. Stores and atomics are held off by
         // their guard; lane shuffles through the LDS instructions touch no memory.
@@ -13103,6 +13473,10 @@ impl<'a> Lower<'a> {
         if let Some(op) = name.strip_prefix("v_pk_") {
             return self.packed16(inst, op, guard);
         }
+        if matches!(name, "v_dot4_i32_i8" | "v_dot4c_i32_i8") {
+            let r = self.dot4_i8(inst)?;
+            return int(self, r);
+        }
         match name {
             "v_mad_u64_u32" => {
                 // a * b + c, c and the result 64 bits wide; the carry out
@@ -14053,7 +14427,8 @@ impl<'a> Lower<'a> {
                     if guard.is_none()
                         && (intel_forms() & INTEL_WAVE16_AGNOSTIC != 0
                             || self.flat_wave16
-                            || self.own_wave16)
+                            || self.own_wave16
+                            || self.xe_hpg_unpinned)
                     {
                         self.first_reads.push((mine, self.cur_site));
                     }
@@ -19901,17 +20276,19 @@ mod intel_form_tests {
         let base = INTEL_SIZE_UNIFORM
             | INTEL_BARRIER_GROUP
             | INTEL_LEGACY_MUL_CONST
-            | INTEL_MESH_ALLOC_COUNTS
             | INTEL_ATOMIC_ADD_REDUCE;
         assert_eq!(xe2_forms(true, false, true, 8), if cfg!(windows) { base } else { 0 });
+        assert_eq!(xe2_forms(true, false, true, 8) & INTEL_MESH_ALLOC_COUNTS, 0);
         assert_eq!(xe2_forms(false, false, false, 16), 0);
         assert_eq!(xe2_forms(true, true, false, 16), 0);
         for min in [0, 32, 64] {
             assert_eq!(xe2_forms(true, false, false, min), if cfg!(windows) { base } else { 0 });
+            assert_eq!(xe2_forms(true, false, false, min) & INTEL_MESH_ALLOC_COUNTS, 0);
         }
         for min in [8, 16] {
             let wave16 = INTEL_WAVE16_AGNOSTIC | INTEL_WAVE16_WIDE_SKIP;
             assert_eq!(xe2_forms(true, false, false, min), if cfg!(windows) { base | wave16 } else { 0 });
+            assert_eq!(xe2_forms(true, false, false, min) & INTEL_MESH_ALLOC_COUNTS, 0);
             assert_eq!(xe2_forms(true, false, false, min) & INTEL_WAVE16_EXTENDED, 0);
             assert_eq!(
                 xe2_forms(true, false, false, min) & INTEL_ATOMIC_ADD_REDUCE,
@@ -21577,5 +21954,294 @@ mod amd_windows_tests {
         TEST_HOST_DOUBLES.set(Some(false));
         assert!(host_intel_xe_hpg());
         assert!(!host_doubles());
+    }
+}
+
+#[cfg(test)]
+mod w3a_lower_tests {
+    use super::*;
+    use crate::RootParam;
+
+    #[test]
+    fn dead_lds_whitelist_erases_private_writes_and_preserves_effects_and_scratch() {
+        use crate::native::ComputeIo;
+        let ds_inst = |op: u32, gds: bool, vdst: u8, data0: u8, addr: u8| -> [u32; 2] {
+            [
+                (0x36u32 << 26) | (op << 18) | (u32::from(gds) << 17),
+                (u32::from(vdst) << 24) | (u32::from(data0) << 8) | u32::from(addr),
+            ]
+        };
+        let build_prog = |words: &[u32], wave64: bool| -> Program {
+            let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            crate::ir::build(&bytes, wave64, 8).expect("valid GFX10")
+        };
+
+        // 1. Whitelisted write-only private LDS (+ swizzle + s_barrier) -> eligible!
+        let mut ok_words = vec![0x7E02_0280u32]; // v_mov_b32 v1, 0
+        ok_words.extend_from_slice(&ds_inst(0x0D, false, 0, 0, 1)); // ds_write_b32
+        ok_words.extend_from_slice(&ds_inst(0x4D, false, 0, 0, 1)); // ds_write_b64
+        ok_words.extend_from_slice(&ds_inst(0xDF, false, 0, 0, 1)); // ds_write_b128
+        ok_words.extend_from_slice(&[0xD8D4_80E4, 0x0000_0001]);    // ds_swizzle_b32 v0, v1 offset:0x80E4
+        ok_words.push(0xBF8A_0000);                                 // s_barrier
+        ok_words.push(0xBF81_0000);                                 // s_endpgm
+        assert!(can_erase_dead_lds(&build_prog(&ok_words, false), 64));
+
+        // 2. Rejected DS ops: returning read, subword RMW (b8/b16), atomics, GWS, GDS, ds_nop, addtid, flat!
+        let bad_cases: &[(&str, [u32; 2])] = &[
+            ("ds_read_b32", ds_inst(0x36, false, 0, 0, 1)),
+            ("ds_write_b8", ds_inst(0x1E, false, 0, 0, 1)),
+            ("ds_write_b16", ds_inst(0x1F, false, 0, 0, 1)),
+            ("ds_add_u32", ds_inst(0x00, false, 0, 0, 1)),
+            ("ds_add_rtn_u32", ds_inst(0x20, false, 0, 0, 1)),
+            ("ds_gws_barrier", ds_inst(0x1D, false, 0, 0, 1)),
+            ("ds_gws_init", ds_inst(0x19, false, 0, 0, 1)),
+            ("ds_write_b32_gds", ds_inst(0x0D, true, 0, 0, 1)),
+            ("ds_nop", ds_inst(0x14, false, 0, 0, 1)),
+            ("ds_write_addtid_b32", ds_inst(0xB0, false, 0, 0, 1)),
+            // MUBUF buffer_load_dword with lds=1 (bit 16 in word 0)
+            ("buffer_load_lds", [(0x38u32 << 26) | (0x0Cu32 << 18) | (1 << 16), 0x8002_0000]),
+            // FLAT flat_load_dword (seg=0, op=0x0C) — indirect flat aperture can alias LDS
+            ("flat_load_dword", [(0x37u32 << 26) | (0x0Cu32 << 18), (125u32 << 16) | 1]),
+        ];
+        for &(label, inst_words) in bad_cases {
+            let mut w = vec![0x7E02_0280u32];
+            w.extend_from_slice(&inst_words);
+            w.push(0xBF81_0000);
+            assert!(
+                !can_erase_dead_lds(&build_prog(&w, false), 64),
+                "{label} must NOT allow DEAD_LDS"
+            );
+        }
+
+        // 3. End-to-end lowering: dead ds_write_b32 erased, UAV s_barrier preserved,
+        //    and ds_swizzle_b32 preserved; plus Wave64 cross-half scratch survives!
+        let lower_cs = |body: &[u32], wave64: bool, threads: [u32; 3]| -> (Lowered, Vec<String>) {
+            let mut words = vec![
+                0xBE80_0380u32 | (5 << 16),
+                (0x3Du32 << 26) | (0x02 << 18) | (8 << 6) | (4 >> 1),
+                125u32 << 25,
+                0x7E02_0280, // v_mov_b32 v1, 0
+            ];
+            words.extend_from_slice(body);
+            words.extend_from_slice(&[
+                (0x38u32 << 26) | (0x1Cu32 << 18), // buffer_store_dword v0, off, s[8:11], 0
+                (128u32 << 24) | ((8u32 >> 2) << 16),
+                0xBF81_0000,
+            ]);
+            let native = NativeProgram {
+                stage: HwStage::Cs,
+                wave64,
+                vgprs: 4,
+                layout: vec![RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 0,
+                }],
+                used: vec![UsedResource {
+                    kind: ResourceType::Uav,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 4,
+                    slot: 0,
+                }],
+                io: StageIo::Cs(ComputeIo {
+                    rsrc2: (1 << 15) | (5 << 1), // 128 LDS dwords declared
+                    threads,
+                }),
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            let p = crate::ir::build(&native.code, native.wave64, native.vgprs).expect("ir");
+            let st = crate::structure::structure(&p).expect("st");
+            let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st)).expect("res");
+            let io = crate::io::raise(&p, &native).expect("io");
+            super::super::shader::recording(|| {
+                lower(&Parts {
+                    native: &native,
+                    p: &p,
+                    st: &st,
+                    io: &io,
+                    res: &res,
+                    inputs: Vec::new(),
+                    outputs: Vec::new(),
+                    prims: Vec::new(),
+                    mesh_stride: 0,
+                })
+                .expect("lower")
+            })
+        };
+
+        // Write-only ds_write_b32 + s_barrier + ds_swizzle_b32: barrier & swizzle preserved!
+        let mut body1 = Vec::new();
+        body1.extend_from_slice(&ds_inst(0x0D, false, 0, 0, 1)); // dead ds_write_b32
+        body1.extend_from_slice(&[0xD8D4_80E4, 0x0000_0001]);    // ds_swizzle_b32 v0, v1
+        body1.push(0xBF8A_0000);                                 // s_barrier (UAV fence!)
+        let (_, ops1) = lower_cs(&body1, false, [32, 1, 1]);
+        assert!(ops1.iter().any(|o| o == "barrier"), "s_barrier must survive DEAD_LDS: {ops1:?}");
+        assert!(ops1.iter().any(|o| o == "waveReadLaneAt.i32"), "ds_swizzle must survive DEAD_LDS: {ops1:?}");
+
+        // Wave64 [64,1,1] on Wave32 host with dead ds_write_b32 + v_mbcnt_lo: generated exchange scratch survives!
+        let prev_w32 = TEST_HOST_WAVE32.replace(Some(true));
+        let mut body2 = Vec::new();
+        body2.extend_from_slice(&ds_inst(0x0D, false, 0, 0, 1)); // dead ds_write_b32
+        body2.extend_from_slice(&[0xD765_0000, 193 | (128 << 9)]); // v_mbcnt_lo_u32_b32 v0, -1, 0
+        let (l2, ops2) = lower_cs(&body2, true, [64, 1, 1]);
+        TEST_HOST_WAVE32.set(prev_w32);
+        assert!(!l2.dxil.is_empty());
+        assert!(ops2.iter().any(|o| o == "barrier"), "generated exchange scratch barriers must survive DEAD_LDS");
+    }
+
+    #[test]
+    fn xe_hpg_restricted_unpin_gates_and_fail_closed_fallback() {
+        use crate::native::ComputeIo;
+
+        // 1. Hard outer gate matrix.
+        assert!(xe_hpg_unpin_gate_for(true, true, 8, true, HwStage::Cs, false, false));
+        // B580 (!xe_hpg) MUST fail unconditionally even with min_wave == 8.
+        assert!(!xe_hpg_unpin_gate_for(true, false, 8, true, HwStage::Cs, false, false));
+        assert!(!xe_hpg_unpin_gate_for(true, false, 16, true, HwStage::Cs, false, false));
+        // min_wave == 0 / 16 / 32 MUST fail.
+        assert!(!xe_hpg_unpin_gate_for(true, true, 0, true, HwStage::Cs, false, false));
+        assert!(!xe_hpg_unpin_gate_for(true, true, 16, true, HwStage::Cs, false, false));
+        assert!(!xe_hpg_unpin_gate_for(true, true, 32, true, HwStage::Cs, false, false));
+        // Non-Intel / Wine / non-W32 / non-CS / Wave64 / lane_pairs MUST fail.
+        assert!(!xe_hpg_unpin_gate_for(false, true, 8, true, HwStage::Cs, false, false));
+        assert!(!xe_hpg_unpin_gate_for(true, true, 8, false, HwStage::Cs, false, false));
+        assert!(!xe_hpg_unpin_gate_for(true, true, 8, true, HwStage::Ps, false, false));
+        assert!(!xe_hpg_unpin_gate_for(true, true, 8, true, HwStage::Cs, true, false));
+        assert!(!xe_hpg_unpin_gate_for(true, true, 8, true, HwStage::Cs, false, true));
+
+        let lower_wave_size = |body: &[u32], threads: [u32; 3], lds_dwords: u32| -> Option<u32> {
+            let mut words = vec![
+                0xBE80_0380u32 | (5 << 16),
+                (0x3Du32 << 26) | (0x02 << 18) | (8 << 6) | (4 >> 1),
+                125u32 << 25,
+            ];
+            words.extend_from_slice(body);
+            words.extend_from_slice(&[
+                (0x38u32 << 26) | (0x1Cu32 << 18),
+                (128u32 << 24) | ((8u32 >> 2) << 16),
+                0xBF81_0000,
+            ]);
+            let lds_blocks = lds_dwords.div_ceil(128);
+            let native = NativeProgram {
+                stage: HwStage::Cs,
+                wave64: false,
+                vgprs: 4,
+                layout: vec![RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 0,
+                }],
+                used: vec![UsedResource {
+                    kind: ResourceType::Uav,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 4,
+                    slot: 0,
+                }],
+                io: StageIo::Cs(ComputeIo {
+                    rsrc2: (lds_blocks << 15) | (5 << 1),
+                    threads,
+                }),
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            let p = crate::ir::build(&native.code, native.wave64, native.vgprs).expect("ir");
+            let st = crate::structure::structure(&p).expect("st");
+            let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st)).expect("res");
+            let io = crate::io::raise(&p, &native).expect("io");
+            let lowered = lower(&Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            })
+            .expect("lower");
+            lowered.wave_size
+        };
+
+        struct Reset {
+            iw: Option<bool>,
+            xh: Option<bool>,
+            mw: Option<u32>,
+            w32: Option<bool>,
+            ifm: Option<u32>,
+        }
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                TEST_HOST_INTEL_WINDOWS.set(self.iw);
+                TEST_HOST_INTEL_XE_HPG.set(self.xh);
+                TEST_HOST_MIN_WAVE.set(self.mw);
+                TEST_HOST_WAVE32.set(self.w32);
+                TEST_INTEL_FORMS.set(self.ifm);
+            }
+        }
+        let _r = Reset {
+            iw: TEST_HOST_INTEL_WINDOWS.replace(Some(true)),
+            xh: TEST_HOST_INTEL_XE_HPG.replace(Some(true)),
+            mw: TEST_HOST_MIN_WAVE.replace(Some(8)),
+            w32: TEST_HOST_WAVE32.replace(Some(true)),
+            ifm: TEST_INTEL_FORMS.replace(Some(0)),
+        };
+
+        // Quad swizzle (`ds_swizzle_b32 v0, v0 offset:0x80E4`, quad mode bit 15 set).
+        let quad_swiz = [0xD8D4_80E4u32, 0x0000_0000];
+        // Allowed on Xe-HPG (min_wave == 8) for 1D [32, 1, 1] group -> unpinned (`None`, never forced 8/16!).
+        assert_eq!(lower_wave_size(&quad_swiz, [32, 1, 1], 0), None);
+
+        // Refused on Xe-HPG: 2D [8, 8, 1] has unproven quad layout -> stays pinned WaveSize(32).
+        assert_eq!(lower_wave_size(&quad_swiz, [8, 8, 1], 0), Some(32));
+
+        // Refused on Xe-HPG: non-quad swizzle (bit 15 clear, and_mask=0) -> stays pinned WaveSize(32).
+        let non_quad_swiz = [0xD8D4_0000u32, 0x0000_0000];
+        assert_eq!(lower_wave_size(&non_quad_swiz, [32, 1, 1], 0), Some(32));
+
+        // Refused on Xe-HPG: cross-lane `v_readlane_b32` -> stays pinned WaveSize(32).
+        let readlane = [0xD760_0002u32, (128u32 << 9) | 256]; // v_readlane_b32 s2, v0, 0
+        assert_eq!(lower_wave_size(&readlane, [32, 1, 1], 0), Some(32));
+
+        // Refused on Xe-HPG: LDS lockstep (ds_write_b32 + ds_read_b32) -> stays pinned WaveSize(32).
+        let lds_lockstep = [
+            0x7E02_0280u32,           // v_mov_b32 v1, 0
+            0xD834_0000, 0x0000_0001, // ds_write_b32 v1, v0
+            0xD8D8_0000, 0x0000_0001, // ds_read_b32 v0, v1
+        ];
+        assert_eq!(lower_wave_size(&lds_lockstep, [32, 1, 1], 16), Some(32));
+
+        // Refused via fail-closed post-check: non-invariant `v_readfirstlane_b32` of thread ID `v0`
+        // alongside 1D quad swizzle MUST fall back via `Stop::ConsoleWave` to pinned WaveSize(32)!
+        let non_inv_rfl = [
+            0xD8D4_80E4u32, 0x0000_0000, // ds_swizzle_b32 v0, v0 (quad)
+            0x7E04_0500u32,              // v_readfirstlane_b32 s2, v0 (lane-varying threadId!)
+            0x7E00_0202u32,              // v_mov_b32 v0, s2
+        ];
+        assert_eq!(lower_wave_size(&non_inv_rfl, [32, 1, 1], 0), Some(32));
+
+        // B580 (!xe_hpg) negative control: MUST stay pinned WaveSize(32) even with min_wave == 8.
+        TEST_HOST_INTEL_XE_HPG.set(Some(false));
+        assert_eq!(lower_wave_size(&quad_swiz, [32, 1, 1], 0), Some(32));
+        TEST_HOST_MIN_WAVE.set(Some(16));
+        assert_eq!(lower_wave_size(&quad_swiz, [32, 1, 1], 0), Some(32));
+
+        // min_wave == 0 negative control on Xe-HPG: MUST stay pinned WaveSize(32).
+        TEST_HOST_INTEL_XE_HPG.set(Some(true));
+        TEST_HOST_MIN_WAVE.set(Some(0));
+        assert_eq!(lower_wave_size(&quad_swiz, [32, 1, 1], 0), Some(32));
     }
 }
