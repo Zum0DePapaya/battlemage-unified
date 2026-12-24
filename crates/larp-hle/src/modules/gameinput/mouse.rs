@@ -280,6 +280,44 @@ static PAD_LAST_ACTIVE: AtomicBool = AtomicBool::new(false);
 static UNCAPTURED_MOUSE_XY: AtomicU32 = AtomicU32::new(0);
 static UNCAPTURED_MOUSE_XY_VALID: AtomicBool = AtomicBool::new(false);
 
+/// Minimum squared pixel displacement (2 px) before an uncaptured `WM_MOUSEMOVE`
+/// wakes the map mouse cursor while a controller is active (prevents synthetic
+/// zero/1 px OS moves from stealing the controller map cursor — PR #10, `iSan4eZ`).
+#[cfg(windows)]
+const MAP_CURSOR_ACTIVATE_SQ: i32 = 4;
+
+#[cfg(windows)]
+fn map_cursor_moved_enough(prev: Option<(i32, i32)>, cur: (i32, i32)) -> bool {
+    let Some((px, py)) = prev else {
+        return false;
+    };
+    let dx = cur.0.saturating_sub(px);
+    let dy = cur.1.saturating_sub(py);
+    dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy)) >= MAP_CURSOR_ACTIVATE_SQ
+}
+
+#[cfg(windows)]
+static LAST_MAP_CURSOR_XY: AtomicU32 = AtomicU32::new(0);
+#[cfg(windows)]
+static LAST_MAP_CURSOR_VALID: AtomicBool = AtomicBool::new(false);
+
+#[cfg(windows)]
+fn should_forward_map_message(message: u32, pad_active: bool, mouse_moved_enough: bool) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+    if !pad_active {
+        return true;
+    }
+    match message {
+        wm::WM_MOUSEMOVE => mouse_moved_enough,
+        wm::WM_LBUTTONDOWN
+        | wm::WM_RBUTTONDOWN
+        | wm::WM_MBUTTONDOWN
+        | wm::WM_XBUTTONDOWN
+        | wm::WM_MOUSEWHEEL => true,
+        _ => false,
+    }
+}
+
 #[cfg(windows)]
 fn uncaptured_mouse_moved(lparam: isize) -> bool {
     let x = (lparam as u16) as i16;
@@ -3467,7 +3505,28 @@ pub fn handle_window_message(
             }
         }
         if route.to_map && owns_window_focus(capture_hwnd(), raw_input_hwnd(), target) {
-            crate::mapmouse::on_message(hwnd, message, wparam, lparam);
+            let moved_enough = if pad_active && message == wm::WM_MOUSEMOVE {
+                let x = (lparam as u16) as i16 as i32;
+                let y = ((lparam >> 16) as u16) as i16 as i32;
+                let packed = u32::from(x as i16 as u16) | (u32::from(y as i16 as u16) << 16);
+                let prev = LAST_MAP_CURSOR_VALID.swap(true, Ordering::Relaxed).then(|| {
+                    let p = LAST_MAP_CURSOR_XY.load(Ordering::Relaxed);
+                    ((p as u16) as i16 as i32, ((p >> 16) as u16) as i16 as i32)
+                });
+                let enough = map_cursor_moved_enough(prev, (x, y));
+                if prev.is_none() || enough {
+                    LAST_MAP_CURSOR_XY.store(packed, Ordering::Relaxed);
+                }
+                enough
+            } else {
+                false
+            };
+            if should_forward_map_message(message, pad_active, moved_enough) {
+                if pad_active {
+                    note_kbm_activity();
+                }
+                crate::mapmouse::on_message(hwnd, message, wparam, lparam);
+            }
             return false;
         }
     } else if (MAP_RELEASED.load(Ordering::Relaxed)
@@ -5065,6 +5124,23 @@ mod tests {
             assert_eq!(map_route(false, m), MapRoute { let_go: true, to_map }, "message {m:#x}");
         }
         assert_eq!(map_route(false, wm::WM_INPUT), MapRoute { let_go: true, to_map: false });
+
+        // PR #10 (iSan4eZ): while a controller is active on the map, stationary
+        // or 1 px synthetic WM_MOUSEMOVE must not hijack the map cursor.
+        assert!(!map_cursor_moved_enough(None, (100, 100)));
+        assert!(!map_cursor_moved_enough(Some((100, 100)), (100, 100)));
+        assert!(!map_cursor_moved_enough(Some((100, 100)), (101, 101))); // dist^2 = 2 < 4
+        assert!(map_cursor_moved_enough(Some((100, 100)), (102, 100))); // dist^2 = 4 >= 4
+        assert!(map_cursor_moved_enough(Some((100, 100)), (100, 98))); // dist^2 = 4 >= 4
+
+        assert!(!should_forward_map_message(wm::WM_MOUSEMOVE, true, false));
+        assert!(should_forward_map_message(wm::WM_MOUSEMOVE, true, true));
+        assert!(should_forward_map_message(wm::WM_LBUTTONDOWN, true, false));
+        assert!(should_forward_map_message(wm::WM_MOUSEWHEEL, true, false));
+        assert!(!should_forward_map_message(wm::WM_LBUTTONUP, true, false));
+        // KBM mode (!pad_active) forwards every routed message unchanged.
+        assert!(should_forward_map_message(wm::WM_MOUSEMOVE, false, false));
+        assert!(should_forward_map_message(wm::WM_LBUTTONUP, false, false));
     }
 
     /// A mouse at rest that reports zero or occasional jitter counts is not a

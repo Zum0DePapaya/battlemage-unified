@@ -15,7 +15,7 @@
 5. **Click `PLAY`.** Basic in-game hotkeys:
    - **`F9`** — Cycle performance overlay modes (`Off` → `Minimal` → `Horizontal Bar` → `Normal` → `Dev`)
    - **`F10`** — Open the in-game settings menu
-   - **`F7`** — Take a screenshot
+   - **`F7`** — Toggle first-person view (or capture a frame when `LARP_CAPTURE` is set)
 
 ---
 

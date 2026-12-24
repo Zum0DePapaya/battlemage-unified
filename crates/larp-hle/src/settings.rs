@@ -169,10 +169,12 @@ impl Opt {
     fn text(&self, pick: Pick) -> String {
         match pick {
             Some(i) => self.def.choices[i].text.to_owned(),
-            None if let Some(ours) = self.def.target.layer_default() => format!("default ({ours})"),
-            None => match self.title {
-                Some(v) => format!("title ({})", self.number(v)),
-                None => "title".to_owned(),
+            None => match self.def.target.layer_default() {
+                Some(ours) => format!("default ({ours})"),
+                None => match self.title {
+                    Some(v) => format!("title ({})", self.number(v)),
+                    None => "title".to_owned(),
+                },
             },
         }
     }
@@ -181,33 +183,35 @@ impl Opt {
     fn display_text(&self, pick: Pick) -> String {
         match pick {
             Some(i) => display_choice(self.def.target, self.def.choices[i].text),
-            None if let Some(ours) = self.def.target.layer_default() => {
-                let default_word = larp_core::i18n::text("menu.value.default");
-                if matches!(self.def.target, Target::Language) {
-                    return default_word.to_owned();
-                }
-                let ours_label = match self.def.target {
-                    Target::Upscaler => larp_core::i18n::text("menu.default.dlss_or_fsr").to_owned(),
-                    Target::FrameGenerator => larp_core::i18n::text("menu.default.fg_by_gpu").to_owned(),
-                    Target::Fov(_) => larp_core::i18n::text("menu.value.title").to_owned(),
-                    _ => display_choice(self.def.target, ours),
-                };
-                if ours_label.eq_ignore_ascii_case(default_word) {
-                    default_word.to_owned()
-                } else {
-                    format!("{default_word} ({ours_label})")
-                }
-            }
-            None => {
-                let title_word = larp_core::i18n::text("menu.value.title");
-                match self.title {
-                    Some(v) => {
-                        let shown = display_choice(self.def.target, &self.number(v));
-                        format!("{title_word} ({shown})")
+            None => match self.def.target.layer_default() {
+                Some(ours) => {
+                    let default_word = larp_core::i18n::text("menu.value.default");
+                    if matches!(self.def.target, Target::Language) {
+                        return default_word.to_owned();
                     }
-                    None => title_word.to_owned(),
+                    let ours_label = match self.def.target {
+                        Target::Upscaler => larp_core::i18n::text("menu.default.dlss_or_fsr").to_owned(),
+                        Target::FrameGenerator => larp_core::i18n::text("menu.default.fg_by_gpu").to_owned(),
+                        Target::Fov(_) => larp_core::i18n::text("menu.value.title").to_owned(),
+                        _ => display_choice(self.def.target, ours),
+                    };
+                    if ours_label.eq_ignore_ascii_case(default_word) {
+                        default_word.to_owned()
+                    } else {
+                        format!("{default_word} ({ours_label})")
+                    }
                 }
-            }
+                None => {
+                    let title_word = larp_core::i18n::text("menu.value.title");
+                    match self.title {
+                        Some(v) => {
+                            let shown = display_choice(self.def.target, &self.number(v));
+                            format!("{title_word} ({shown})")
+                        }
+                        None => title_word.to_owned(),
+                    }
+                }
+            },
         }
     }
 
