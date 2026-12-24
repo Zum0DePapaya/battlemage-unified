@@ -43,8 +43,10 @@
 //! After the arrays are moved, a step that fails leaves the title's count
 //! at five: the moved arrays alone change nothing it does.
 
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::sync::{OnceLock, RwLock};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 use larp_game::subrender::{Act, By, Fill, Subrender, Table};
 
@@ -103,11 +105,62 @@ impl Live {
     }
 }
 
+const SHARDS: usize = 64;
+const TRACK_TLS_SLOTS: usize = 256;
+const VIEW_TLS_SLOTS: usize = 64;
+
+type TrackCells = &'static [AtomicU64; 6];
+type ShadowViewKey = (usize, usize, usize);
+
+#[repr(align(64))]
+struct Shard<K, V>(RwLock<Option<HashMap<K, V>>>);
+
+impl<K, V> Shard<K, V> {
+    const fn new() -> Self {
+        Self(RwLock::new(None))
+    }
+}
+
+#[inline]
+fn hash_track_key(entry: usize) -> u64 {
+    let mut x = (entry as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+#[inline]
+fn hash_view_key(key: ShadowViewKey) -> u64 {
+    let mut x = (key.0 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    x ^= (key.1 as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = x.rotate_left(27).wrapping_add(key.2 as u64);
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
 /// The pointers a texture's state record would hold for the queue slots
 /// behind the build's five (two for each: `first_use_rec`, `worker_xrec`),
 /// by the record's address. A record's cells are never taken away: the
 /// title clears a record it allocates, and so are they then.
-static TRACK: std::sync::RwLock<Option<std::collections::HashMap<usize, &'static [std::sync::atomic::AtomicU64; 6]>>> = std::sync::RwLock::new(None);
+static TRACK: [Shard<usize, TrackCells>; SHARDS] = [const { Shard::new() }; SHARDS];
+
+thread_local! {
+    /// Per-thread direct-mapped cache of permanent leaked `TRACK` cell arrays,
+    /// keyed by the full record address (`entry`).
+    static TRACK_CACHE: [Cell<(usize, Option<TrackCells>)>; TRACK_TLS_SLOTS] =
+        const { [const { Cell::new((0, None)) }; TRACK_TLS_SLOTS] };
+
+    /// Per-thread direct-mapped cache of permanent leaked `SHADOW_VIEWS`
+    /// destination allocations, keyed by the full `(row, scaled >> 4, index)`.
+    /// Never caches source pointers or copied view bytes.
+    static VIEW_CACHE: [Cell<(ShadowViewKey, usize)>; VIEW_TLS_SLOTS] =
+        const { [const { Cell::new(((0, 0, 0), 0)) }; VIEW_TLS_SLOTS] };
+}
 
 /// Cached CPU + OS XSAVE AVX support for the assembly trampolines:
 /// `0` = uninitialized, `1` = SSE fallback, `2` = AVX (`vmovups` + `vzeroupper`).
@@ -184,21 +237,35 @@ fn maybe_clobber_simd_for_test() {
 
 /// Where record `entry` keeps pointer `kind` (0, 1) of queue slot `slot`
 /// (5 to 7).
-extern "C" fn track_cell(entry: usize, slot: usize, kind: usize) -> *const std::sync::atomic::AtomicU64 {
+extern "C" fn track_cell(entry: usize, slot: usize, kind: usize) -> *const AtomicU64 {
     #[cfg(test)]
     maybe_clobber_simd_for_test();
     let at = ((slot - BUILT) * 2 + kind).min(5);
-    if let Some(cells) = TRACK.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&entry)) {
+    let hash = hash_track_key(entry);
+    let tls_idx = (hash as usize) & (TRACK_TLS_SLOTS - 1);
+    if let Some(cells) = TRACK_CACHE.with(|cache| {
+        let (k, ptr) = cache[tls_idx].get();
+        if k == entry { ptr } else { None }
+    }) {
         return &cells[at];
     }
-    let mut map = TRACK.write().unwrap_or_else(|e| e.into_inner());
-    let cells = *map.get_or_insert_with(Default::default).entry(entry).or_insert_with(|| Box::leak(Box::new([const { std::sync::atomic::AtomicU64::new(0) }; 6])));
+    let shard = &TRACK[(hash as usize) & (SHARDS - 1)].0;
+    let cells = if let Some(&cells) = shard.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&entry)) {
+        cells
+    } else {
+        let mut map = shard.write().unwrap_or_else(|e| e.into_inner());
+        *map.get_or_insert_with(Default::default)
+            .entry(entry)
+            .or_insert_with(|| Box::leak(Box::new([const { AtomicU64::new(0) }; 6])))
+    };
+    TRACK_CACHE.with(|cache| cache[tls_idx].set((entry, Some(cells))));
     &cells[at]
 }
 
 /// After the title cleared a record it just allocated (`entry`).
 fn track_made(entry: usize, _: usize) {
-    if let Some(cells) = TRACK.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&entry)) {
+    let shard = &TRACK[(hash_track_key(entry) as usize) & (SHARDS - 1)].0;
+    if let Some(cells) = shard.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&entry)) {
         for cell in cells.iter() {
             cell.store(0, Ordering::Relaxed);
         }
@@ -212,7 +279,7 @@ struct View([u8; 32]);
 
 /// An added thread's views of the shadow maps' depth targets, by the row,
 /// the thread and the target.
-static SHADOW_VIEWS: std::sync::RwLock<Option<std::collections::HashMap<(usize, usize, usize), usize>>> = std::sync::RwLock::new(None);
+static SHADOW_VIEWS: [Shard<ShadowViewKey, usize>; SHARDS] = [const { Shard::new() }; SHARDS];
 
 /// The view of target `index` of the row at `row` for the thread whose
 /// index byte is `scaled / 16`. The title's five views of a target differ
@@ -223,12 +290,27 @@ static SHADOW_VIEWS: std::sync::RwLock<Option<std::collections::HashMap<(usize, 
 extern "C" fn shadow_view(row: usize, scaled: usize, index: usize) -> usize {
     #[cfg(test)]
     maybe_clobber_simd_for_test();
-    let key = (row, scaled >> 4, index);
-    let known = SHADOW_VIEWS.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&key).copied());
-    let view = known.unwrap_or_else(|| {
-        let mut map = SHADOW_VIEWS.write().unwrap_or_else(|e| e.into_inner());
-        *map.get_or_insert_with(Default::default).entry(key).or_insert_with(|| Box::leak(Box::new(View([0; 32]))) as *mut View as usize)
+    let key: ShadowViewKey = (row, scaled >> 4, index);
+    let hash = hash_view_key(key);
+    let tls_idx = (hash as usize) & (VIEW_TLS_SLOTS - 1);
+    let cached = VIEW_CACHE.with(|cache| {
+        let (k, ptr) = cache[tls_idx].get();
+        (ptr != 0 && k == key).then_some(ptr)
     });
+    let view = cached.unwrap_or_else(|| {
+        let shard = &SHADOW_VIEWS[(hash as usize) & (SHARDS - 1)].0;
+        let known = shard.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&key).copied());
+        let ptr = known.unwrap_or_else(|| {
+            let mut map = shard.write().unwrap_or_else(|e| e.into_inner());
+            *map.get_or_insert_with(Default::default)
+                .entry(key)
+                .or_insert_with(|| Box::leak(Box::new(View([0; 32]))) as *mut View as usize)
+        });
+        VIEW_CACHE.with(|cache| cache[tls_idx].set((key, ptr)));
+        ptr
+    });
+    // Always re-read the current source pointer and refresh all 32 bytes,
+    // whether `view` came from `VIEW_CACHE` or the sharded map.
     unsafe {
         let first = *((*(row as *const usize) + index * 8) as *const usize);
         std::ptr::copy_nonoverlapping(first as *const u8, view as *mut u8, 32);
@@ -778,11 +860,19 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
     stub
 }
 
-/// The recording threads to run, if more than the build's: what
-/// `LARP_SUBRENDER_WORKERS` asks for, else `most`.
-fn asked(most: usize) -> Option<usize> {
-    let Ok(text) = std::env::var("LARP_SUBRENDER_WORKERS") else {
-        return (most > BUILT).then_some(most);
+/// Adaptive default recording-thread count for `logical_threads`, capped at
+/// `most` and never going below the title's stock `BUILT` count.
+fn default_workers(logical_threads: usize, most: usize) -> usize {
+    (logical_threads / 2).clamp(2, 8).max(BUILT).min(most.max(BUILT))
+}
+
+/// Resolves the target recording-thread count when it exceeds the title's
+/// stock `BUILT` count, honoring explicit `LARP_SUBRENDER_WORKERS` overrides
+/// and otherwise applying [`default_workers`].
+fn resolve_workers(logical_threads: usize, most: usize, env_override: Option<&str>) -> Option<usize> {
+    let Some(text) = env_override else {
+        let target = default_workers(logical_threads, most);
+        return (target > BUILT).then_some(target);
     };
     match text.trim().parse::<usize>() {
         Ok(n) if n == BUILT => None,
@@ -792,6 +882,14 @@ fn asked(most: usize) -> Option<usize> {
             None
         }
     }
+}
+
+/// The recording threads to run, if more than the build's: what
+/// `LARP_SUBRENDER_WORKERS` asks for, else [`default_workers`].
+fn asked(most: usize) -> Option<usize> {
+    let logical_threads = std::thread::available_parallelism().map(usize::from).unwrap_or(BUILT);
+    let env_override = std::env::var("LARP_SUBRENDER_WORKERS").ok();
+    resolve_workers(logical_threads, most, env_override.as_deref())
 }
 
 /// Gives the title in the image at `base` the recording threads
@@ -1688,5 +1786,200 @@ mod tests {
                 "{name}: RtlVirtualUnwind recovered wrong RSP"
             );
         }
+    }
+
+    #[test]
+    fn subrender_view_cache_refreshes_source_and_handles_slot_collisions() {
+        assert_eq!(std::mem::align_of::<Shard<ShadowViewKey, usize>>(), 64);
+
+        let mut src_a1 = [0x11u8; 32];
+        src_a1[0] = 0xA1;
+        src_a1[31] = 0x1A;
+        let mut src_a2 = [0x22u8; 32];
+        src_a2[0] = 0xA2;
+        src_a2[31] = 0x2A;
+        let mut src_b = [0x33u8; 32];
+        src_b[0] = 0xB3;
+        src_b[31] = 0x3B;
+
+        let views_a: [AtomicUsize; 4] = [
+            AtomicUsize::new(0),
+            AtomicUsize::new(src_a1.as_ptr() as usize),
+            AtomicUsize::new(src_b.as_ptr() as usize),
+            AtomicUsize::new(0),
+        ];
+        let row_a_storage: [usize; 1] = [views_a.as_ptr() as usize];
+        let row_a = row_a_storage.as_ptr() as usize;
+
+        let scaled_a = 5usize << 4;
+        let index_a = 1usize;
+        let key_a: ShadowViewKey = (row_a, scaled_a >> 4, index_a);
+        let slot_a = (hash_view_key(key_a) as usize) & (VIEW_TLS_SLOTS - 1);
+
+        // First call populates shard + VIEW_CACHE.
+        let ptr_a = shadow_view(row_a, scaled_a, index_a);
+        assert_ne!(ptr_a, 0);
+        assert_eq!(unsafe { std::slice::from_raw_parts(ptr_a as *const u8, 32) }, &src_a1);
+
+        // Mutate the source bytes in place AND swap the source pointer in `views_a[1]`.
+        // The second call MUST hit VIEW_CACHE (returning the exact same stable destination
+        // pointer `ptr_a`) while re-reading the new source pointer and refreshing all 32 bytes.
+        src_a1.fill(0xEE);
+        views_a[1].store(src_a2.as_ptr() as usize, Ordering::Release);
+        let ptr_a_hit = shadow_view(row_a, scaled_a, index_a);
+        assert_eq!(ptr_a_hit, ptr_a, "VIEW_CACHE hit must return stable destination ptr");
+        assert_eq!(
+            unsafe { std::slice::from_raw_parts(ptr_a as *const u8, 32) },
+            &src_a2,
+            "VIEW_CACHE hit must re-read source pointer and refresh all 32 bytes"
+        );
+
+        // Find a distinct key `(row_a, scaled_b >> 4, index_b)` that collides in the exact same
+        // VIEW_CACHE TLS slot `slot_a`.
+        let mut colliding_scaled = None;
+        for thread_idx in 6usize..10_000 {
+            let candidate_key: ShadowViewKey = (row_a, thread_idx, 2);
+            if ((hash_view_key(candidate_key) as usize) & (VIEW_TLS_SLOTS - 1)) == slot_a {
+                colliding_scaled = Some(thread_idx << 4);
+                break;
+            }
+        }
+        let scaled_b = colliding_scaled.expect("must find a colliding key in VIEW_TLS_SLOTS");
+
+        let ptr_b = shadow_view(row_a, scaled_b, 2);
+        assert_ne!(ptr_b, ptr_a, "colliding TLS slot key must not alias ptr_a");
+        assert_eq!(unsafe { std::slice::from_raw_parts(ptr_b as *const u8, 32) }, &src_b);
+        assert_eq!(
+            unsafe { std::slice::from_raw_parts(ptr_a as *const u8, 32) },
+            &src_a2,
+            "colliding key must not corrupt ptr_a destination bytes"
+        );
+
+        // Re-querying key_a after TLS eviction must still return the original stable `ptr_a`
+        // and refresh its contents if `src_a2` changed.
+        src_a2[15] = 0x77;
+        let ptr_a_again = shadow_view(row_a, scaled_a, index_a);
+        assert_eq!(ptr_a_again, ptr_a, "re-query after TLS eviction must reuse permanent ptr_a");
+        assert_eq!(unsafe { std::slice::from_raw_parts(ptr_a as *const u8, 32) }, &src_a2);
+    }
+
+    #[test]
+    fn subrender_sharded_track_preserves_clearing_and_concurrency() {
+        assert_eq!(std::mem::align_of::<Shard<usize, TrackCells>>(), 64);
+
+        // 1. Record clearing (`track_made`) remains visible through TLS TRACK_CACHE hits.
+        let rec = 0x7000_1234_0000usize;
+        let c0 = track_cell(rec, 5, 0);
+        let c5 = track_cell(rec, 7, 1);
+        unsafe {
+            (*c0).store(0x1234_5678, Ordering::Relaxed);
+            (*c5).store(0x8765_4321, Ordering::Relaxed);
+        }
+        // Clear from a different thread to verify cross-thread shard visibility.
+        std::thread::spawn(move || track_made(rec, 0)).join().unwrap();
+        // Subsequent TLS cache hits on this thread must return the same addresses, now zeroed.
+        assert_eq!(track_cell(rec, 5, 0), c0);
+        assert_eq!(track_cell(rec, 7, 1), c5);
+        unsafe {
+            assert_eq!((*c0).load(Ordering::Relaxed), 0);
+            assert_eq!((*c5).load(Ordering::Relaxed), 0);
+        }
+
+        // 2. TLS slot collision on TRACK_CACHE must distinguish full `entry` keys.
+        let slot_rec = (hash_track_key(rec) as usize) & (TRACK_TLS_SLOTS - 1);
+        let mut colliding_rec = None;
+        for delta in 1usize..10_000 {
+            let candidate = rec + delta * 64;
+            if ((hash_track_key(candidate) as usize) & (TRACK_TLS_SLOTS - 1)) == slot_rec {
+                colliding_rec = Some(candidate);
+                break;
+            }
+        }
+        let rec2 = colliding_rec.expect("must find a colliding key in TRACK_TLS_SLOTS");
+        let c0_rec2 = track_cell(rec2, 5, 0);
+        assert_ne!(c0_rec2, c0, "colliding TRACK_CACHE slot must not alias distinct records");
+        assert_eq!(track_cell(rec, 5, 0), c0, "evicted TRACK_CACHE entry must recover exact allocation");
+
+        // 3. Concurrent multi-thread lookups across all 64 shards agree on identical pointers.
+        const THREADS: usize = 8;
+        const RECORDS: usize = 256;
+        let base_key = 0x7100_0000_0000usize;
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(THREADS));
+        let mut handles = Vec::with_capacity(THREADS);
+        for t in 0..THREADS {
+            let b = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                let mut ptrs = Vec::with_capacity(RECORDS);
+                for i in 0..RECORDS {
+                    let key = base_key + i * 64;
+                    let slot = 5 + ((i + t) % 3);
+                    let kind = (i + t) % 2;
+                    let p = track_cell(key, slot, kind);
+                    unsafe {
+                        (*p).store((t as u64) + 1, Ordering::Relaxed);
+                    }
+                    // Also record canonical (slot=5, kind=0) pointer for cross-thread equality check.
+                    ptrs.push(track_cell(key, 5, 0) as usize);
+                }
+                ptrs
+            }));
+        }
+        let results: Vec<Vec<usize>> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        for thread_ptrs in &results[1..] {
+            assert_eq!(thread_ptrs, &results[0], "all threads must observe identical permanent cell pointers");
+        }
+        // Clear every record and confirm every cell returns to 0.
+        for i in 0..RECORDS {
+            let key = base_key + i * 64;
+            track_made(key, 0);
+            for slot in 5..=7 {
+                for kind in 0..=1 {
+                    let p = track_cell(key, slot, kind);
+                    assert_eq!(unsafe { (*p).load(Ordering::Relaxed) }, 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn subrender_worker_scaling_and_env_override() {
+        // Default adaptive scaling across CPU thread counts (stock floor BUILT = 5, cap = 8).
+        assert_eq!(default_workers(0, 8), BUILT);
+        assert_eq!(default_workers(2, 8), BUILT);
+        assert_eq!(default_workers(4, 8), BUILT);
+        assert_eq!(default_workers(8, 8), BUILT);
+        assert_eq!(default_workers(10, 8), BUILT);
+        assert_eq!(default_workers(12, 8), 6);
+        assert_eq!(default_workers(14, 8), 7);
+        assert_eq!(default_workers(16, 8), 8);
+        assert_eq!(default_workers(32, 8), 8);
+
+        // `resolve_workers` without env override returns None at stock floor, Some(n) above BUILT.
+        assert_eq!(resolve_workers(4, 8, None), None);
+        assert_eq!(resolve_workers(8, 8, None), None);
+        assert_eq!(resolve_workers(10, 8, None), None);
+        assert_eq!(resolve_workers(12, 8, None), Some(6));
+        assert_eq!(resolve_workers(14, 8, None), Some(7));
+        assert_eq!(resolve_workers(16, 8, None), Some(8));
+        assert_eq!(resolve_workers(32, 8, None), Some(8));
+
+        // Respects `most` cap and stock-count floor even if `most` is smaller.
+        assert_eq!(default_workers(16, 6), 6);
+        assert_eq!(resolve_workers(16, 6, None), Some(6));
+        assert_eq!(default_workers(16, 5), 5);
+        assert_eq!(resolve_workers(16, 5, None), None);
+
+        // Explicit `LARP_SUBRENDER_WORKERS` override wins over adaptive default.
+        assert_eq!(resolve_workers(8, 8, Some("6")), Some(6));
+        assert_eq!(resolve_workers(8, 8, Some("8")), Some(8));
+        assert_eq!(resolve_workers(8, 8, Some("5")), None);
+        assert_eq!(resolve_workers(16, 8, Some("5")), None);
+        assert_eq!(resolve_workers(16, 8, Some(" 7 ")), Some(7));
+        assert_eq!(resolve_workers(16, 8, Some("8")), Some(8));
+        // Out-of-range or malformed values fall back to stock (None).
+        assert_eq!(resolve_workers(16, 8, Some("4")), None);
+        assert_eq!(resolve_workers(16, 8, Some("9")), None);
+        assert_eq!(resolve_workers(16, 8, Some("invalid")), None);
     }
 }
