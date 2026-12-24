@@ -31,6 +31,8 @@ pub(crate) mod sendprep;
 
 /// Intel's PCI vendor id, as a DXGI adapter's `VendorId`.
 pub(crate) const INTEL: u32 = 0x8086;
+/// AMD's PCI vendor id, as a DXGI adapter's `VendorId`.
+pub(crate) const AMD: u32 = 0x1002;
 
 /// The PCI vendor id of the adapter the host device is on (0: no device yet, or its adapter
 /// could not be asked): stored once when the device is made ([`record_host_vendor`]).
@@ -102,6 +104,14 @@ pub(crate) fn is_xe_hpg_device(vendor: u32, device_id: u32) -> bool {
 /// Kept strictly separate from discrete Alchemist [`is_xe_hpg_device`] (`0x56xx`).
 pub(crate) fn is_xe_lpg_uma_device(vendor: u32, device_id: u32) -> bool {
     vendor == INTEL && (device_id & 0xff00) == 0x7d00
+}
+
+/// Whether `(vendor, device_id)` is a discrete AMD RDNA 2 GPU (RX 6000:
+/// Navi 21 `0x73A0..=0x73BF`, Navi 22 `0x73C0..=0x73DF`, Navi 23
+/// `0x73E0..=0x73FF` excluding Navi 33 RX 7600M XT `0x73F0`, and
+/// Navi 24 `0x7420..=0x743F`).
+pub(crate) fn is_amd_rdna2_device(vendor: u32, device_id: u32) -> bool {
+    vendor == AMD && device_id != 0x73F0 && matches!(device_id, 0x73A0..=0x73FF | 0x7420..=0x743F)
 }
 
 /// Whether the host is a discrete Intel Arc Alchemist (Xe-HPG, `0x56xx`) GPU under native Windows.
@@ -247,6 +257,21 @@ fn intel_host_is_vendor_8086_and_windows_only_for_the_driver_flag() {
         for wine in [false, true] {
             assert_eq!(intel_for(vendor, wine), (false, false), "{vendor:#06x} wine={wine}");
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn amd_rdna2_device_matches_navi21_to_24_and_excludes_navi33_rdna3_4_intel_nv() {
+    // RDNA 2 (Navi 21-24)
+    for dev in [0x73A0, 0x73BF, 0x73C0, 0x73DF, 0x73E0, 0x73EF, 0x73F1, 0x73FF, 0x7420, 0x743F] {
+        assert!(is_amd_rdna2_device(AMD, dev), "AMD {dev:#06x} should be RDNA 2");
+        assert!(!is_amd_rdna2_device(INTEL, dev), "Intel {dev:#06x} must not be RDNA 2");
+        assert!(!is_amd_rdna2_device(0x10de, dev), "NVIDIA {dev:#06x} must not be RDNA 2");
+    }
+    // Navi 33 exception inside 0x73Ex (RX 7600M XT), RDNA 3 (Navi 31-33), RDNA 4, Intel, unknown
+    for dev in [0x73F0, 0x744C, 0x747E, 0x7480, 0x7550, 0x7590, 0x739F, 0x7400, 0x741F, 0x7440, 0x0] {
+        assert!(!is_amd_rdna2_device(AMD, dev), "AMD {dev:#06x} must not be RDNA 2");
     }
 }
 
@@ -4748,11 +4773,14 @@ fn create() -> windows::core::Result<Host> {
             );
         }
         let is_amd = adapter_desc.as_ref().is_some_and(desc_amd);
+        let is_amd_rdna2 = is_amd && native && is_amd_rdna2_device(vendor, device_id);
         larp_shader::emit::set_host_amd(is_amd);
+        larp_shader::emit::set_host_amd_rdna2(is_amd_rdna2);
         if is_amd {
             tracing::info!(
                 bvh_fences = larp_shader::emit::bvh_fences_enabled(),
                 heap_first_lane = larp_shader::emit::heap_first_lane_enabled(),
+                rdna2 = is_amd_rdna2,
                 "host device: AMD GPU detected (AMD workarounds active; NVIDIA unaffected)"
             );
         }

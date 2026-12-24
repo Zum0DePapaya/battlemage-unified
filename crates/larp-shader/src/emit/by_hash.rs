@@ -350,6 +350,16 @@ const EXCHANGED_ADDS: &[u64] = include!("by_hash/exchanged_adds.rs");
 /// start but not its end. What the program reads past its view: with the entries.
 const BOUNDED_SCALAR_READS: &[u64] = include!("by_hash/bounded_scalar_reads.rs");
 
+/// Track B (`!is_intel()`): NVIDIA-only point-sample texel-center nudge (`+1 / (512 * dim)`)
+/// for normalized non-cube `op == 62` samples through constant rounding point samplers.
+const ROUNDED_POINT_SAMPLES: &[u64] = include!("by_hash/rounded_point_samples.rs");
+
+/// Pure host gate for [`ROUNDED_POINT_SAMPLES`]: active strictly on native Windows NVIDIA
+/// (`nvidia && !intel && !wine`) for listed program hashes.
+fn rounded_points_for(h: u64, nvidia: bool, intel: bool, wine: bool) -> bool {
+    nvidia && !intel && !wine && ROUNDED_POINT_SAMPLES.contains(&h)
+}
+
 /// The lowering details switched on for one program. The default switches nothing on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Lowering {
@@ -371,6 +381,8 @@ pub(super) struct Lowering {
     pub exchanged_adds: bool,
     /// [`BOUNDED_SCALAR_READS`].
     pub bounded_scalar_reads: bool,
+    /// [`ROUNDED_POINT_SAMPLES`].
+    pub rounded_points: bool,
     /// Table view containing a scalar unsigned UAV: user-data index and table dword.
     pub uint_buffer: Option<(u8, u32)>,
 }
@@ -391,6 +403,12 @@ fn lowering_of(h: u64) -> Lowering {
         ordered_views: ORDERED_VIEWS.contains(&h),
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
         bounded_scalar_reads: BOUNDED_SCALAR_READS.contains(&h),
+        rounded_points: rounded_points_for(
+            h,
+            super::host_nvidia(),
+            super::lower::host_is_intel(),
+            super::on_wine(),
+        ),
         // The shadow and raster classifiers access packed tile flags through R32_UINT.
         uint_buffer: matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272)
             .then_some((4, 480)),
@@ -410,6 +428,7 @@ thread_local! {
             ordered_views: false,
             exchanged_adds: false,
             bounded_scalar_reads: false,
+            rounded_points: false,
             uint_buffer: None,
         }) };
 }
@@ -805,7 +824,7 @@ fn rules_digest_with_scoped_and_digest(
     if l != Lowering::default() {
         let Lowering {
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
-            bounded_scalar_reads, uint_buffer,
+            bounded_scalar_reads, rounded_points, uint_buffer,
         } = l;
         push_tag!(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -829,6 +848,11 @@ fn rules_digest_with_scoped_and_digest(
         // as it was.
         if bounded_scalar_reads {
             f.u64(9);
+        }
+        // Only when active (native Windows NVIDIA + listed hash), so Intel/AMD/Wine
+        // program keys suffer zero drift.
+        if rounded_points {
+            f.u64(15);
         }
         any = true;
     }
@@ -1628,5 +1652,93 @@ mod w3a_tests {
             &k, &k, &a0, &k, &k, &k, &k, &k, Some(&mut tags),
         );
         assert!(!tags.contains(&12), "min_wave == 0 must not trigger Xe-HPG unpin tag 12");
+    }
+
+    #[test]
+    fn rounded_point_samples_gates_strictly_to_nvidia_non_intel_non_wine() {
+        const H: u64 = 0x52a8_6f2c_41d1_882b;
+        const OTHER: u64 = 0x9991_e29f_eaa2_6e3e;
+
+        // Pure predicate matrix: only native Windows NVIDIA on the exact hash enables it.
+        assert!(rounded_points_for(H, true, false, false));
+        assert!(!rounded_points_for(H, false, false, false)); // AMD / unknown
+        assert!(!rounded_points_for(H, false, true, false));  // Intel
+        assert!(!rounded_points_for(H, true, true, false));   // Intel exclusion
+        assert!(!rounded_points_for(H, true, false, true));   // Wine NVIDIA
+        assert!(!rounded_points_for(H, false, false, true));  // Wine AMD
+        assert!(!rounded_points_for(H, false, true, true));   // Wine Intel
+        assert!(!rounded_points_for(OTHER, true, false, false));
+        assert!(!rounded_points_for(0, true, false, false));
+    }
+
+    #[test]
+    fn rounded_point_samples_perturbs_rules_digest_only_when_active() {
+        const H: u64 = 0x52a8_6f2c_41d1_882b;
+        const OTHER: u64 = 0xDEAD_BEEF_CAFE_0052;
+        struct Reset {
+            nv: Option<bool>,
+            intel: Option<bool>,
+            forms: Option<u32>,
+        }
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                super::super::lower::TEST_HOST_NVIDIA.set(self.nv);
+                super::super::lower::TEST_HOST_INTEL.set(self.intel);
+                super::super::lower::TEST_INTEL_FORMS.set(self.forms);
+            }
+        }
+        let _r = Reset {
+            nv: super::super::lower::TEST_HOST_NVIDIA.replace(Some(false)),
+            intel: super::super::lower::TEST_HOST_INTEL.replace(Some(false)),
+            forms: super::super::lower::TEST_INTEL_FORMS.replace(Some(0)),
+        };
+
+        let mut cs = cs_program(false, [64, 1, 1]);
+        cs.code = 0xBF81_0000u32.to_le_bytes().to_vec(); // s_endpgm (no code features)
+        let k = [0x44u8; 32];
+
+        // AMD/unknown (`nvidia=false, intel=false`): inactive -> no tag 4 for H.
+        let mut tags = Vec::new();
+        let d_off = rules_digest_with_scoped_and_digest(
+            H, [0; 16], Some(&cs), Rules::default(), false,
+            &k, &k, &k, &k, &k, &k, &k, &k, Some(&mut tags),
+        );
+        assert!(!tags.contains(&4), "non-NVIDIA must not emit tag 4 for H: {tags:?}");
+        assert_eq!(d_off, NO_RULES);
+
+        // Intel (`nvidia=false, intel=true`) and conflicting (`nvidia=true, intel=true`): identical NO_RULES, no tag 4.
+        super::super::lower::TEST_HOST_INTEL.set(Some(true));
+        tags.clear();
+        let d_intel = rules_digest_with_scoped_and_digest(
+            H, [0; 16], Some(&cs), Rules::default(), true,
+            &k, &k, &k, &k, &k, &k, &k, &k, Some(&mut tags),
+        );
+        assert!(!tags.contains(&4), "Intel must not emit tag 4 for H: {tags:?}");
+        assert_eq!(d_intel, NO_RULES);
+        super::super::lower::TEST_HOST_NVIDIA.set(Some(true));
+        tags.clear();
+        let d_intel_nv = rules_digest_with_scoped_and_digest(
+            H, [0; 16], Some(&cs), Rules::default(), true,
+            &k, &k, &k, &k, &k, &k, &k, &k, Some(&mut tags),
+        );
+        assert!(!tags.contains(&4), "Intel exclusion must block tag 4 even if nvidia=true: {tags:?}");
+        assert_eq!(d_intel_nv, NO_RULES);
+
+        // NVIDIA (`nvidia=true, intel=false`): active on H only (when not under Wine).
+        super::super::lower::TEST_HOST_INTEL.set(Some(false));
+        tags.clear();
+        let d_nv = rules_digest_with_scoped_and_digest(
+            H, [0; 16], Some(&cs), Rules::default(), true,
+            &k, &k, &k, &k, &k, &k, &k, &k, Some(&mut tags),
+        );
+        let d_other = rules_digest_with_scoped_and_digest(
+            OTHER, [0; 16], Some(&cs), Rules::default(), true,
+            &k, &k, &k, &k, &k, &k, &k, &k, None,
+        );
+        assert_eq!(d_other, NO_RULES, "unlisted hash must stay unaffected on NVIDIA");
+        if !super::super::on_wine() {
+            assert!(tags.contains(&4), "NVIDIA must emit tag 4 for H: {tags:?}");
+            assert_ne!(d_nv, NO_RULES);
+        }
     }
 }

@@ -50,9 +50,11 @@ pub(crate) fn counts() -> (u64, u64) {
 fn build() -> &'static [u8; 32] {
     static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
     BUILD.get_or_init(|| {
-        build_for_alchemist(
+        build_for_host(
             larp_shader::emit::intel_forms(),
+            larp_shader::emit::host_amd(),
             larp_shader::emit::host_amd_windows(),
+            larp_shader::emit::host_amd_rdna2(),
             larp_shader::emit::host_min_wave(),
             larp_shader::emit::bary_settings(),
             larp_shader::emit::host_doubles(),
@@ -71,9 +73,33 @@ fn build_for_wave(intel_forms: u32, host_amd_windows: bool, min_wave: u32) -> [u
     build_for_alchemist(intel_forms, host_amd_windows, min_wave, 0, true, false)
 }
 
+#[cfg(test)]
 fn build_for_alchemist(
     intel_forms: u32,
     host_amd_windows: bool,
+    min_wave: u32,
+    bary_settings: u8,
+    host_doubles: bool,
+    host_intel_xe_hpg: bool,
+) -> [u8; 32] {
+    build_for_host(
+        intel_forms,
+        false,
+        host_amd_windows,
+        false,
+        min_wave,
+        bary_settings,
+        host_doubles,
+        host_intel_xe_hpg,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_for_host(
+    intel_forms: u32,
+    host_amd: bool,
+    host_amd_windows: bool,
+    host_amd_rdna2: bool,
     min_wave: u32,
     bary_settings: u8,
     host_doubles: bool,
@@ -146,10 +172,22 @@ fn build_for_alchemist(
         hash.update(&[0]);
     }
     // Windows-AMD-only translation gate (e.g. `Lower::split_join` keeping
-    // descriptor joins per-lane on `amdxc64`): omit completely when false so
-    // NVIDIA, Intel, and Wine/Proton cache keys stay byte-identical.
+    // descriptor joins per-lane on `amdxc64` and `amd_branches`): omit
+    // completely when false so NVIDIA, Intel, and Wine/Proton cache keys stay
+    // byte-identical.
     if host_amd_windows {
         hash.update(b"HOST_AMD_WINDOWS=1\0");
+    }
+    // AMD vendor gate (e.g. Track B `f16native` short narrowing on AMD): omit
+    // completely when false so Intel, NVIDIA, and unknown hosts stay unchanged.
+    if host_amd {
+        hash.update(b"HOST_AMD=1\0");
+    }
+    // Native Windows AMD RDNA 2 gate (Track B `nonuniform` for `3e28ebd6128bd351`):
+    // omit completely when false so Intel, NVIDIA, RDNA 3/4, and Wine/Proton
+    // cache keys stay byte-identical.
+    if host_amd_rdna2 {
+        hash.update(b"HOST_AMD_RDNA2=1\0");
     }
     // Alchemist / no-barycentrics / no-FP64 gates: omit completely at default
     // values (bary=0, doubles=true, xe_hpg=false) so Battlemage (Xe2), NVIDIA,
@@ -840,5 +878,28 @@ fn alchemist_flags_toggle_build_key_while_defaults_stay_unchanged() {
     assert_ne!(
         build_for_alchemist(0, false, 0, 0, false, false),
         build_for_alchemist(0, false, 0, 0, false, true),
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn host_amd_and_rdna2_toggle_build_key_while_false_stays_byte_identical() {
+    let base = build_for_host(0, false, false, false, 0, 0, true, false);
+    assert_eq!(base, build_for_alchemist(0, false, 0, 0, true, false));
+
+    let amd = build_for_host(0, true, false, false, 0, 0, true, false);
+    let amd_win = build_for_host(0, true, true, false, 0, 0, true, false);
+    let rdna2 = build_for_host(0, true, true, true, 0, 0, true, false);
+    assert_ne!(base, amd, "HOST_AMD=1 must perturb cache key");
+    assert_ne!(amd, amd_win, "HOST_AMD_WINDOWS=1 must perturb cache key");
+    assert_ne!(amd_win, rdna2, "HOST_AMD_RDNA2=1 must perturb cache key");
+    assert_ne!(base, rdna2);
+
+    // Intel forms with amd=false, rdna2=false stays identical to prior helper.
+    let intel_forms = larp_shader::emit::INTEL_NATIVE_F16 | larp_shader::emit::INTEL_EXACT_F16;
+    assert_eq!(
+        build_for_host(intel_forms, false, false, false, 16, 0, true, false),
+        build_for_wave(intel_forms, false, 16),
+        "Intel cache key must omit HOST_AMD and HOST_AMD_RDNA2 when false"
     );
 }

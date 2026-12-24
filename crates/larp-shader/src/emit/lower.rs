@@ -2601,6 +2601,7 @@ fn lane_constant_masks(st: &Structured) -> bool {
 static HOST_MAX_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static HOST_MIN_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static HOST_IS_AMD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static HOST_AMD_RDNA2: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Tells the translator whether the host GPU is AMD (`VendorId == 0x1002`),
 /// enabling AMD-only workarounds (such as BVH builder atomic UAV fences)
@@ -2610,12 +2611,41 @@ pub fn set_host_amd(on: bool) {
 }
 
 /// Whether [`set_host_amd`] said the host GPU is AMD.
+pub fn host_amd() -> bool {
+    host_is_amd()
+}
+
+/// Whether [`set_host_amd`] said the host GPU is AMD.
 pub(super) fn host_is_amd() -> bool {
+    #[cfg(test)]
+    if let Some(amd) = TEST_HOST_AMD.get() {
+        return amd;
+    }
     HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Tells the translator whether the host GPU is a native Windows AMD RDNA 2 card.
+pub fn set_host_amd_rdna2(on: bool) {
+    HOST_AMD_RDNA2.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the host GPU is a verified native Windows AMD RDNA 2 card (`!host_is_intel()`).
+pub fn host_amd_rdna2() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HOST_AMD_RDNA2.get() {
+        return on && !host_is_intel();
+    }
+    HOST_AMD_RDNA2.load(std::sync::atomic::Ordering::Relaxed)
+        && host_amd_windows()
+        && !host_is_intel()
 }
 
 #[cfg(test)]
 thread_local! {
+    /// For tests on this thread: [`host_is_amd`] as given, whatever [`set_host_amd`] says.
+    pub(super) static TEST_HOST_AMD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// For tests on this thread: [`host_amd_rdna2`] as given (still gated by `!host_is_intel()`).
+    pub(super) static TEST_HOST_AMD_RDNA2: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// For tests on this thread: [`host_amd_windows`] as given, whatever
     /// [`set_host_amd`] and `on_wine` say.
     pub(super) static TEST_HOST_AMD_WINDOWS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
@@ -2646,6 +2676,7 @@ static BARY_EMULATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 
 #[cfg(test)]
 thread_local! {
+    pub(super) static TEST_HOST_INTEL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     pub(super) static TEST_HOST_INTEL_WINDOWS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     pub(super) static TEST_HOST_MIN_WAVE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
     pub(super) static TEST_HOST_INTEL_XE_HPG: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
@@ -2726,6 +2757,10 @@ pub fn set_host_intel(on: bool) {
 
 /// Whether [`set_host_intel`] said the host GPU is Intel.
 pub(super) fn host_is_intel() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HOST_INTEL.get() {
+        return on;
+    }
     HOST_IS_INTEL.load(std::sync::atomic::Ordering::Relaxed)
 }
 
@@ -3345,6 +3380,10 @@ pub fn set_host_nvidia(nvidia: bool) {
 
 /// Whether the host GPU is NVIDIA's ([`set_host_nvidia`]).
 pub fn host_nvidia() -> bool {
+    #[cfg(test)]
+    if let Some(nvidia) = TEST_HOST_NVIDIA.get() {
+        return nvidia;
+    }
     HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed)
 }
 
@@ -5348,7 +5387,7 @@ impl<'a> Lower<'a> {
         };
         let (fa, fb) = (wide(self, a), wide(self, b));
         let f = self.s.m.bin(c, Bin::Add, fa, fb);
-        self.f16_narrow(f)
+        self.f16_narrow(f, false)
     }
 
     /// `WaveActiveSum` of 16-bit floats (`x`: each lane's term in its low half, +0 in the
@@ -7329,9 +7368,9 @@ impl<'a> Lower<'a> {
     // shortcut: rounding toward +-infinity, or a mode not known at this point (paths that
     // set it differently join, or a write of a register), rounds to nearest even; the
     // title has neither.
-    fn f16_narrow(&mut self, f: V) -> V {
+    fn f16_narrow(&mut self, f: V, exact: bool) -> V {
         let rtz = self.mode16 == Some(3);
-        self.f16_bits(f, rtz)
+        self.f16_bits(f, rtz, exact)
     }
 
     /// `f` as an f16 in the low bits, rounded toward zero (`rtz`) or to nearest even, on
@@ -7339,7 +7378,7 @@ impl<'a> Lower<'a> {
     /// toward zero; NVIDIA's, AMD's and WARP's do). f32 denormals read as zero (they round
     /// to a zero either way); an overflow is infinity to nearest, the largest half toward
     /// zero; a NaN keeps the top of its payload, quieted (as RDNA2 converts).
-    fn f16_bits(&mut self, f: V, rtz: bool) -> V {
+    fn f16_bits(&mut self, f: V, rtz: bool, exact: bool) -> V {
         // Constants keep the integer path, which the clean-up folds to a single constant
         // (and never pulls in SM 6.2 native 16-bit flags for dead/constant conversions).
         if self.s.m.float_k(f).is_none() {
@@ -7364,6 +7403,12 @@ impl<'a> Lower<'a> {
                 } else {
                     self.f16_bits_rne(f)
                 };
+            }
+            // Track B (`!is_intel()`): on NVIDIA or AMD hosts, lower non-constant inputs
+            // with the bit-exact SM 6.6 short sequence (`f16_short`). Intel, unknown hosts,
+            // and WARP stay on their exact existing paths.
+            if super::f16native::use_short_form(host_nvidia(), host_is_amd(), host_is_intel()) {
+                return self.f16_short(f, rtz, exact);
             }
         }
         let c = self.cur;
@@ -7428,6 +7473,73 @@ impl<'a> Lower<'a> {
         let min_normal = k(self, 0x3880_0000);
         let small = self.s.m.cmp(c, pred::IULT, a, min_normal);
         let r = self.s.m.select(c, small, den, normal);
+        let is_nan = self.s.m.cmp(c, pred::IUGT, a, infinity);
+        let payload = self.s.m.bin(c, Bin::LShr, a, k13);
+        let (low10, quiet) = (k(self, 0x3FF), k(self, 0x7E00));
+        let payload = self.s.m.bin(c, Bin::And, payload, low10);
+        let nan = self.s.m.bin(c, Bin::Or, payload, quiet);
+        let r = self.s.m.select(c, is_nan, nan, r);
+        self.s.m.bin(c, Bin::Or, r, sign)
+    }
+
+    /// Track B (`!is_intel()`): bit-exact short f32-to-f16 narrowing for NVIDIA and AMD hosts.
+    /// Uses only SM 6.6 operations D3D fixes exactly (`Round_ne`/`Round_z`, integer ops, bit
+    /// casts, and `fptoui`). Clamps `a_den = UMin(a, 0x3880_0000)` before adding `2^24` to the
+    /// exponent so the `fptoui` operand stays finite and in `[0.0, 1024.0]` even on unused
+    /// (`!small`) paths where `a` may be large, infinite, or NaN.
+    fn f16_short(&mut self, f: V, rtz: bool, exact: bool) -> V {
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let x = self.as_int(f);
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let (k13, k16) = (k(self, 13), k(self, 16));
+        let t = self.s.m.bin(c, Bin::LShr, x, k16);
+        let m = k(self, 0x8000);
+        let sign = self.s.m.bin(c, Bin::And, t, m);
+        let m = k(self, 0x7FFF_FFFF);
+        let a = self.s.m.bin(c, Bin::And, x, m);
+        // Normal halves: the exponent rebased, the mantissa rounded (not for proven exact inputs).
+        let bias = k(self, 0x3800_0000);
+        let rebased = self.s.m.bin(c, Bin::Sub, a, bias);
+        let normal = if exact || rtz {
+            self.s.m.bin(c, Bin::LShr, rebased, k13)
+        } else {
+            let one = k(self, 1);
+            let lsb = self.s.m.bin(c, Bin::LShr, rebased, k13);
+            let lsb = self.s.m.bin(c, Bin::And, lsb, one);
+            let half = k(self, 0xFFF);
+            let up = self.s.m.bin(c, Bin::Add, rebased, half);
+            let up = self.s.m.bin(c, Bin::Add, up, lsb);
+            self.s.m.bin(c, Bin::LShr, up, k13)
+        };
+        let inf = k(self, 0x7C00);
+        let over = self.s.m.cmp(c, pred::IUGE, normal, inf);
+        let infinity = k(self, 0x7F80_0000);
+        let normal = if rtz && !exact {
+            let big = k(self, 0x7BFF);
+            let normal = self.s.m.select(c, over, big, normal);
+            let is_inf = self.s.m.cmp(c, pred::EQ, a, infinity);
+            self.s.m.select(c, is_inf, inf, normal)
+        } else {
+            self.s.m.select(c, over, inf, normal)
+        };
+        // Below the smallest normal half: `|x| * 2^24` (exact: exponent + 24), rounded to an
+        // integer, is the half's bits; clamping `a` to `min_normal` guarantees the `fptoui`
+        // input is in `[0.0, 1024.0]` even when `!small` (large normal / Inf / NaN).
+        let min_normal = k(self, 0x3880_0000);
+        let small = self.s.m.cmp(c, pred::IULT, a, min_normal);
+        let a_den = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[a, min_normal]); // UMin
+        let scale = k(self, 0x0C00_0000);
+        let scaled = self.s.m.bin(c, Bin::Add, a_den, scale);
+        let scaled = self.as_float(scaled);
+        let scaled = if exact {
+            scaled
+        } else {
+            self.unary(if rtz { 29 } else { 26 }, scaled)
+        };
+        let den = self.s.m.cast(c, Cast::FpToUi, scaled, i32t);
+        let r = self.s.m.select(c, small, den, normal);
+        // NaN: top 10 payload bits preserved, quieted.
         let is_nan = self.s.m.cmp(c, pred::IUGT, a, infinity);
         let payload = self.s.m.bin(c, Bin::LShr, a, k13);
         let (low10, quiet) = (k(self, 0x3FF), k(self, 0x7E00));
@@ -14055,7 +14167,7 @@ impl<'a> Lower<'a> {
                     Some(Ok(o)) => o,
                     _ => self.s.m.i32(0),
                 };
-                let h = self.f16_narrow(r);
+                let h = self.f16_narrow(r, false);
                 let (keep, h) = if name == "v_fma_mixhi_f16" {
                     let k16 = self.s.m.i32(16);
                     (0xFFFF, self.s.m.bin(c, Bin::Shl, h, k16))
@@ -14071,8 +14183,8 @@ impl<'a> Lower<'a> {
             "v_cvt_pkrtz_f16_f32" => {
                 let (a, bb) = (f(self, 0)?, f(self, 1)?);
                 // (toward zero whatever MODE says)
-                let lo = self.f16_bits(a, true);
-                let hi = self.f16_bits(bb, true);
+                let lo = self.f16_bits(a, true, false);
+                let hi = self.f16_bits(bb, true, false);
                 let sh = self.s.m.i32(16);
                 let hi = self.s.m.bin(c, Bin::Shl, hi, sh);
                 let r = self.s.m.bin(c, Bin::Or, lo, hi);
@@ -14082,7 +14194,7 @@ impl<'a> Lower<'a> {
                 // Rounded as MODE says (nearest even by default) into the low half
                 // ([`Self::f16_narrow`]).
                 let a = f(self, 0)?;
-                let r = self.f16_narrow(a);
+                let r = self.f16_narrow(a, false);
                 let Some(Operand::Vector { reg, .. }) = v.dst else {
                     return Err("a 16-bit result outside a VGPR");
                 };
@@ -14842,8 +14954,10 @@ impl<'a> Lower<'a> {
             if v.clamp {
                 f = l.unary(7, f);
             }
-            // Rounded as MODE says ([`Self::f16_narrow`]).
-            let h = l.f16_narrow(f);
+            // Rounded as MODE says ([`Self::f16_narrow`]); proven half-valued
+            // operations without output scaling (`v.omod == 0`) need no rounding.
+            let exact = v.omod == 0 && super::f16native::EXACT_KINDS.contains(&name);
+            let h = l.f16_narrow(f, exact);
             l.write_half(inst, h, guard)
         };
         if name == "v_cvt_f16_f32" {
@@ -15173,7 +15287,8 @@ impl<'a> Lower<'a> {
                 if v.clamp {
                     f = self.unary(7, f);
                 }
-                self.f16_narrow(f)
+                let exact = matches!(op, "max_f16" | "min_f16");
+                self.f16_narrow(f, exact)
             } else {
                 let k16 = self.s.m.i32(16);
                 let sext = |l: &mut Self, x: V| {
@@ -15928,7 +16043,7 @@ impl<'a> Lower<'a> {
                         None => Ok(None),
                     }
                 };
-                let to_f16 = |l: &mut Self, f: V| l.f16_narrow(f);
+                let to_f16 = |l: &mut Self, f: V| l.f16_narrow(f, false);
                 let h = 2 * attribute.channel + u8::from(attribute.high);
                 let c = self.cur;
                 if name == "v_interp_p1ll_f16" {
@@ -16751,6 +16866,60 @@ impl<'a> Lower<'a> {
                     }
                 }
             }
+            // Track B (`!is_intel()`, PR #4426 NVIDIA square-shadow fix): a console point
+            // sampler with its truncation bit clear (word 0, bit 27) rounds scaled coords
+            // on a 1/256 texel grid; NVIDIA truncates, reading texel n - 1 on non-POT
+            // shadow atlases. For `by_hash::ROUNDED_POINT_SAMPLES` (`52a86f2c41d1882b`) on
+            // NVIDIA (`!intel && !wine`), nudge normalized non-cube spatial coords by
+            // `+1 / (512 * mip_dimension)`.
+            if op == 62
+                && super::by_hash::current_lowering().rounded_points
+                && !*unorm
+                && kind != 5
+                && let Source::Constant(w) = ss
+                && let [w0, w1, w2, w3, ..] = w[..]
+                && point_rounds(w0, w2)
+            {
+                let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
+                let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
+                let zero = self.s.m.i32(0);
+                let sampler = super::StaticSampler::from_words([w0, w1, w2, w3]);
+                let named_level = name == "image_sample_l";
+                let mip = if sampler.max_lod == 0.0 && sampler.min_lod == 0.0
+                    || !named_level && sampler.mip_lod_bias <= 0.0 && sampler.min_lod == 0.0
+                {
+                    zero
+                } else {
+                    let bias = self.s.m.f32(sampler.mip_lod_bias.to_bits());
+                    let biased = if named_level {
+                        let lod = addr_packed(self, coord_base, coords)?;
+                        let lod = to_float(self, lod);
+                        self.s.m.bin(c, Bin::Add, lod, bias)
+                    } else {
+                        bias
+                    };
+                    let hi = self.s.m.f32(sampler.max_lod.to_bits());
+                    let lo = self.s.m.f32(sampler.min_lod.to_bits());
+                    let lod = self.binary(36, biased, hi); // FMin
+                    let lod = self.binary(35, lod, lo); // FMax
+                    let half = self.s.m.f32(0.5f32.to_bits());
+                    let lod = self.s.m.bin(c, Bin::Add, lod, half);
+                    let mip = self.s.m.cast(c, Cast::FpToUi, lod, i32t);
+                    let base = self.s.op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, zero]);
+                    let levels = self.s.m.extract(c, base, 3);
+                    let one = self.s.m.i32(1);
+                    let last = self.s.m.bin(c, Bin::Sub, levels, one);
+                    self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[mip, last]) // UMin
+                };
+                let d = self.s.op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, mip]);
+                let step = self.s.m.f32((1.0f32 / 512.0).to_bits());
+                for (k, slot) in cs.iter_mut().enumerate().take(spatial) {
+                    let n = self.s.m.extract(c, d, k as u32);
+                    let n = self.s.m.cast(c, Cast::UiToFp, n, f32t);
+                    let by = self.s.m.bin(c, Bin::SDiv, step, n);
+                    *slot = self.s.m.bin(c, Bin::Add, *slot, by);
+                }
+            }
             let mut args = vec![h, sh];
             args.extend(&cs);
             let clamp = if has_cl {
@@ -17066,7 +17235,7 @@ impl<'a> Lower<'a> {
             xs.push(if *d16 {
                 // shortcut: d16 results are taken as floats, rounded to nearest even by
                 // the memory unit (not by MODE, untested); integer formats would keep 16 bits.
-                self.f16_bits(x, false)
+                self.f16_bits(x, false, false)
             } else if int_load {
                 x
             } else {
@@ -17810,7 +17979,7 @@ impl<'a> Lower<'a> {
                         self.s.m.bin(c, Bin::And, f, low)
                     } else {
                         // (rounded to nearest even by the memory unit, as image d16 data)
-                        let h = self.f16_bits(f, false);
+                        let h = self.f16_bits(f, false, false);
                         match integer {
                             Some((int, _)) => {
                                 let bits = self.as_int(f);
@@ -19046,6 +19215,14 @@ const RCP_CARRIERS: &[&str] = &[
     "v_min_f32",
     "v_max_f32",
 ];
+
+/// Whether the console's immediate sampler with words 0 and 2 (`SQ_IMG_SAMP_WORD0-3`)
+/// takes a point sample by rounding its scaled coordinate, from one level: its truncation
+/// bit (word 0, bit 27) clear, point magnification and minification (word 2, bits 20-23),
+/// and a point mip filter or none (word 2, bits 26-27).
+fn point_rounds(word0: u32, word2: u32) -> bool {
+    word0 & (1 << 27) == 0 && word2 >> 20 & 0xF == 0 && word2 >> 26 & 3 <= 1
+}
 
 /// [`Lower::f16_bits_rne`]: `n * STEP + bits(s)` is `bits(s) - n * 2^23 + n * 2^10`.
 const F16_RNE_STEP: u32 = 1024u32.wrapping_sub(1 << 23);
@@ -21733,9 +21910,302 @@ pub(super) mod exact_f16_tests {
         let dead_info = dxil_inspect(&dead_both);
         assert_eq!(dead_info.datalayout, LEGACY_DL);
         assert!(!dead_info.casts.contains(&7));
+
+        // 5. Track B `f16_short` isolation:
+        //    - On Intel (`TEST_HOST_INTEL = Some(true)`), DXIL is byte-for-byte identical across
+        //      all modes (native16 on/off, exact_f16 on/off, RTZ, RNE, constants, dead), even if
+        //      NV/AMD flags were simultaneously set.
+        //    - On NVIDIA or AMD (`!intel`), non-constant RNE and RTZ emit the shorter `f16_short`
+        //      path (with `Cast::FpToUi` + `binary.i32` UMin clamp) while constants stay folded.
+        let lower_for_host = |words: &[u32], forms: u32, nv: bool, amd: bool, intel: bool| -> Vec<u8> {
+            let prev_amd = super::TEST_HOST_AMD.replace(Some(amd));
+            let prev_intel = super::TEST_HOST_INTEL.replace(Some(intel));
+            let prev_nv = super::TEST_HOST_NVIDIA.replace(Some(nv));
+            let prev_wave = TEST_HOST_WAVE32.replace(Some(true));
+            let prev_forms = TEST_INTEL_FORMS.replace(Some(forms));
+            let native = NativeProgram {
+                stage: HwStage::Cs,
+                wave64: false,
+                vgprs: 8,
+                layout: vec![
+                    RootParam {
+                        root: RootType::Constants,
+                        table_offset_dwords: 0,
+                        sgprs: 4,
+                        base_register: 0,
+                        user_data: 0,
+                        slot: 0,
+                    },
+                    RootParam {
+                        root: RootType::Table,
+                        table_offset_dwords: 0,
+                        sgprs: 1,
+                        base_register: 0,
+                        user_data: 4,
+                        slot: 1,
+                    },
+                ],
+                used: vec![UsedResource {
+                    kind: ResourceType::Uav,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 4,
+                    slot: 1,
+                }],
+                io: StageIo::Cs(ComputeIo {
+                    rsrc2: 7 << 1,
+                    threads: [1, 1, 1],
+                }),
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+            let st = structure::structure(&p).expect("structure");
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+            let stage_io = io::raise(&p, &native).expect("io::raise");
+            let dxil = lower(&Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &stage_io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            })
+            .expect("lower")
+            .dxil;
+            TEST_INTEL_FORMS.set(prev_forms);
+            TEST_HOST_WAVE32.set(prev_wave);
+            super::TEST_HOST_NVIDIA.set(prev_nv);
+            super::TEST_HOST_INTEL.set(prev_intel);
+            super::TEST_HOST_AMD.set(prev_amd);
+            dxil
+        };
+
+        // Intel DXIL byte-for-byte invariance against Track B:
+        for (nv, amd) in [(false, false), (true, false), (false, true)] {
+            assert_eq!(lower_for_host(&rtne_words, INTEL_EXACT_F16 | INTEL_NATIVE_F16, nv, amd, true), rne_both);
+            assert_eq!(lower_for_host(&rtne_words, INTEL_EXACT_F16, nv, amd, true), rne_exact);
+            assert_eq!(lower_for_host(&rtne_words, 0, nv, amd, true), rne_zero);
+            assert_eq!(lower_for_host(&rtz_words, INTEL_EXACT_F16 | INTEL_NATIVE_F16, nv, amd, true), rtz_both);
+            assert_eq!(lower_for_host(&rtz_words, 0, nv, amd, true), rtz_zero);
+            assert_eq!(lower_for_host(&const_words, INTEL_EXACT_F16 | INTEL_NATIVE_F16, nv, amd, true), const_both);
+            assert_eq!(lower_for_host(&dead_words, INTEL_EXACT_F16 | INTEL_NATIVE_F16, nv, amd, true), dead_both);
+        }
+
+        // NVIDIA and AMD (`!intel`, `forms=0`) take Track B `f16_short` (shorter than golden integer emulation):
+        let nv_rne = lower_for_host(&rtne_words, 0, true, false, false);
+        let amd_rne = lower_for_host(&rtne_words, 0, false, true, false);
+        assert_eq!(nv_rne, amd_rne, "NVIDIA and AMD should emit identical Track B f16_short RNE");
+        assert_ne!(nv_rne, rne_zero);
+        assert!(nv_rne.len() < rne_zero.len(), "f16_short RNE ({} B) should be smaller than integer path ({} B)", nv_rne.len(), rne_zero.len());
+        let nv_rne_info = dxil_inspect(&nv_rne);
+        assert!(nv_rne_info.casts.contains(&3), "f16_short RNE emits Cast::FpToUi (3)");
+        assert!(!nv_rne_info.casts.contains(&7), "f16_short RNE must not emit SM 6.2 FpTrunc");
+        assert!(nv_rne_info.names.iter().any(|n| n == "dx.op.binary.i32"), "f16_short RNE must UMin-clamp fptoui input");
+        assert_eq!(nv_rne_info.sfi0 & 0x4_0000, 0);
+        validate_dxil(&nv_rne, "Track B f16_short RNE");
+
+        let nv_rtz = lower_for_host(&rtz_words, 0, true, false, false);
+        let amd_rtz = lower_for_host(&rtz_words, 0, false, true, false);
+        assert_eq!(nv_rtz, amd_rtz, "NVIDIA and AMD should emit identical Track B f16_short RTZ");
+        assert_ne!(nv_rtz, rtz_zero);
+        let nv_rtz_info = dxil_inspect(&nv_rtz);
+        assert!(nv_rtz_info.casts.contains(&3), "f16_short RTZ emits Cast::FpToUi (3)");
+        assert!(!nv_rtz_info.casts.contains(&7), "f16_short RTZ must not emit SM 6.2 FpTrunc");
+        assert!(nv_rtz_info.names.iter().any(|n| n == "dx.op.unary.f32"), "f16_short RTZ must emit Round_z");
+        assert!(nv_rtz_info.names.iter().any(|n| n == "dx.op.binary.i32"), "f16_short RTZ must UMin-clamp fptoui input");
+        assert_eq!(nv_rtz_info.sfi0 & 0x4_0000, 0);
+        validate_dxil(&nv_rtz, "Track B f16_short RTZ");
+
+        // Constant inputs stay on the folded integer path even on NVIDIA / AMD.
+        assert_eq!(lower_for_host(&const_words, 0, true, false, false), const_zero);
+        assert_eq!(lower_for_host(&const_words, 0, false, true, false), const_zero);
+
         assert_eq!(dead_info.shader_flags.unwrap_or(0) & NATIVE_16BIT_FLAGS, 0);
         assert_eq!(dead_info.sfi0 & 0x4_0000, 0);
         validate_dxil(&dead_both, "INTEL_EXACT_F16 | INTEL_NATIVE_F16 dead DCE");
+    }
+
+    #[test]
+    fn point_rounds_accepts_only_rounding_point_samplers_with_point_or_no_mip() {
+        // word0 bit 27 == 0 (trunc clear), word2 bits 20..23 == 0 (point mag/min), bits 26..27 <= 1 (none/point mip).
+        assert!(super::point_rounds(0, 0));
+        assert!(super::point_rounds(0, 1 << 26));
+        assert!(!super::point_rounds(1 << 27, 0));       // truncation bit set
+        assert!(!super::point_rounds(1 << 27, 1 << 26)); // truncation bit set
+        assert!(!super::point_rounds(0, 1 << 20));       // linear mag
+        assert!(!super::point_rounds(0, 1 << 22));       // linear min
+        assert!(!super::point_rounds(0, 2 << 20));       // aniso mag
+        assert!(!super::point_rounds(0, 2 << 26));       // linear mip
+        assert!(!super::point_rounds(0, 3 << 26));       // reserved mip
+    }
+
+    #[test]
+    fn rounded_point_samples_nudges_2d_and_refuses_non_point_cube_and_unorm() {
+        use super::super::by_hash::{Lowering, enter_lowering};
+
+        const fn s_load_dwordx8(dst: u8, base: u8) -> [u32; 2] {
+            [
+                0x3D << 26 | 0x03 << 18 | (dst as u32) << 6 | (base as u32 >> 1),
+                125 << 25,
+            ]
+        }
+        const fn image_sample_l(vdata: u8, vaddr: u8, srsrc: u8, ssamp: u8, dim: u8, unorm: bool) -> [u32; 2] {
+            [
+                0x3C << 26
+                    | 0x24 << 18
+                    | (unorm as u32) << 12
+                    | 1 << 8
+                    | (dim as u32 & 7) << 3,
+                ((ssamp as u32 >> 2) & 0x1F) << 21
+                    | ((srsrc as u32 >> 2) & 0x1F) << 16
+                    | (vdata as u32) << 8
+                    | vaddr as u32,
+            ]
+        }
+
+        let lower_sample = |rounded_points: bool, dim: u8, unorm: bool, samp: [u32; 4]| -> Vec<u8> {
+            let mut words = vec![s_mov_b32(5, 0x80), s_mov_b32(7, 0x80)];
+            words.extend_from_slice(&s_load_dwordx4(8, 4));
+            words.extend_from_slice(&s_load_dwordx8(16, 6));
+            for (k, &w) in samp.iter().enumerate() {
+                words.push(s_mov_b32(24 + k as u8, 0xFF));
+                words.push(w);
+            }
+            for i in 0..4u8 {
+                words.push(vop1(0x001, i + 1, i as u16));
+            }
+            words.extend_from_slice(&image_sample_l(0, 1, 16, 24, dim, unorm));
+            words.extend_from_slice(&buffer_store_dword(0, 8, 0));
+            words.push(S_ENDPGM);
+
+            let native = NativeProgram {
+                stage: HwStage::Cs,
+                wave64: false,
+                vgprs: 8,
+                layout: vec![
+                    RootParam {
+                        root: RootType::Constants,
+                        table_offset_dwords: 0,
+                        sgprs: 4,
+                        base_register: 0,
+                        user_data: 0,
+                        slot: 0,
+                    },
+                    RootParam {
+                        root: RootType::Table,
+                        table_offset_dwords: 0,
+                        sgprs: 1,
+                        base_register: 0,
+                        user_data: 4,
+                        slot: 1,
+                    },
+                    RootParam {
+                        root: RootType::Table,
+                        table_offset_dwords: 0,
+                        sgprs: 1,
+                        base_register: 0,
+                        user_data: 6,
+                        slot: 2,
+                    },
+                ],
+                used: vec![
+                    UsedResource {
+                        kind: ResourceType::Uav,
+                        root: RootType::Table,
+                        table_offset_dwords: 0,
+                        lower_bound: 0,
+                        stride: 0,
+                        dwords: 4,
+                        user_data: 4,
+                        slot: 1,
+                    },
+                    UsedResource {
+                        kind: ResourceType::Srv,
+                        root: RootType::Table,
+                        table_offset_dwords: 0,
+                        lower_bound: 0,
+                        stride: 0,
+                        dwords: 8,
+                        user_data: 6,
+                        slot: 2,
+                    },
+                ],
+                io: StageIo::Cs(ComputeIo {
+                    rsrc2: 7 << 1,
+                    threads: [1, 1, 1],
+                }),
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+            let st = structure::structure(&p).expect("structure");
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+            let stage_io = io::raise(&p, &native).expect("io::raise");
+            let _l = enter_lowering(Lowering {
+                rounded_points,
+                ..Lowering::default()
+            });
+            let prev_wave = TEST_HOST_WAVE32.replace(Some(true));
+            let prev_forms = TEST_INTEL_FORMS.replace(Some(0));
+            let dxil = lower(&Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &stage_io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            })
+            .expect("lower")
+            .dxil;
+            TEST_INTEL_FORMS.set(prev_forms);
+            TEST_HOST_WAVE32.set(prev_wave);
+            dxil
+        };
+
+        // Constant point sampler with truncation clear, point mip, max_lod = 7.0 (7 << 8 in word1[23:12]).
+        let point_samp = [0u32, 7 << 20, 1 << 26, 0];
+        let linear_samp = [0u32, 7 << 20, (1 << 20) | (1 << 26), 0];
+        let trunc_samp = [1 << 27, 7 << 20, 1 << 26, 0];
+        let linear_mip_samp = [0u32, 7 << 20, 2 << 26, 0];
+
+        // 1. Active (`rounded_points=true`), 2D normalized, constant rounding point sampler -> emits getDimensions + validates.
+        let on_2d = lower_sample(true, 1, false, point_samp);
+        let off_2d = lower_sample(false, 1, false, point_samp);
+        assert_ne!(on_2d, off_2d, "rounded_points must nudge 2D point sample");
+        assert!(dxil_inspect(&on_2d).names.iter().any(|n| n == "dx.op.getDimensions"));
+        assert!(!dxil_inspect(&off_2d).names.iter().any(|n| n == "dx.op.getDimensions"));
+        validate_dxil(&on_2d, "rounded_point_samples 2D active");
+
+        // 2. Non-point / truncation-set / linear-mip samplers -> refused (byte-identical to off).
+        for (label, samp) in [
+            ("linear mag", linear_samp),
+            ("trunc bit set", trunc_samp),
+            ("linear mip", linear_mip_samp),
+        ] {
+            let on = lower_sample(true, 1, false, samp);
+            let off = lower_sample(false, 1, false, samp);
+            assert_eq!(on, off, "{label} sampler must refuse rounded_point_samples");
+        }
+
+        // 3. Cube texture (`dim=3`) and unorm (`unorm=true`) -> refused (byte-identical to off).
+        assert_eq!(
+            lower_sample(true, 3, false, point_samp),
+            lower_sample(false, 3, false, point_samp),
+            "cube sample must refuse rounded_point_samples"
+        );
+        assert_eq!(
+            lower_sample(true, 1, true, point_samp),
+            lower_sample(false, 1, true, point_samp),
+            "unorm sample must refuse rounded_point_samples"
+        );
     }
 }
 

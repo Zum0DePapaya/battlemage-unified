@@ -238,6 +238,9 @@ fn parallel_jobs() -> usize {
 
 /// The define of a replacement's build for an Intel card under Windows (`intel/`).
 const INTEL_DEFINE: &str = "LARP_COMMITTED_GUARD";
+/// The define for wave-size-agnostic Intel-only compute variants (`intel/`, selected strictly
+/// by native Windows Intel adapter identity in `larp-gpu` `shader_replace::host_build_for`).
+const INTEL_WAVE_AGNOSTIC_DEFINE: &str = "LARP_INTEL_WAVE_AGNOSTIC";
 
 fn replacements() {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
@@ -327,12 +330,13 @@ fn replacements() {
         }
         let source = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         let is_intel_only = intel_only(path);
+        let uses_intel_wave = source.contains(INTEL_WAVE_AGNOSTIC_DEFINE);
         // A flag-only edit must regenerate both heap sizes, even when
         // the shader inputs themselves have not changed.
         let from = if native_matmul(path) {
             let shared = modified(&sources.join("matmul.hlsli")).expect("missing MatMul include");
             from.max(modified(Path::new("build.rs"))).max(Some(shared))
-        } else if is_intel_only {
+        } else if is_intel_only || uses_intel_wave {
             from.max(modified(Path::new("build.rs")))
         } else {
             from
@@ -344,11 +348,17 @@ fn replacements() {
         // heap sizes of the sidecar for explicit -Od and oversized packs.
         let needs_nvidia_od = name == "191ecaed66eea3b1.compute";
         // A source that reads a ray query's committed hit has those reads behind a branch
-        // under `LARP_COMMITTED_GUARD` (its own, or `trace_shadow_rays.hlsli`'s): compiled
-        // with it into `intel/`, the builds an Intel card under Windows takes
-        // (`larp-gpu` `shader_replace::host_build`). Without the define the source is what
-        // it was, and so are the other folders' files.
+        // under `LARP_COMMITTED_GUARD` (its own, or `trace_shadow_rays.hlsli`'s), or uses
+        // `LARP_INTEL_WAVE_AGNOSTIC` for an Intel-only wave-agnostic build: compiled into
+        // `intel/`, the builds an Intel card under Windows takes (`larp-gpu` `shader_replace`).
+        // Without the define the source is what it was, and so are the other folders' files.
+        let intel_define = if uses_intel_wave {
+            Some(INTEL_WAVE_AGNOSTIC_DEFINE)
+        } else {
+            Some(INTEL_DEFINE)
+        };
         let needs_intel = is_intel_only
+            || uses_intel_wave
             || source.contains(INTEL_DEFINE)
             || source.lines().any(|line| {
                 line.trim_start().starts_with("#include") && line.contains("trace_shadow_rays.hlsli")
@@ -373,10 +383,10 @@ fn replacements() {
                 (out.join("nvidia-od").join("heap-2097152"), Some(2_097_152), "-Od", None)
             }))
             .chain(needs_intel.then(|| {
-                (out.join("intel"), uses_layout.then_some(1_000_000), "-O3", Some(INTEL_DEFINE))
+                (out.join("intel"), uses_layout.then_some(1_000_000), "-O3", intel_define)
             }))
             .chain((needs_intel && uses_layout).then(|| {
-                (out.join("intel").join("heap-2097152"), Some(2_097_152), "-O3", Some(INTEL_DEFINE))
+                (out.join("intel").join("heap-2097152"), Some(2_097_152), "-O3", intel_define)
             }))
             .collect()
         };

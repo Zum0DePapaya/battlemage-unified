@@ -5,6 +5,8 @@
 use super::bitcode::{Attr, Md, Module, Ty, V};
 use super::container::{self, Binding, Psv, SigElement};
 
+mod nonuniform;
+
 #[cfg(test)]
 thread_local! {
     /// `(sampler, nonuniform)` of each view-heap handle made on this thread
@@ -735,6 +737,9 @@ impl Shader {
         props: (u32, u32),
         first_lane: bool,
     ) -> V {
+        // Decide before first-lane scalarization so the per-lane descriptor index
+        // survives on verified native Windows AMD RDNA 2 for `3e28ebd6128bd351`.
+        let nonuniform = nonuniform::for_index(index, nonuniform);
         // On Windows AMD (`amdxc64.dll`, RDNA 2/3/4 — #151, #636): table-backed
         // descriptor indices come from `rawBufferLoad` (VGPR). Scalarizing a
         // non-constant, uniform pixel-shader index ahead of the clamp keeps the
@@ -1524,6 +1529,75 @@ mod tests {
             ps_lp.heap_handle_with_first_lane(entry, dyn_idx, false, false, (11, 0), true);
         });
         assert_eq!(ps_lp.flags & flags::WAVE_OPS, 0);
+    }
+
+    #[test]
+    fn heap_handle_rdna2_nonuniform_applies_before_first_lane_and_respects_hard_gate() {
+        use super::super::{by_hash, lower};
+        const TARGET: u64 = nonuniform::RDNA2_PROGRAM;
+        const OTHER: u64 = 0x3e7c_51f5_a390_d0f0;
+        struct Reset {
+            rdna2: Option<bool>,
+            intel: Option<bool>,
+        }
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                lower::TEST_HOST_AMD_RDNA2.set(self.rdna2);
+                lower::TEST_HOST_INTEL.set(self.intel);
+            }
+        }
+        let _r = Reset {
+            rdna2: lower::TEST_HOST_AMD_RDNA2.replace(Some(true)),
+            intel: lower::TEST_HOST_INTEL.replace(Some(false)),
+        };
+
+        // 1. Verified AMD RDNA 2 + exact program + dynamic index: marks nonuniform BEFORE
+        //    waveReadLaneFirst scalarization (so WAVE_OPS stays 0 and handle is nonuniform).
+        HEAP_HANDLES.with(|h| h.borrow_mut().clear());
+        let mut ps = Shader::new(true);
+        let entry = ps.entry;
+        let zero = ps.m.i32(0);
+        let dyn_idx = ps.op(entry, "threadId.i32", Attr::ReadNone, ps.t.i32, 93, &[zero]);
+        {
+            let _h = by_hash::enter_hash(TARGET);
+            ps.heap_handle_with_first_lane(entry, dyn_idx, false, false, (11, 0), true);
+        }
+        assert_eq!(ps.flags & flags::WAVE_OPS, 0, "nonuniform must suppress waveReadLaneFirst");
+        assert_eq!(HEAP_HANDLES.with(|h| h.borrow().clone()), vec![(false, true)]);
+
+        // 2. Same RDNA 2 + target program, but CONSTANT index stays uniform.
+        HEAP_HANDLES.with(|h| h.borrow_mut().clear());
+        let mut ps_const = Shader::new(true);
+        let entry = ps_const.entry;
+        let c_idx = ps_const.m.i32(7);
+        {
+            let _h = by_hash::enter_hash(TARGET);
+            ps_const.heap_handle_with_first_lane(entry, c_idx, false, false, (11, 0), true);
+        }
+        assert_eq!(ps_const.flags & flags::WAVE_OPS, 0);
+        assert_eq!(HEAP_HANDLES.with(|h| h.borrow().clone()), vec![(false, false)]);
+
+        // 3. Intel exclusion (`TEST_HOST_INTEL=true`), RDNA 3/4/NV (`rdna2=false`), and
+        //    unrelated hash on RDNA 2 all keep `nonuniform=false` and run first-lane scalarization.
+        for (hash, rdna2, intel) in [
+            (TARGET, true, true),
+            (TARGET, false, false),
+            (OTHER, true, false),
+        ] {
+            lower::TEST_HOST_AMD_RDNA2.set(Some(rdna2));
+            lower::TEST_HOST_INTEL.set(Some(intel));
+            HEAP_HANDLES.with(|h| h.borrow_mut().clear());
+            let mut ps_neg = Shader::new(true);
+            let entry = ps_neg.entry;
+            let zero = ps_neg.m.i32(0);
+            let dyn_idx = ps_neg.op(entry, "threadId.i32", Attr::ReadNone, ps_neg.t.i32, 93, &[zero]);
+            {
+                let _h = by_hash::enter_hash(hash);
+                ps_neg.heap_handle_with_first_lane(entry, dyn_idx, false, false, (11, 0), true);
+            }
+            assert_ne!(ps_neg.flags & flags::WAVE_OPS, 0, "first-lane must run for hash={hash:#x} rdna2={rdna2} intel={intel}");
+            assert_eq!(HEAP_HANDLES.with(|h| h.borrow().clone()), vec![(false, false)]);
+        }
     }
 
     use crate::emit::bitcode::{Bin, Term};

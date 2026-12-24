@@ -48,8 +48,11 @@ use super::{
 };
 use crate::emit::shader::{ROOT_CBV_SPACE, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES};
 
+mod amd_branches;
 mod bounded_loops;
 mod guarded_facts;
+
+use amd_branches::AmdBranches;
 
 /// Dead-code elimination.
 pub const DEAD: u32 = 1;
@@ -376,9 +379,24 @@ enum UsageCall {
 struct Tree {
     idom: Vec<usize>,
     order: Vec<usize>,
+    number: Vec<usize>,
     children: Vec<Vec<usize>>,
     /// Per block: the reached blocks that branch to it, once per edge.
     preds: Vec<Vec<usize>>,
+}
+
+impl Tree {
+    fn common(&self, mut a: usize, mut b: usize) -> usize {
+        while a != b {
+            while self.number[a] > self.number[b] {
+                a = self.idom[a];
+            }
+            while self.number[b] > self.number[a] {
+                b = self.idom[b];
+            }
+        }
+        a
+    }
 }
 
 /// The comparison that holds exactly when `p` does not (floats 0-15,
@@ -519,11 +537,35 @@ pub(super) fn effect(f: &Func) -> Effect {
 }
 
 impl Module {
+    /// If `v` is a genuine boolean negation `xor i1 x, true`, returns `Some(x)`.
+    pub(super) fn bool_not(&self, v: V) -> Option<V> {
+        let Op::Bin(Bin::Xor, a, b) = *self.defining_op(v)? else {
+            return None;
+        };
+        if self.int_k(b) == Some((1, 1)) {
+            Some(a)
+        } else if self.int_k(a) == Some((1, 1)) {
+            Some(b)
+        } else {
+            None
+        }
+    }
+
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
+        let branches = AmdBranches::for_shader(
+            crate::emit::host_amd_windows(),
+            crate::emit::lower::host_is_intel(),
+            crate::emit::by_hash::current_hash(),
+        );
+        self.optimise_with_branches(passes, branches);
+    }
+
+    fn optimise_with_branches(&mut self, passes: u32, branches: AmdBranches) {
         let effects = (passes & (FOLD | REUSE | FACTS | LOADS | FIXED | DEAD | RAW_FUSE) != 0)
             .then(|| self.effects());
         let mut dead_clean = false;
+        let mut ped_search = branches == AmdBranches::Skinning && passes & FACTS != 0;
         if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
             let effects = effects.as_deref().expect("effects computed");
             // Values merged in one round can make two joins the same in
@@ -531,12 +573,20 @@ impl Module {
             // branch that goes one way leaves blocks with one way in.
             for _ in 0..4 {
                 let mut changed = self.merge(passes, effects);
+                if ped_search && self.fold_ped_search() {
+                    ped_search = false;
+                    changed = true;
+                    dead_clean = false;
+                }
                 let mut reached = None;
                 if passes & FOLD != 0 {
                     changed |= self.retype_float_phis();
                     changed |= self.simplify_guarded_uses();
                     let pruned = self.prune();
                     changed |= pruned;
+                    if branches == AmdBranches::Plain {
+                        changed |= self.branch_on_plain_conditions();
+                    }
                     if changed {
                         dead_clean = false;
                     }
@@ -596,6 +646,9 @@ impl Module {
             let _ = self.simplify_cfg(None);
             dead_clean = false;
         }
+        if branches == AmdBranches::Plain && passes & FOLD != 0 && self.branch_on_plain_conditions() {
+            dead_clean = false;
+        }
         if passes & DEAD != 0 {
             if !dead_clean {
                 let effects = effects.as_deref().expect("effects computed");
@@ -607,6 +660,17 @@ impl Module {
             }
             self.drop_unused_functions();
             self.drop_unused_tables();
+        }
+    }
+
+    #[cfg(test)]
+    fn finish_control_flow(&mut self, passes: u32, branches: AmdBranches) {
+        if branches == AmdBranches::Plain && passes & FOLD != 0 {
+            self.branch_on_plain_conditions();
+        }
+        if passes & DEAD != 0 {
+            let effects = self.effects();
+            self.drop_dead_insts(&effects);
         }
     }
 
@@ -709,6 +773,7 @@ impl Module {
         Tree {
             idom,
             order,
+            number,
             children,
             preds,
         }
