@@ -3911,31 +3911,77 @@ fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordere
     stores(view, unordered)
 }
 
-/// Whether the host supports typed unordered access views in `format`.
-fn typed_store(format: u32) -> bool {
-    static KNOWN: Mutex<Vec<(u32, bool)>> = Mutex::new(Vec::new());
-    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(&(_, ok)) = known.iter().find(|(f, _)| *f == format) {
-        return ok;
-    }
+const TYPED_STORE_FAST_LEN: usize = 193;
+
+fn query_typed_store(format: u32) -> Option<bool> {
+    let h = host()?;
     let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
         Format: DXGI_FORMAT(format as i32),
         ..Default::default()
     };
-    let ok = host().is_some_and(|h| {
-        // SAFETY: a plain query into a struct of its size.
-        unsafe {
-            h.device.CheckFeatureSupport(
-                D3D12_FEATURE_FORMAT_SUPPORT,
-                (&raw mut support).cast(),
-                size_of_val(&support) as u32,
-            )
+    // SAFETY: a plain query into a struct of its size.
+    let result = unsafe {
+        h.device.CheckFeatureSupport(
+            D3D12_FEATURE_FORMAT_SUPPORT,
+            (&raw mut support).cast(),
+            size_of_val(&support) as u32,
+        )
+    };
+    result.ok()?;
+    Some(support.Support1.0 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0 != 0)
+}
+
+/// Bounds-checked lock-free cache for [`typed_store`]: `fast_table` stores
+/// `0` (unknown), `1` (false), or `2` (true) for DXGI formats `< fast_table.len()`
+/// accessed strictly via `.get(...)` (never unchecked indexing); formats
+/// outside the table fall back to `overflow`. Returning `None` from `probe`
+/// returns `false` without poisoning any cache slot.
+fn typed_store_with(
+    format: u32,
+    fast_table: &[std::sync::atomic::AtomicU8],
+    overflow: &Mutex<Vec<(u32, bool)>>,
+    probe: impl FnOnce(u32) -> Option<bool>,
+) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    if let Some(slot) = usize::try_from(format).ok().and_then(|i| fast_table.get(i)) {
+        return match slot.load(Relaxed) {
+            2 => true,
+            1 => false,
+            _ => match probe(format) {
+                Some(ok) => {
+                    let encoded = if ok { 2 } else { 1 };
+                    match slot.compare_exchange(0, encoded, Relaxed, Relaxed) {
+                        Ok(_) => ok,
+                        Err(winner) => winner == 2,
+                    }
+                }
+                None => false,
+            },
+        };
+    }
+    {
+        let known = overflow.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&(_, ok)) = known.iter().find(|(f, _)| *f == format) {
+            return ok;
         }
-        .is_ok()
-            && support.Support1.0 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0 != 0
-    });
+    }
+    let Some(ok) = probe(format) else {
+        return false;
+    };
+    let mut known = overflow.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&(_, existing)) = known.iter().find(|(f, _)| *f == format) {
+        return existing;
+    }
     known.push((format, ok));
     ok
+}
+
+/// Whether the host supports typed unordered access views in `format`.
+fn typed_store(format: u32) -> bool {
+    static FAST: [std::sync::atomic::AtomicU8; TYPED_STORE_FAST_LEN] =
+        [const { std::sync::atomic::AtomicU8::new(0) }; TYPED_STORE_FAST_LEN];
+    static OVERFLOW: Mutex<Vec<(u32, bool)>> = Mutex::new(Vec::new());
+    typed_store_with(format, &FAST, &OVERFLOW, query_typed_store)
 }
 
 /// Whether an unordered view in `format` can be made (any other view can):
@@ -6519,5 +6565,50 @@ mod writable_uav_behavioral_tests {
             assert!(!writable_buffer(&placed_srv));
             assert!(!writable_buffer(&cbv));
         });
+    }
+
+    #[test]
+    fn typed_store_fast_table_bounds_checks_caches_and_never_poisons_on_none() {
+        let fast: [std::sync::atomic::AtomicU8; TYPED_STORE_FAST_LEN] =
+            std::array::from_fn(|_| std::sync::atomic::AtomicU8::new(0));
+        let overflow: Mutex<Vec<(u32, bool)>> = Mutex::new(Vec::new());
+        let mut calls = 0usize;
+
+        // `None` probe returns false without poisoning the fast slot.
+        assert!(!typed_store_with(28, &fast, &overflow, |_| {
+            calls += 1;
+            None
+        }));
+        assert_eq!(calls, 1);
+        assert_eq!(fast[28].load(std::sync::atomic::Ordering::Relaxed), 0);
+
+        // Subsequent `Some(true)` caches in FAST and skips future probes.
+        assert!(typed_store_with(28, &fast, &overflow, |_| {
+            calls += 1;
+            Some(true)
+        }));
+        assert!(typed_store_with(28, &fast, &overflow, |_| {
+            calls += 1;
+            Some(false)
+        }));
+        assert_eq!(calls, 2);
+
+        // In-bounds boundaries: 0 and TYPED_STORE_FAST_LEN - 1 (192).
+        assert!(!typed_store_with(0, &fast, &overflow, |_| Some(false)));
+        assert_eq!(fast[0].load(std::sync::atomic::Ordering::Relaxed), 1);
+        let last_in = (TYPED_STORE_FAST_LEN - 1) as u32;
+        assert!(typed_store_with(last_in, &fast, &overflow, |_| Some(true)));
+        assert_eq!(fast[last_in as usize].load(std::sync::atomic::Ordering::Relaxed), 2);
+
+        // Out-of-bounds formats (`193` and `u32::MAX`) safely use overflow without panic.
+        let first_oob = TYPED_STORE_FAST_LEN as u32;
+        assert!(!typed_store_with(first_oob, &fast, &overflow, |_| None));
+        assert!(overflow.lock().unwrap().is_empty());
+        assert!(typed_store_with(first_oob, &fast, &overflow, |_| Some(true)));
+        assert!(typed_store_with(first_oob, &fast, &overflow, |_| {
+            panic!("overflow cache hit should not re-probe");
+        }));
+        assert!(!typed_store_with(u32::MAX, &fast, &overflow, |_| Some(false)));
+        assert_eq!(overflow.lock().unwrap().len(), 2);
     }
 }

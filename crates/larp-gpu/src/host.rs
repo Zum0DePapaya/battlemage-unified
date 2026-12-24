@@ -536,12 +536,53 @@ fn try_enter_idle_retire_gate() -> Option<IdleRetireGateGuard> {
     }
 }
 
+/// Upper retained capacity for `SubmitWindow` scratch vectors and TLS
+/// `BURY_*_SCRATCH` buffers so outlier retirement spikes shrink cleanly
+/// instead of permanently pinning heap memory.
+const RETIRE_SCRATCH_CAP: usize = 512;
+
+#[inline]
+fn shrink_scratch_if_oversized<T>(buf: &mut Vec<T>, cap: usize) {
+    debug_assert!(buf.is_empty());
+    if buf.capacity() > cap {
+        buf.shrink_to(cap);
+    }
+}
+
+fn drain_ready_in_place<T, U>(
+    list: &mut Vec<T>,
+    keep: &mut Vec<T>,
+    done: &mut Vec<U>,
+    cap: usize,
+    mut is_ready: impl FnMut(&T) -> bool,
+    mut map_done: impl FnMut(T) -> U,
+) {
+    if list.is_empty() || !list.iter().any(&mut is_ready) {
+        return;
+    }
+    keep.clear();
+    for item in list.drain(..) {
+        if is_ready(&item) {
+            done.push(map_done(item));
+        } else {
+            keep.push(item);
+        }
+    }
+    list.extend(keep.drain(..));
+    shrink_scratch_if_oversized(keep, cap);
+    if list.len() <= cap && list.capacity() > cap * 2 {
+        list.shrink_to(cap);
+    }
+}
+
 struct SubmitWindow {
     active: Vec<u64>,
     retired_contiguous: u64,
     retired_out_of_order: Vec<u64>,
     pending_retired: Vec<(u64, Retired)>,
     pending_release: Vec<ReleaseEntry>,
+    keep_retired: Vec<(u64, Retired)>,
+    keep_release: Vec<ReleaseEntry>,
 }
 
 impl SubmitWindow {
@@ -552,6 +593,8 @@ impl SubmitWindow {
             retired_out_of_order: Vec::new(),
             pending_retired: Vec::new(),
             pending_release: Vec::new(),
+            keep_retired: Vec::new(),
+            keep_release: Vec::new(),
         }
     }
 
@@ -576,24 +619,28 @@ impl SubmitWindow {
 
     fn drain_ready(&mut self) -> (Vec<Retired>, Vec<ReleaseEntry>) {
         let settled = self.retired_contiguous;
-        let ready_retired = if self.pending_retired.is_empty() {
-            Vec::new()
-        } else {
-            let (ready, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending_retired)
-                .into_iter()
-                .partition(|(need, _)| *need <= settled);
-            self.pending_retired = keep;
-            ready.into_iter().map(|(_, obj)| obj).collect()
-        };
-        let ready_release = if self.pending_release.is_empty() {
-            Vec::new()
-        } else {
-            let (ready, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending_release)
-                .into_iter()
-                .partition(|(need, ..)| *need <= settled);
-            self.pending_release = keep;
-            ready
-        };
+        let mut ready_retired = Vec::new();
+        if !self.pending_retired.is_empty() {
+            drain_ready_in_place(
+                &mut self.pending_retired,
+                &mut self.keep_retired,
+                &mut ready_retired,
+                RETIRE_SCRATCH_CAP,
+                |(need, _)| *need <= settled,
+                |(_, obj)| obj,
+            );
+        }
+        let mut ready_release = Vec::new();
+        if !self.pending_release.is_empty() {
+            drain_ready_in_place(
+                &mut self.pending_release,
+                &mut self.keep_release,
+                &mut ready_release,
+                RETIRE_SCRATCH_CAP,
+                |(need, ..)| *need <= settled,
+                |entry| entry,
+            );
+        }
         (ready_retired, ready_release)
     }
 }
@@ -2234,51 +2281,81 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<Releas
     .as_ref()
 }
 
+thread_local! {
+    /// Bounded thread-local scratch buffers reused across `bury()` calls so
+    /// steady-state retirement avoids per-call `Vec` allocation without
+    /// retaining outlier spike capacity.
+    static BURY_RETIRED_SCRATCH: std::cell::Cell<Vec<(u64, Retired)>> =
+        const { std::cell::Cell::new(Vec::new()) };
+    static BURY_RELEASE_SCRATCH: std::cell::Cell<Vec<(u64, (usize, Box<dyn std::any::Any + Send + 'static>))>> =
+        const { std::cell::Cell::new(Vec::new()) };
+}
+
+fn return_bury_scratch<T>(cell: &'static std::thread::LocalKey<std::cell::Cell<Vec<T>>>, mut buf: Vec<T>) {
+    buf.clear();
+    shrink_scratch_if_oversized(&mut buf, RETIRE_SCRATCH_CAP);
+    let _ = cell.try_with(|slot| {
+        let existing = slot.take();
+        if existing.capacity() >= buf.capacity() {
+            slot.set(existing);
+        } else {
+            slot.set(buf);
+        }
+    });
+}
+
 /// Drops what waited for submissions up to `finished`.
 /// `RETIRED` (which may hold completion actions like `rt::Remake`) is always
 /// dropped synchronously before returning; `RETIRED_RELEASE` (release-only COM
 /// uploads/shadows) is handed to the bounded `larp-reaper` worker when enabled
 /// and within `REAPER_BYTE_BUDGET`, falling back to inline drop otherwise.
 fn bury(finished: u64) {
-    let done: Vec<(u64, Retired)> = {
+    let mut done = BURY_RETIRED_SCRATCH.try_with(|c| c.take()).unwrap_or_default();
+    done.clear();
+    {
         let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
-        if retired.is_empty() {
-            Vec::new()
-        } else {
-            let mut done = Vec::new();
+        if !retired.is_empty() {
             retired.select_ready(finished, &mut done);
             if !done.is_empty() {
                 RETIRED_QUEUED.fetch_sub(done.len(), Ordering::SeqCst);
             }
-            done
         }
-    };
-    drop(done);
+    }
+    // Drop retired objects off-lock and with TLS scratch detached (re-entrancy safe).
+    done.clear();
+    return_bury_scratch(&BURY_RETIRED_SCRATCH, done);
+
     crate::resource::reap_evicted_held();
-    let release_done: Vec<ReleaseEntry> = {
+
+    let mut ready = BURY_RELEASE_SCRATCH.try_with(|c| c.take()).unwrap_or_default();
+    ready.clear();
+    {
         let mut retired = RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner());
-        if retired.is_empty() {
-            return;
+        if !retired.is_empty() {
+            retired.select_ready(finished, &mut ready);
+            if !ready.is_empty() {
+                RETIRED_QUEUED.fetch_sub(ready.len(), Ordering::SeqCst);
+            }
         }
-        let mut ready = Vec::new();
-        retired.select_ready(finished, &mut ready);
-        if !ready.is_empty() {
-            RETIRED_QUEUED.fetch_sub(ready.len(), Ordering::SeqCst);
-        }
-        ready.into_iter().map(|(at, (bytes, obj))| (at, bytes, obj)).collect()
-    };
-    if release_done.is_empty() {
+    }
+    if ready.is_empty() {
+        return_bury_scratch(&BURY_RELEASE_SCRATCH, ready);
         return;
     }
-    let batch_bytes = release_done
+    let batch_bytes = ready
         .iter()
-        .fold(0usize, |acc, (_, b, _)| acc.saturating_add(*b));
+        .fold(0usize, |acc, (_, (b, _))| acc.saturating_add(*b));
     if crate::perf_flags::opt_release_held()
         && batch_bytes <= REAPER_BYTE_BUDGET
         && let Some(tx) = reaper_tx()
     {
         let prev = REAPER_BYTES.fetch_add(batch_bytes, Ordering::Relaxed);
         if prev.saturating_add(batch_bytes) <= REAPER_BYTE_BUDGET {
+            let release_done: Vec<ReleaseEntry> = ready
+                .drain(..)
+                .map(|(at, (bytes, obj))| (at, bytes, obj))
+                .collect();
+            return_bury_scratch(&BURY_RELEASE_SCRATCH, ready);
             if let Err(
                 std::sync::mpsc::TrySendError::Full((bytes, batch))
                 | std::sync::mpsc::TrySendError::Disconnected((bytes, batch)),
@@ -2293,7 +2370,8 @@ fn bury(finished: u64) {
         }
         REAPER_BYTES.fetch_sub(batch_bytes, Ordering::Relaxed);
     }
-    drop(release_done);
+    ready.clear();
+    return_bury_scratch(&BURY_RELEASE_SCRATCH, ready);
 }
 
 /// Drains already-completed retired objects (`<= finished()`) without touching
@@ -11972,7 +12050,7 @@ impl Host {
                     to: &send.copy.buffer,
                     from: &send.upload,
                     offset: send.offset,
-                    at: 0,
+                    at: send.dst_offset,
                     len: send.len,
                 });
             }
@@ -12039,7 +12117,7 @@ impl Host {
                     ..Default::default()
                 }]);
                 for send in &owned {
-                    list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
+                    list.CopyBufferRegion(&send.copy.buffer, send.dst_offset, &send.upload, send.offset, send.len);
                 }
                 crate::cardzones::layer_close(&list);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
@@ -12085,7 +12163,7 @@ impl Host {
                     to: send.copy.buffer.clone(),
                     from: send.upload.clone(),
                     offset: send.offset,
-                    at: 0,
+                    at: send.dst_offset,
                     len: send.len,
                 })
                 .collect();
@@ -12117,7 +12195,7 @@ impl Host {
                 list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
                 // In the order they were made: a later one holds later bytes.
                 for send in &owned {
-                    list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
+                    list.CopyBufferRegion(&send.copy.buffer, send.dst_offset, &send.upload, send.offset, send.len);
                 }
                 crate::cardzones::layer_close(&list);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
@@ -28260,5 +28338,66 @@ mod depth_read_bridge_tests {
             assert_eq!(xq.len(), 1);
             assert_eq!(xq[0].3.layout, [LAYOUT_DIRECT_GENERIC_READ, LAYOUT_SHADER_RESOURCE]);
         }
+    }
+
+    #[test]
+    fn submit_window_reuses_capacity_and_caps_outlier_spikes() {
+        let mut win = super::SubmitWindow::new();
+        // Steady-state batch well below RETIRE_SCRATCH_CAP: capacity is reused in-place.
+        for i in 0..32u64 {
+            let need = if i < 16 { 1 } else { 2 };
+            win.pending_retired.push((need, super::Retired(Box::new(i))));
+            win.pending_release.push((need, 64, Box::new(i)));
+        }
+        win.complete_token(1);
+        let (r1, rel1) = win.drain_ready();
+        assert_eq!(r1.len(), 16);
+        assert_eq!(rel1.len(), 16);
+        assert_eq!(win.pending_retired.len(), 16);
+        assert_eq!(win.pending_release.len(), 16);
+        let keep_ret_cap = win.keep_retired.capacity();
+        let keep_rel_cap = win.keep_release.capacity();
+        assert!(keep_ret_cap >= 16 && keep_ret_cap <= super::RETIRE_SCRATCH_CAP);
+        assert!(keep_rel_cap >= 16 && keep_rel_cap <= super::RETIRE_SCRATCH_CAP);
+
+        // Outlier spike far above RETIRE_SCRATCH_CAP: after draining, scratch shrinks to cap!
+        let spike = super::RETIRE_SCRATCH_CAP * 4;
+        for i in 0..spike as u64 {
+            let need = if i == 0 { 2 } else { 3 };
+            win.pending_retired.push((need, super::Retired(Box::new(i))));
+            win.pending_release.push((need, 8, Box::new(i)));
+        }
+        win.complete_token(2);
+        let (r2, rel2) = win.drain_ready();
+        assert_eq!(r2.len(), 17);
+        assert_eq!(rel2.len(), 17);
+        assert!(
+            win.keep_retired.capacity() <= super::RETIRE_SCRATCH_CAP,
+            "keep_retired capacity {} must shrink to cap {}",
+            win.keep_retired.capacity(),
+            super::RETIRE_SCRATCH_CAP
+        );
+        assert!(
+            win.keep_release.capacity() <= super::RETIRE_SCRATCH_CAP,
+            "keep_release capacity {} must shrink to cap {}",
+            win.keep_release.capacity(),
+            super::RETIRE_SCRATCH_CAP
+        );
+
+        // Drain the remaining spike entries -> pending vectors also shrink back near cap.
+        win.complete_token(3);
+        let (r3, rel3) = win.drain_ready();
+        assert_eq!(r3.len(), spike - 1);
+        assert_eq!(rel3.len(), spike - 1);
+        assert!(win.pending_retired.is_empty());
+        assert!(win.pending_release.is_empty());
+        assert!(win.pending_retired.capacity() <= super::RETIRE_SCRATCH_CAP * 2);
+        assert!(win.pending_release.capacity() <= super::RETIRE_SCRATCH_CAP * 2);
+
+        // Verify TLS bury scratch helper also shrinks outlier spikes.
+        let mut scratch: Vec<(u64, super::Retired)> = Vec::with_capacity(super::RETIRE_SCRATCH_CAP * 4);
+        super::return_bury_scratch(&super::BURY_RETIRED_SCRATCH, scratch);
+        scratch = super::BURY_RETIRED_SCRATCH.with(|c| c.take());
+        assert!(scratch.capacity() <= super::RETIRE_SCRATCH_CAP);
     }
 }

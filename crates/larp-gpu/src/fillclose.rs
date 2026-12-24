@@ -127,11 +127,17 @@ impl AtClose {
         #[cfg(not(feature = "diagnostics"))]
         {
             let _ = closed;
-            // The span's read guard must be gone before copy_mapped can acquire its own.
-            for &(dst, src, len) in copy_batch(&self.fills) {
-                let _read = crate::safecopy::step();
-                crate::host::copy_mapped(dst as *mut u8, src as *const u8, len, false);
-            }
+            copy_fills(
+                &self.fills,
+                readable,
+                |(dst, src, len)| crate::safecopy::copy_known(src as *const u8, dst as *mut u8, len),
+                |(dst, src, len)| {
+                    if len != 0 {
+                        let _read = crate::safecopy::step();
+                        crate::host::copy_mapped(dst as *mut u8, src as *const u8, len, false);
+                    }
+                },
+            );
         }
         self.fills.clear();
     }
@@ -219,75 +225,268 @@ pub(crate) fn line(frames: f64) {
     );
 }
 
-/// Bound the nonempty sources, including gaps. An overflowing end invalidates
-/// the whole span since a truncated bound cannot cover the original copy.
+type Fill = (usize, usize, usize);
+
+/// OS page size used to partition consecutive fills without spanning
+/// uncommitted gaps between them.
 #[cfg(any(test, not(feature = "diagnostics")))]
-fn source_bounds(fills: &[(usize, usize, usize)]) -> Option<(usize, usize)> {
-    let mut start = usize::MAX;
-    let mut end = 0;
-    for &(_, src, len) in fills {
-        if len != 0 {
-            start = start.min(src);
-            end = end.max(src.checked_add(len)?);
-        }
+const FILL_PAGE: usize = 4096;
+
+/// Whether two ordered non-overlapping byte intervals (`end <= next`, with
+/// `end > 0`) are separated by at least one untouched 4 KiB page.
+///
+/// Consecutive fills on the same page or adjacent pages (`next / 4096 <=
+/// (end - 1) / 4096 + 1`) introduce zero intermediate gap pages, so their
+/// union covers only pages actually touched by the fills (including
+/// cross-page fills).
+#[cfg(any(test, not(feature = "diagnostics")))]
+#[inline]
+fn separated(end: usize, next: usize) -> bool {
+    if end == 0 {
+        return true;
     }
-    (start < end).then(|| (start, end - start))
+    let last_page = (end - 1) / FILL_PAGE;
+    let next_page = next / FILL_PAGE;
+    next_page > last_page.saturating_add(1)
 }
 
-/// Return the fills still needing individual checks. Stop at the first
-/// fault so the retry and all later writes stay in their original order.
 #[cfg(not(feature = "diagnostics"))]
-fn copy_batch(fills: &[(usize, usize, usize)]) -> &[(usize, usize, usize)] {
-    let Some((start, len)) = source_bounds(fills) else {
-        return fills;
-    };
+enum Readable {
+    Committed,
+    Views { _held: crate::watch::Reading },
+}
+
+/// Validates `[start, start + len)` for direct copying: rejects taken buffers,
+/// bypasses `watch::Reading` on the committed heap, else acquires a scoped
+/// nonblocking `watch::Reading` and confirms `titleviews::shown`.
+#[cfg(not(feature = "diagnostics"))]
+fn readable(start: usize, len: usize) -> Option<Readable> {
     if crate::regions::touches_taken(start, len) {
-        return fills;
+        return None;
     }
-    let _held;
-    if !crate::regions::in_committed_heap(start, len) {
-        let Some(guard) = crate::watch::title_memory_reading_now(start, len) else {
-            return fills;
+    if crate::regions::in_committed_heap(start, len) {
+        return Some(Readable::Committed);
+    }
+    let held = crate::watch::title_memory_reading_now(start, len)?;
+    crate::titleviews::shown(start, len).then_some(Readable::Views { _held: held })
+}
+
+/// Adapted from larpcity/larp #5409 (GPL-3.0-or-later) with the Astra
+/// ordered-suffix invariant:
+/// - Partitions consecutive fills by [`separated`] 4 KiB page boundaries
+///   WITHOUT reordering fills, expanding bounds across cross-page fills so
+///   every fill's complete source range is validated.
+/// - Scopes `watch::Reading` (`G`) strictly to ONE validated group.
+/// - On validation refusal or mid-group copy failure after `copied` entries
+///   in group `k`: exits the `Reading` guard scope, STOPS fast-path
+///   processing of all later groups, and retries the exact remaining suffix
+///   `fills[batch_start_k + copied ..]` in original order via `mapped`.
+#[cfg(any(test, not(feature = "diagnostics")))]
+fn copy_fills<G>(
+    fills: &[Fill],
+    mut readable: impl FnMut(usize, usize) -> Option<G>,
+    mut direct: impl FnMut(Fill) -> bool,
+    mut mapped: impl FnMut(Fill),
+) {
+    let mut i = 0usize;
+    while i < fills.len() {
+        if fills[i].2 == 0 {
+            i += 1;
+            continue;
+        }
+        let batch_start = i;
+        let mut start = fills[i].1;
+        let Some(mut end) = start.checked_add(fills[i].2) else {
+            for &fill in &fills[batch_start..] {
+                mapped(fill);
+            }
+            return;
         };
-        _held = guard;
-        if !crate::titleviews::shown(start, len) {
-            return fills;
+        let mut batch_end = i + 1;
+        while batch_end < fills.len() {
+            let (_, src, bytes) = fills[batch_end];
+            if bytes == 0 {
+                batch_end += 1;
+                continue;
+            }
+            let Some(stop) = src.checked_add(bytes) else {
+                break;
+            };
+            let gap = if src >= end {
+                separated(end, src)
+            } else if stop <= start {
+                separated(stop, start)
+            } else {
+                false
+            };
+            if gap {
+                break;
+            }
+            start = start.min(src);
+            end = end.max(stop);
+            batch_end += 1;
         }
-    }
-    for (i, &(dst, src, len)) in fills.iter().enumerate() {
-        if len != 0 && !crate::safecopy::copy_known(src as *const u8, dst as *mut u8, len) {
-            return &fills[i..];
+
+        let group = &fills[batch_start..batch_end];
+        let mut copied = 0usize;
+        let mut ok = false;
+        if let Some(len) = end.checked_sub(start)
+            && len != 0
+        {
+            if let Some(_held) = readable(start, len) {
+                ok = true;
+                for &fill in group {
+                    if fill.2 != 0 && !direct(fill) {
+                        ok = false;
+                        break;
+                    }
+                    copied += 1;
+                }
+            }
+            // `_held` is dropped here before any `mapped` fallback call.
         }
+
+        if !ok {
+            for &fill in &fills[batch_start + copied..] {
+                mapped(fill);
+            }
+            return;
+        }
+        i = batch_end;
     }
-    &[]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::{Cell, RefCell};
 
     #[test]
-    fn source_bounds_handles_empty_disjoint_and_u64_max_overflow_safely() {
-        let max = u64::MAX as usize;
-        assert_eq!(source_bounds(&[]), None);
-        assert_eq!(source_bounds(&[(0, max, 0)]), None);
-        assert_eq!(source_bounds(&[(0, 10, 4)]), Some((10, 4)));
-        assert_eq!(source_bounds(&[(0, 10, 4), (0, 12, 6)]), Some((10, 8)));
-        assert_eq!(source_bounds(&[(0, 30, 4), (0, 10, 2), (0, max, 0)]), Some((10, 24)));
-        assert_eq!(source_bounds(&[(0, max - 4, 4)]), Some((max - 4, 4)));
-        assert_eq!(source_bounds(&[(0, max, 1)]), None);
-        assert_eq!(source_bounds(&[(0, 10, 4), (0, max - 4, 5)]), None);
+    fn separated_detects_4k_page_gaps_and_allows_cross_page_or_adjacent() {
+        // Same page.
+        assert!(!separated(0x1004, 0x1800));
+        // Adjacent pages (page 1 -> page 2, zero gap pages).
+        assert!(!separated(0x1004, 0x2000));
+        assert!(!separated(0x2000, 0x2000));
+        // Separated by page 2 (page 1 -> page 3).
+        assert!(separated(0x1004, 0x3000));
+        // Boundary near usize::MAX does not overflow.
+        assert!(!separated(usize::MAX, usize::MAX));
+        assert!(separated(0, 0x1000));
+    }
+
+    #[test]
+    fn multi_group_mid_failure_retries_exact_ordered_suffix_with_guard_dropped() {
+        struct Held<'a>(&'a Cell<bool>);
+        impl Drop for Held<'_> {
+            fn drop(&mut self) {
+                assert!(self.0.replace(false), "Reading guard must be active when dropped");
+            }
+        }
+
+        // Source buffer across 5 x 4 KiB pages (pages 0, 1, 2, 3, 4).
+        // Group A (page 0 + cross-page into page 1): fills 0, 1 (succeeds).
+        // Group B (page 3, separated by page 2 gap): fills 2, 3, 4 (fill 3 fails mid-group!).
+        // Group C (page 5 -> page 4+gap? use page 6 in 7-page buffer, overlaps B's dst!).
+        let src: Vec<u8> = (0..(7 * FILL_PAGE)).map(|i| ((i * 31 + 7) & 0xff) as u8).collect();
+        let fills: [Fill; 7] = [
+            // Group A: page 0 and a cross-page fill spanning page 0 -> page 1.
+            (0, 0x0010, 8),
+            (8, FILL_PAGE - 4, 12), // cross-page [4092, 4104)
+            // Group B: separated by page 2 gap; 3 fills on page 3.
+            (20, 3 * FILL_PAGE + 0x10, 8), // B[0]: succeeds
+            (24, 3 * FILL_PAGE + 0x40, 8), // B[1]: FAILS mid-group (overlaps dst 24..28)
+            (28, 3 * FILL_PAGE + 0x80, 8), // B[2]: must retry after B[1]
+            // Group C: separated by page 4..5 gap; overlaps B's dst [24..36)!
+            (24, 6 * FILL_PAGE + 0x20, 10), // C[0]: MUST run AFTER B[1], B[2]!
+            (34, 6 * FILL_PAGE + 0x60, 4),  // C[1]
+        ];
+
+        let mut expected = [0u8; 40];
+        for &(dst, at, n) in &fills {
+            expected[dst..dst + n].copy_from_slice(&src[at..at + n]);
+        }
+
+        let held = Cell::new(false);
+        let validated_groups = RefCell::new(Vec::new());
+        let direct_order = RefCell::new(Vec::new());
+        let mapped_order = RefCell::new(Vec::new());
+        let out = RefCell::new([0u8; 40]);
+
+        copy_fills(
+            &fills,
+            |start, len| {
+                // Previous group's guard MUST already be dropped before validating next group.
+                assert!(!held.get(), "previous Reading guard leaked into next group");
+                validated_groups.borrow_mut().push((start, len));
+                held.set(true);
+                Some(Held(&held))
+            },
+            |fill @ (dst, at, n)| {
+                assert!(held.get(), "direct copy must run inside Reading guard");
+                direct_order.borrow_mut().push(fill);
+                if fill == fills[3] {
+                    // Simulate partial write + fault on B[1].
+                    out.borrow_mut()[dst..dst + 2].copy_from_slice(&src[at..at + 2]);
+                    return false;
+                }
+                out.borrow_mut()[dst..dst + n].copy_from_slice(&src[at..at + n]);
+                true
+            },
+            |fill @ (dst, at, n)| {
+                assert!(!held.get(), "Reading guard MUST be dropped before mapped fallback");
+                mapped_order.borrow_mut().push(fill);
+                out.borrow_mut()[dst..dst + n].copy_from_slice(&src[at..at + n]);
+            },
+        );
+
+        assert!(!held.get());
+        // Group A validated full cross-page span [0x10, 4104); Group B validated [3*4096+0x10, 3*4096+0x88).
+        // Group C MUST NOT have been validated by fast path after Group B failed!
+        assert_eq!(
+            *validated_groups.borrow(),
+            vec![
+                (0x0010, (FILL_PAGE + 8) - 0x0010),
+                (3 * FILL_PAGE + 0x10, 0x78),
+            ]
+        );
+        // Direct ran A[0], A[1], B[0], then attempted B[1] and stopped.
+        assert_eq!(*direct_order.borrow(), vec![fills[0], fills[1], fills[2], fills[3]]);
+        // Exact suffix retried via mapped in original order: B[1], B[2], C[0], C[1].
+        // B[0] was NOT re-copied, and C NEVER ran before B[1..]!
+        assert_eq!(*mapped_order.borrow(), vec![fills[3], fills[4], fills[5], fills[6]]);
+        assert_eq!(*out.borrow(), expected);
+    }
+
+    #[test]
+    fn overflow_address_falls_back_cleanly_for_exact_suffix() {
+        let max = usize::MAX;
+        let fills: [Fill; 3] = [(0, 0x1000, 4), (4, max - 2, 8), (12, 0x1008, 4)];
+        let mut direct_seen = Vec::new();
+        let mut mapped_seen = Vec::new();
+        copy_fills(
+            &fills,
+            |_, _| Some(()),
+            |f| {
+                direct_seen.push(f);
+                true
+            },
+            |f| mapped_seen.push(f),
+        );
+        // Fill 0 ran directly; Fill 1 overflowed checked_add -> Fill 1 & Fill 2 ran via mapped in order.
+        assert_eq!(direct_seen, vec![fills[0]]);
+        assert_eq!(mapped_seen, vec![fills[1], fills[2]]);
     }
 
     #[cfg(not(feature = "diagnostics"))]
     #[test]
-    fn uncommitted_gap_falls_back_to_every_individual_fill() {
+    fn uncommitted_gap_partitions_outer_pages_without_touching_hole() {
         use windows_sys::Win32::System::Memory::{
             MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
         };
         const PAGE: usize = 4096;
-        // SAFETY: reserve three pages, write only the committed outer pages,
-        // and keep the reservation alive until both copy paths have finished.
+        // SAFETY: reserve three pages, commit only the outer pages, and keep
+        // the reservation alive until both copy paths have finished.
         unsafe {
             let base = VirtualAlloc(std::ptr::null(), 3 * PAGE, MEM_RESERVE, PAGE_READWRITE) as usize;
             assert_ne!(base, 0);
@@ -302,11 +501,9 @@ mod tests {
                 crate::host::copy_mapped(expected.as_mut_ptr().add(i * 4), page.cast(), 4, false);
                 close.fills.push((actual.as_mut_ptr().add(i * 4) as usize, src, 4));
             }
-            let remaining = copy_batch(&close.fills).len();
             close.run(true);
             crate::titleviews::views_gone(base, 3 * PAGE);
             assert_ne!(VirtualFree(base as *mut _, 0, MEM_RELEASE), 0);
-            assert_eq!(remaining, 2);
             assert_eq!(expected, [1, 1, 1, 1, 2, 2, 2, 2]);
             assert_eq!(actual, expected);
             assert!(close.is_empty());

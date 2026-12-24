@@ -744,6 +744,22 @@ enum NotFinal {
 #[cfg(feature = "diagnostics")]
 const NOT_FINALS: usize = 5;
 
+/// Returns `Some((ptr, size))` to upload only the locked subrange of a
+/// `bufobj::Object` when the closing lock was matched (`seen`), no nested
+/// write lock remains open (`!lock_open`), and `mode` is plain write (`2`)
+/// or no-overwrite write (`5`). Discard (`4`), nested locks, unmatched
+/// closes, and other modes return `None` to upload the full object.
+#[inline]
+fn subrange_for_unlock(
+    seen: bool,
+    lock_open: bool,
+    mode: u8,
+    ptr: usize,
+    size: usize,
+) -> Option<(usize, usize)> {
+    (seen && !lock_open && matches!(mode, 2 | 5)).then_some((ptr, size))
+}
+
 /// `tex_unlock(lock)` is about to run: the end of a write window. The
 /// locked part of the buffer becomes final with a new generation if
 /// nothing says otherwise ([`NotFinal`]).
@@ -762,12 +778,14 @@ pub fn unlocking(lock: Lock) {
     if lock.mode == 1 {
         return;
     }
-    // A buffer object of `crate::bufobj`: the whole object goes up from
-    // title memory, whether the lock's opening was seen or not; before its
-    // first use nothing does.
+    // A buffer object of `crate::bufobj`: upload only the locked subrange when
+    // the close matched an open lock, no nested lock remains open, and the lock
+    // mode is plain write (`2`) or no-overwrite (`5`); otherwise upload whole
+    // (discard `4`, nested locks, or unmatched closes).
     if let Some(object) = lock_object(&lock) {
-        crate::bufobj::lock_closing(&object);
-        let how = crate::shadow::object_written(&object);
+        let seen = crate::bufobj::lock_closing(&object);
+        let range = subrange_for_unlock(seen, object.lock_open(), lock.mode, lock.ptr, lock.size);
+        let how = crate::shadow::object_written_range(&object, range);
         crate::bufobj::closed(&object, how);
         return;
     }
@@ -1625,5 +1643,26 @@ mod tests {
         assert!(crate::finals::touches(BASE, BASE + 256));
 
         crate::finals::end(BASE, BASE + LEN, Ended::BufferReleased);
+    }
+
+    #[test]
+    fn subrange_for_unlock_filters_modes_nesting_and_unseen_locks() {
+        let (ptr, size) = (0x5000_0100usize, 256usize);
+        // Mode 2 (plain write) & mode 5 (no-overwrite) with seen=true and !lock_open -> subrange.
+        assert_eq!(subrange_for_unlock(true, false, 2, ptr, size), Some((ptr, size)));
+        assert_eq!(subrange_for_unlock(true, false, 5, ptr, size), Some((ptr, size)));
+        // Discard (mode 4) -> full upload (None).
+        assert_eq!(subrange_for_unlock(true, false, 4, ptr, size), None);
+        // Read (mode 1) or unknown modes -> full upload (None).
+        assert_eq!(subrange_for_unlock(true, false, 0, ptr, size), None);
+        assert_eq!(subrange_for_unlock(true, false, 1, ptr, size), None);
+        assert_eq!(subrange_for_unlock(true, false, 3, ptr, size), None);
+        assert_eq!(subrange_for_unlock(true, false, 6, ptr, size), None);
+        // Nested lock still open -> full upload (None), even for mode 2 or 5.
+        assert_eq!(subrange_for_unlock(true, true, 2, ptr, size), None);
+        assert_eq!(subrange_for_unlock(true, true, 5, ptr, size), None);
+        // Unmatched close (`seen == false`) -> full upload (None), even for mode 2 or 5.
+        assert_eq!(subrange_for_unlock(false, false, 2, ptr, size), None);
+        assert_eq!(subrange_for_unlock(false, false, 5, ptr, size), None);
     }
 }

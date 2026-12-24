@@ -4185,11 +4185,38 @@ pub(crate) fn let_go_object(object: &Arc<crate::bufobj::Object>) {
     }
 }
 
+/// Resolves an optional subrange `(ptr, size)` against `[shadow_start,
+/// shadow_start + shadow_len)` into `(dst_offset, copy_len)`. Returns
+/// `(0, shadow_len)` whenever `range` is `None`, empty, overflowing, or not
+/// wholly contained in the shadow buffer.
+fn subrange_span(shadow_start: u64, shadow_len: u64, range: Option<(usize, usize)>) -> (u64, u64) {
+    if let Some((ptr, size)) = range
+        && size > 0
+        && let Some(req_end) = (ptr as u64).checked_add(size as u64)
+        && let Some(shadow_end) = shadow_start.checked_add(shadow_len)
+        && (ptr as u64) >= shadow_start
+        && req_end <= shadow_end
+    {
+        return ((ptr as u64) - shadow_start, size as u64);
+    }
+    (0, shadow_len)
+}
+
 /// A write lock on the buffer object `object` (`crate::bufobj`) closed:
-/// the whole object goes up from title memory to its copy, ordered before
+/// uploads the whole object from title memory to its copy, ordered before
 /// the next submission ([`owned_sends`]); before its first use nothing
 /// does (that use reads title memory).
 pub(crate) fn object_written(object: &Arc<crate::bufobj::Object>) -> crate::bufobj::Closed {
+    object_written_range(object, None)
+}
+
+/// [`object_written`], optionally restricted to a validated subrange
+/// `(ptr, size)` when the closing unlock permits a partial upload
+/// (`crate::wcheap::unlocking`).
+pub(crate) fn object_written_range(
+    object: &Arc<crate::bufobj::Object>,
+    range: Option<(usize, usize)>,
+) -> crate::bufobj::Closed {
     let start = object.start as u64;
     let shadow = {
         let map = buffers();
@@ -4200,7 +4227,7 @@ pub(crate) fn object_written(object: &Arc<crate::bufobj::Object>) -> crate::bufo
     };
     match shadow {
         Some(shadow) => {
-            owned_upload(&shadow, Upload::Written);
+            owned_upload_range(&shadow, Upload::Written, range);
             crate::bufobj::Closed::Sent
         }
         None => crate::bufobj::Closed::BeforeUse,
@@ -4299,12 +4326,13 @@ pub(crate) enum Upload {
 
 /// An upload of title memory to a copy in the card's memory, waiting for
 /// the next submission ([`owned_sends`]): the caller copies `len` bytes
-/// from `offset` in `upload` to the start of `copy` ahead of the
+/// from `offset` in `upload` to `dst_offset` in `copy` ahead of the
 /// submission's lists.
 pub(crate) struct OwnedSend {
     pub(crate) copy: Arc<Shadow>,
     pub(crate) upload: ID3D12Resource,
     pub(crate) offset: u64,
+    pub(crate) dst_offset: u64,
     pub(crate) len: u64,
     /// The upload arena it was cut from (`crate::staging::Piece`); none for
     /// a buffer of its own, which the caller retires once it is on the queue.
@@ -4408,12 +4436,17 @@ fn first_sends(
 /// bytes, whichever threads make them. Upload memory is made with the lock
 /// let go (`crate::staging`): the submitting thread waits for this lock.
 fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
+    owned_upload_range(shadow, why, None);
+}
+
+fn owned_upload_range(shadow: &Arc<Shadow>, why: Upload, range: Option<(usize, usize)>) {
+    let (dst_offset, copy_len) = subrange_span(shadow.start, shadow.len, range);
     let mut made: Option<crate::staging::Made> = None;
     loop {
         let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
-        match sends.staging.cut_from(shadow.len, &mut made) {
+        match sends.staging.cut_from(copy_len, &mut made) {
             Ok(piece) => {
-                owned_upload_held(sends, piece, shadow, why);
+                owned_upload_held_range(sends, piece, shadow, why, dst_offset, copy_len);
                 // (Made for another length: dropped unlocked.)
                 drop(made);
                 return;
@@ -4451,12 +4484,23 @@ fn no_upload(shadow: &Shadow) {
 /// piece of upload memory cut in that same section (`piece`, of
 /// `shadow.len` bytes at least).
 fn owned_upload_held(
-    mut sends: std::sync::MutexGuard<'static, Sends>,
+    sends: std::sync::MutexGuard<'static, Sends>,
     piece: crate::staging::Piece,
     shadow: &Arc<Shadow>,
     why: Upload,
 ) {
-    let len = shadow.len;
+    owned_upload_held_range(sends, piece, shadow, why, 0, shadow.len);
+}
+
+fn owned_upload_held_range(
+    mut sends: std::sync::MutexGuard<'static, Sends>,
+    piece: crate::staging::Piece,
+    shadow: &Arc<Shadow>,
+    why: Upload,
+    dst_offset: u64,
+    len: u64,
+) {
+    let src_addr = shadow.start + dst_offset;
     let crate::staging::Piece { buffer: upload, offset, data, arena } = piece;
     // SAFETY: the upload memory's mapping, `len` bytes at least.
     let into = unsafe { std::slice::from_raw_parts_mut(data, len as usize) };
@@ -4471,15 +4515,19 @@ fn owned_upload_held(
             #[cfg(feature = "diagnostics")]
             {
                 let mut beside = vec![0u8; len as usize];
-                if !crate::host::read_title(shadow.start as *const u8, &mut beside) {
+                if !crate::host::read_title(src_addr as *const u8, &mut beside) {
                     beside.fill(0);
                 }
                 into.copy_from_slice(&beside);
                 crate::bufobj::sent(object, why, &beside);
+                if dst_offset != 0 || len != shadow.len {
+                    // Refresh the full-object diagnostics hash after a subrange upload.
+                    crate::bufobj::check::now(object);
+                }
             }
             #[cfg(not(feature = "diagnostics"))]
             {
-                if !crate::host::read_title(shadow.start as *const u8, into) {
+                if !crate::host::read_title(src_addr as *const u8, into) {
                     into.fill(0);
                 }
                 crate::bufobj::sent(object, why, into);
@@ -4492,7 +4540,7 @@ fn owned_upload_held(
                 let mut beside = vec![0u8; len as usize];
                 crate::copyback::readbacks::upload_snapshot(rb, &mut beside);
                 into.copy_from_slice(&beside);
-            } else if !crate::host::read_title(shadow.start as *const u8, into) {
+            } else if !crate::host::read_title(src_addr as *const u8, into) {
                 // A page not readable reads as zeros.
                 into.fill(0);
             }
@@ -4503,7 +4551,7 @@ fn owned_upload_held(
             }
         }
     }
-    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, arena });
+    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, dst_offset, len, arena });
     OWNED_WAITING.store(true, Ordering::Release);
 }
 
@@ -6616,5 +6664,17 @@ mod shadow_radix_tests {
         assert_eq!(storage, gaps.as_ptr());
         assert_eq!(outside_in_place(4, usize::MAX, vec![(0, 5), (6, usize::MAX)]), [(5, 6)]);
         assert_eq!(clip_exact(vec![(0, usize::MAX)], 7, usize::MAX), [(7, usize::MAX)]);
+    }
+
+    #[test]
+    fn subrange_span_clamps_invalid_and_keeps_contained_subranges() {
+        assert_eq!(subrange_span(0x1000, 0x400, None), (0, 0x400));
+        assert_eq!(subrange_span(0x1000, 0x400, Some((0x1100, 0x80))), (0x100, 0x80));
+        assert_eq!(subrange_span(0x1000, 0x400, Some((0x1000, 0x400))), (0, 0x400));
+        // Empty, out-of-bounds, or overflowing ranges fall back to the full buffer.
+        assert_eq!(subrange_span(0x1000, 0x400, Some((0x1100, 0))), (0, 0x400));
+        assert_eq!(subrange_span(0x1000, 0x400, Some((0x0F00, 0x200))), (0, 0x400));
+        assert_eq!(subrange_span(0x1000, 0x400, Some((0x1380, 0x100))), (0, 0x400));
+        assert_eq!(subrange_span(0x1000, 0x400, Some((usize::MAX, 16))), (0, 0x400));
     }
 }
