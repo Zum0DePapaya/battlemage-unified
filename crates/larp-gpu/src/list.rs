@@ -5248,6 +5248,8 @@ mod list_cut_tests {
 
         // AMD / NVIDIA stay disabled.
         assert_eq!(list_cut_for(None, false, false), 0);
+        assert_eq!(list_cut_for(None, false, is_xe_hpg_device(0x10de, 0x2d04)), 0);
+        assert_eq!(list_cut_for(None, false, is_xe_hpg_device(0x1002, 0x744c)), 0);
         // Discrete Alchemist (0x56xx) defaults to 512 and honors explicit numeric overrides unclamped.
         assert_eq!(list_cut_for(None, true, is_xe_hpg_device(INTEL, 0x56a0)), 512);
         assert_eq!(list_cut_for(None, true, is_xe_hpg_device(INTEL, 0x56a1)), 512);
@@ -5255,8 +5257,10 @@ mod list_cut_tests {
         assert_eq!(list_cut_for(Some("256"), true, true), 256);
         assert_eq!(list_cut_for(Some("768"), true, true), 768);
         assert_eq!(list_cut_for(Some("0"), true, true), 0);
-        // Meteor Lake UMA (0x7dxx) is NOT Xe-HPG and stays at 192.
+        // Intel UMA (Meteor Lake 0x7d55, Lunar Lake 0x64a0, B390 0xb080) are NOT Xe-HPG and stay at 192.
         assert_eq!(list_cut_for(None, true, is_xe_hpg_device(INTEL, 0x7d55)), 192);
+        assert_eq!(list_cut_for(None, true, is_xe_hpg_device(INTEL, 0x64a0)), 192);
+        assert_eq!(list_cut_for(None, true, is_xe_hpg_device(INTEL, 0xb080)), 192);
         // Battlemage (Xe2, 0xe20b) locks in 192 (its 64 KiB command-memory budget).
         assert_eq!(list_cut_for(None, true, is_xe_hpg_device(INTEL, 0xe20b)), 192);
         assert_eq!(list_cut_for(None, true, false), 192);

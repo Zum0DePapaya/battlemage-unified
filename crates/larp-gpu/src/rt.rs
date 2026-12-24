@@ -2056,35 +2056,81 @@ fn range_at(dest: u64) -> Option<(ID3D12Resource, u64, Option<(Arc<Sparse>, u64)
 /// acceleration structure invalidates its contents). Else refused, counted, and the record at
 /// `dest` ends (the title's structure there is not built); refused too where no heap memory can
 /// be had for the span (counted by `crate::sparse`). `what`: the kind of call, for the line.
-fn placed(dest: u64, need: u64, what: &'static str) -> Option<(ID3D12Resource, Option<Arc<Span>>)> {
+/// Outcome of placing a title-allocated acceleration structure at `dest`.
+enum Placed {
+    /// Placed inside the title's block (with optional reserved span).
+    Block(ID3D12Resource, Option<Arc<Span>>),
+    /// Title range was smaller than host size for a BLAS (`!top`); caller
+    /// leaves `job.block = None` so `record()` allocates a `Lease` from `SLABS`.
+    SlabFallback,
+    /// Placement refused; existing map entry has been cleared.
+    Refused,
+}
+
+fn should_fallback_blas_to_slab(top: bool, need: u64, range: u64) -> bool {
+    !top && range > 0 && need > range
+}
+
+fn should_fallback_blas_scratch(top: bool, need: u64, range: u64) -> bool {
+    !top && need > range
+}
+
+/// Where a build or copy of the title's at `dest` goes: its block's buffer, when the host's
+/// size `need` fits the range the title gave it ([`range_at`]), with the span of its `need`
+/// bytes in a reserved block: taken here, so that they are mapped before the list that writes
+/// them runs (a chunk is mapped before the first build into it: mapping a tile into an
+/// acceleration structure invalidates its contents). For a bottom-level structure (`!top`)
+/// whose title range is smaller than `need`, falls back to a layer [`Slab`] (`PR #12` port,
+/// credit `iSan4eZ`) instead of dropping the BLAS. Else refused, counted, and the record at
+/// `dest` ends.
+fn placed_for(dest: u64, need: u64, what: &'static str, top: bool, allow_slab_fallback: bool) -> Placed {
     let refuse = |why: Option<usize>| {
         if let Some(why) = why {
             C[why].fetch_add(1, Ordering::Relaxed);
         }
         map().as_mut().and_then(|m| gone(m, dest));
-        None
+        Placed::Refused
     };
     match range_at(dest) {
         None | Some((_, 0, _)) => refuse(Some(C_UNPLACED)),
         Some((_, range, _)) if need > range => {
             static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if allow_slab_fallback && should_fallback_blas_to_slab(top, need, range) {
+                C[C_LARGER].fetch_add(1, Ordering::Relaxed);
+                if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
+                    tracing::warn!(
+                        at = format_args!("{dest:#x}"),
+                        host = need,
+                        range,
+                        what,
+                        "host ray tracing: BLAS host size exceeds title range; falling back to layer slab (the first 8 are said)"
+                    );
+                }
+                return Placed::SlabFallback;
+            }
             if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
                 tracing::warn!(
                     at = format_args!("{dest:#x}"),
                     host = need,
                     range,
                     what,
-                    "host ray tracing: a structure's host size is larger than the range the title gave it; refused \
-                     (the first 8 are said)"
+                    "host ray tracing: a structure's host size is larger than the range the title gave it; refused (the first 8 are said)"
                 );
             }
             refuse(Some(C_LARGER))
         }
-        Some((block, _, None)) => Some((block, None)),
+        Some((block, _, None)) => Placed::Block(block, None),
         Some((block, _, Some((sparse, at)))) => match sparse.span(at, need) {
-            Some(span) => Some((block, Some(Arc::new(span)))),
+            Some(span) => Placed::Block(block, Some(Arc::new(span))),
             None => refuse(None),
         },
+    }
+}
+
+fn placed(dest: u64, need: u64, what: &'static str) -> Option<(ID3D12Resource, Option<Arc<Span>>)> {
+    match placed_for(dest, need, what, true, false) {
+        Placed::Block(block, span) => Some((block, span)),
+        Placed::SlabFallback | Placed::Refused => None,
     }
 }
 
@@ -2562,11 +2608,19 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
                 None if job.flags & 0x20 != 0 => (job.info.ResultDataMaxSizeInBytes, "an update with no structure, a full build"),
                 None => (job.info.ResultDataMaxSizeInBytes, "a build"),
             };
-            let Some((block, span)) = placed(dest, need, what) else { continue };
-            let Some(scratch) = title_scratch(dest, scratches[i as usize], &scratches) else { continue };
-            job.block = Some(block);
-            job.span = span.map(|s| (s, need));
-            job.scratch = Some(scratch);
+            let (block, span) = match placed_for(dest, need, what, job.top, true) {
+                Placed::Block(block, span) => (Some(block), span.map(|s| (s, need))),
+                Placed::SlabFallback => (None, None),
+                Placed::Refused => continue,
+            };
+            let scratch = match title_scratch(dest, scratches[i as usize], &scratches) {
+                Some(scratch) => Some(scratch),
+                None if !job.top => None,
+                None => continue,
+            };
+            job.block = block;
+            job.span = span;
+            job.scratch = scratch;
             jobs.push(job);
         }
     }
@@ -3172,6 +3226,85 @@ fn host_inputs(
 /// In place of the DLL's `GetRaytracingAccelerationStructurePrebuildInfo(inputs, stream,
 /// info)`: the sizes (result, scratch, update scratch) the title is told for a structure of the
 /// 24-byte D3D12 inputs at `inputs` (descriptions as the build's, [`header`] and [`describe`]),
+/// Memoization key for exact effective DXR prebuild inputs per device
+/// (excludes volatile GPU virtual addresses that D3D12 prebuild ignores).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct PrebuildGeomKey {
+    kind: i32,
+    flags: i32,
+    vertex_format: i32,
+    vertex_count: u32,
+    vertex_stride: u64,
+    index_format: i32,
+    index_count: u32,
+    has_transform: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct PrebuildKey {
+    device: usize,
+    top: bool,
+    flags: u32,
+    count: u32,
+    geometries: Vec<PrebuildGeomKey>,
+}
+
+impl PrebuildKey {
+    fn from_inputs(
+        device: usize,
+        top: bool,
+        flags: u32,
+        count: u32,
+        geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC],
+    ) -> Self {
+        let geometries = geometries
+            .iter()
+            .map(|g| {
+                // SAFETY: `describe` produces triangle geometry descriptions.
+                let t = unsafe { g.Anonymous.Triangles };
+                PrebuildGeomKey {
+                    kind: g.Type.0,
+                    flags: g.Flags.0,
+                    vertex_format: t.VertexFormat.0,
+                    vertex_count: t.VertexCount,
+                    vertex_stride: t.VertexBuffer.StrideInBytes,
+                    index_format: t.IndexFormat.0,
+                    index_count: t.IndexCount,
+                    has_transform: t.Transform3x4 != 0,
+                }
+            })
+            .collect();
+        Self { device, top, flags, count, geometries }
+    }
+}
+
+const PREBUILD_CACHE_MAX: usize = 4096;
+
+#[derive(Default)]
+struct PrebuildCache {
+    entries: std::collections::HashMap<PrebuildKey, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO>,
+}
+
+fn prebuild_cache_lookup(
+    cache: &PrebuildCache,
+    key: &PrebuildKey,
+) -> Option<D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO> {
+    cache.entries.get(key).copied()
+}
+
+fn prebuild_cache_insert(
+    cache: &mut PrebuildCache,
+    key: PrebuildKey,
+    info: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO,
+) {
+    if cache.entries.len() >= PREBUILD_CACHE_MAX {
+        cache.entries.clear();
+    }
+    cache.entries.insert(key, info);
+}
+
+static PREBUILD_CACHE: Mutex<Option<PrebuildCache>> = Mutex::new(None);
+
 /// the host device's prebuild of them; 0 for inputs the layer does not build by their
 /// description (counted by why), which the title takes as no structure. `None` without host
 /// ray tracing ([`ready`]): the console library answers ([`crate::bvh`]). The stream
@@ -3194,6 +3327,7 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
         });
     }
     let stand_in = ready.empty_gpu;
+    let device_key = ready.device.as_raw() as usize;
     let sized = header(inputs).and_then(|h| {
         let mut geometries = Vec::new();
         if !h.top {
@@ -3201,11 +3335,25 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
                 geometries.push(describe(h.descs + i * 56, stand_in)?.desc);
             }
         }
-        let instances = if h.top && h.count > 0 { stand_in } else { 0 };
-        let inputs = host_inputs(h.top, h.flags, h.count, &geometries, instances);
-        let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
-        // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
-        unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
+        let key = PrebuildKey::from_inputs(device_key, h.top, h.flags, h.count, &geometries);
+        let cached = PREBUILD_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|c| prebuild_cache_lookup(c, &key));
+        let info = if let Some(hit) = cached {
+            hit
+        } else {
+            let instances = if h.top && h.count > 0 { stand_in } else { 0 };
+            let inputs = host_inputs(h.top, h.flags, h.count, &geometries, instances);
+            let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+            // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
+            unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
+            let mut guard = PREBUILD_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            let cache = guard.get_or_insert_with(PrebuildCache::default);
+            prebuild_cache_insert(cache, key, info);
+            info
+        };
         Ok((h.top, h.top.then_some(h.count), info))
     });
     match sized {
@@ -3922,12 +4070,19 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             let need = if updating { info.UpdateScratchDataSizeInBytes } else { info.ScratchDataSizeInBytes };
             let scratch_pos = match job.scratch {
                 // (an update the layer makes a full build needs the full build's scratch, more
-                // than the title gave it)
+                // than the title gave it; for a BLAS, fall back to the layer's scratch buffer
+                // instead of dropping the structure — PR #12 port, credit iSan4eZ)
                 Some((_, range)) if need > range => {
                     C[C_SCRATCH_SHORT].fetch_add(1, Ordering::Relaxed);
-                    let old = gone(m, job.dest);
-                    release_after_unlock(guard, old);
-                    continue;
+                    if should_fallback_blas_scratch(job.top, need, range) {
+                        let offset = scratch_len;
+                        scratch_len += need.max(1).next_multiple_of(256);
+                        Err(offset)
+                    } else {
+                        let old = gone(m, job.dest);
+                        release_after_unlock(guard, old);
+                        continue;
+                    }
                 }
                 Some((at, _)) => Ok(at),
                 None => {
@@ -6850,5 +7005,68 @@ mod lite_gi_tests {
         }
         assert!(!is_lite_gi_dropped_reflection("0000000000000000"));
         assert!(!is_lite_gi_empty_shadow("0000000000000000"));
+    }
+}
+
+#[cfg(test)]
+mod w5c_rt_tests {
+    use super::*;
+
+    #[test]
+    fn blas_slab_and_scratch_fallback_only_triggers_for_bottom_level_structures() {
+        // PR #12 (iSan4eZ): BLAS falls back when title range/scratch is shorter than host need;
+        // TLAS and unplaced (range == 0) remain refused.
+        assert!(should_fallback_blas_to_slab(false, 4096, 2048));
+        assert!(!should_fallback_blas_to_slab(false, 2048, 4096));
+        assert!(!should_fallback_blas_to_slab(false, 4096, 0));
+        assert!(!should_fallback_blas_to_slab(true, 4096, 2048));
+
+        assert!(should_fallback_blas_scratch(false, 8192, 4096));
+        assert!(!should_fallback_blas_scratch(false, 4096, 4096));
+        assert!(!should_fallback_blas_scratch(true, 8192, 4096));
+    }
+
+    #[test]
+    fn prebuild_cache_memoizes_exact_effective_inputs_per_device() {
+        let g = D3D12_RAYTRACING_GEOMETRY_DESC {
+            Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+            Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
+            Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+                Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                    Transform3x4: 0x1000,
+                    IndexFormat: DXGI_FORMAT_R16_UINT,
+                    VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
+                    IndexCount: 36,
+                    VertexCount: 24,
+                    VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE { StartAddress: 0x2000, StrideInBytes: 12 },
+                    ..Default::default()
+                },
+            },
+        };
+        let mut g_diff_addr = g;
+        g_diff_addr.Anonymous.Triangles.VertexBuffer.StartAddress = 0x9000;
+        let mut g_no_transform = g;
+        g_no_transform.Anonymous.Triangles.Transform3x4 = 0;
+        let mut g_more_verts = g;
+        g_more_verts.Anonymous.Triangles.VertexCount = 48;
+
+        let k1 = PrebuildKey::from_inputs(0x111, false, 4, 1, &[g]);
+        let k1_same = PrebuildKey::from_inputs(0x111, false, 4, 1, &[g_diff_addr]);
+        let k_other_dev = PrebuildKey::from_inputs(0x222, false, 4, 1, &[g]);
+        let k_no_xform = PrebuildKey::from_inputs(0x111, false, 4, 1, &[g_no_transform]);
+        let k_more_verts = PrebuildKey::from_inputs(0x111, false, 4, 1, &[g_more_verts]);
+
+        let info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO {
+            ResultDataMaxSizeInBytes: 4096,
+            ScratchDataSizeInBytes: 2048,
+            UpdateScratchDataSizeInBytes: 512,
+        };
+        let mut cache = PrebuildCache::default();
+        prebuild_cache_insert(&mut cache, k1.clone(), info);
+
+        assert_eq!(prebuild_cache_lookup(&cache, &k1_same).map(|i| i.ResultDataMaxSizeInBytes), Some(4096));
+        assert!(prebuild_cache_lookup(&cache, &k_other_dev).is_none());
+        assert!(prebuild_cache_lookup(&cache, &k_no_xform).is_none());
+        assert!(prebuild_cache_lookup(&cache, &k_more_verts).is_none());
     }
 }
