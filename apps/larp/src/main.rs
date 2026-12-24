@@ -51,7 +51,8 @@ use clap::{Parser, Subcommand, ValueEnum};
 /// address the OS picks when that range is taken, so its blocks normally
 /// lie above 2^40 as the system heap's do: the same exposure, not a
 /// guarantee. Freed pages are scheduled for decommit once
-/// `MIMALLOC_PURGE_DELAY` (1000 ms by default) has passed, and that expiry
+/// `MIMALLOC_PURGE_DELAY` (tuned to 100 ms via [`configure_mimalloc`], down
+/// from mimalloc v3's 1000 ms default) has passed, and that expiry
 /// is checked while the allocator runs or collects, so idle time alone
 /// does not promise the memory back.
 #[cfg(not(feature = "diagnostics"))]
@@ -114,9 +115,33 @@ const _: () = {
     assert!(std::mem::offset_of!(MiStats, committed) == 64);
 };
 
+// Verified against bundled libmimalloc-sys v3 (`mimalloc/v3/include/mimalloc.h`
+// `enum mi_option_e`, `mimalloc/v3/src/options.c` lines 120 & 133).
+#[cfg(test)]
+const MI_OPTION_PURGE_DECOMMITS: std::ffi::c_int = 5;
+const MI_OPTION_PURGE_DELAY: std::ffi::c_int = 15;
+/// Modest 100 ms arena decommit delay (down from mimalloc v3's 1000 ms default):
+/// returns idle freed arenas after startup/warmup bursts without thrashing hot
+/// 60–120 FPS frame allocations. `mi_option_set_default` preserves explicit
+/// `MIMALLOC_PURGE_DELAY` overrides.
+const MIMALLOC_PURGE_DELAY_MS: std::ffi::c_long = 100;
+
 unsafe extern "C" {
     fn mi_subproc_main() -> MiSubprocId;
     fn mi_subproc_stats_get_exclusive(subproc_id: MiSubprocId, stats: *mut MiStats) -> bool;
+    #[cfg(test)]
+    fn mi_option_get(option: std::ffi::c_int) -> std::ffi::c_long;
+    fn mi_option_set_default(option: std::ffi::c_int, value: std::ffi::c_long);
+}
+
+/// Tunes mimalloc v3's default purge delay before allocations/gameplay begin,
+/// without overriding an explicit `MIMALLOC_PURGE_DELAY` environment variable.
+fn configure_mimalloc() {
+    // SAFETY: `MI_OPTION_PURGE_DELAY` (15) is verified against bundled mimalloc v3
+    // `mimalloc.h`; `mi_option_set_default` is safe to call at startup.
+    unsafe {
+        mi_option_set_default(MI_OPTION_PURGE_DELAY, MIMALLOC_PURGE_DELAY_MS);
+    }
 }
 
 /// Reads mimalloc's subprocess-level committed and reserved bytes (~1 us, no heap walk).
@@ -350,6 +375,7 @@ fn parse_budget_mb(value: &str) -> Result<u64, String> {
 }
 
 fn main() -> Result<()> {
+    configure_mimalloc();
     agility::choose();
     larp_core::logging::init();
     larp_tracy::thread_name("larp-main");
@@ -844,5 +870,23 @@ mod view_limit_tests {
         let snap = crate::mimalloc_commit().expect("mi_subproc_stats_get_exclusive accepts MiStats v5");
         assert!(snap.committed > 0, "expected non-zero mimalloc committed bytes: {snap:?}");
         assert!(snap.reserved >= snap.committed, "reserved must be >= committed: {snap:?}");
+    }
+
+    #[test]
+    fn mimalloc_purge_delay_default_is_tuned_and_decommits_enabled() {
+        crate::configure_mimalloc();
+        // SAFETY: option IDs verified against bundled libmimalloc-sys v3 `mimalloc.h`.
+        let (decommits, delay) = unsafe {
+            (
+                crate::mi_option_get(crate::MI_OPTION_PURGE_DECOMMITS),
+                crate::mi_option_get(crate::MI_OPTION_PURGE_DELAY),
+            )
+        };
+        assert_eq!(decommits, 1, "mimalloc v3 purge_decommits must stay enabled");
+        if std::env::var_os("MIMALLOC_PURGE_DELAY").is_none()
+            && std::env::var_os("MIMALLOC_RESET_DELAY").is_none()
+        {
+            assert_eq!(delay, crate::MIMALLOC_PURGE_DELAY_MS);
+        }
     }
 }
