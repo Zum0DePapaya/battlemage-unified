@@ -48,6 +48,7 @@ use std::sync::{Arc, Mutex, TryLockError};
 use windows::Win32::Graphics::Direct3D12::*;
 
 use super::Shader;
+use super::catalog::Catalog;
 use super::host::GraphicsState;
 
 pub(crate) const FILE: &str = "created-pipelines.bin";
@@ -311,31 +312,31 @@ impl Default for SeedFingerprints {
     }
 }
 
-/// The file's bytes and its content fingerprint from one open file: empty and
-/// [`FileFingerprint::Missing`] for a missing file, any other error returned.
-fn read_fingerprinted(path: &Path) -> io::Result<(Vec<u8>, FileFingerprint)> {
-    let mut file = match File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok((Vec::new(), FileFingerprint::Missing)),
-        Err(error) => return Err(error),
-    };
-    let cap = file.metadata().ok().and_then(|meta| usize::try_from(meta.len()).ok()).unwrap_or(0);
-    let mut bytes = Vec::with_capacity(cap);
-    file.read_to_end(&mut bytes)?;
-    let fingerprint = FileFingerprint::Present { len: bytes.len() as u64, hash: blake3::hash(&bytes) };
-    Ok((bytes, fingerprint))
+/// The fingerprint of a catalog's file as it was opened: missing, or its full
+/// length at open and BLAKE3 content hash. For a torn file, `full_len` exceeds
+/// `whole`, so [`FileFingerprint::matches_at`] rejects the seed and forces the
+/// first save to re-read and truncate the torn tail.
+fn catalog_fingerprint(catalog: &Catalog) -> FileFingerprint {
+    if catalog.is_missing() {
+        FileFingerprint::Missing
+    } else {
+        FileFingerprint::Present {
+            len: catalog.full_len(),
+            hash: blake3::hash(catalog.bytes()),
+        }
+    }
 }
 
 impl Disk {
     fn read(dir: &Path) -> io::Result<Self> {
-        let bytes = list_bytes_in(dir)?;
+        let catalog = Catalog::open(&dir.join(FILE), list_whole)?;
         let mut keys = HashSet::new();
         let mut states = GraphicsStates::default();
-        let whole = visit_listed(&bytes, |record| {
+        let whole = visit_listed(catalog.bytes(), |record| {
             keys.insert(record.key_cached(&mut states));
         });
         drop(states);
-        drop(bytes);
+        drop(catalog);
         let (shaders, shaders_whole) = shader_index(&dir.join(SHADERS_FILE))?;
         Ok(Self {
             keys,
@@ -458,7 +459,16 @@ fn seed_into(disk: &Mutex<Option<Disk>>, dir: &Path, read: ListedRead) -> bool {
 
 fn open_at(path: &Path, whole: u64) -> io::Result<File> {
     let mut file = OpenOptions::new().create(true).truncate(false).write(true).open(path)?;
-    file.set_len(whole)?;
+    // Truncate only when a torn tail exists: clean catalogs may be extended
+    // without `set_len`, and torn-tail truncation serializes against any
+    // concurrently held read-only catalog mappings so Windows never fails with
+    // `ERROR_USER_MAPPED_FILE` (1224).
+    if file.metadata()?.len() != whole {
+        let _truncate_guard = super::catalog::lock_for_truncate();
+        if file.metadata()?.len() != whole {
+            file.set_len(whole)?;
+        }
+    }
     file.seek(SeekFrom::Start(whole))?;
     Ok(file)
 }
@@ -632,47 +642,50 @@ fn append_quads(path: &Path, keys: &[String]) -> io::Result<()> {
     file.write_all(batch.as_bytes())
 }
 
-fn read_complete(input: &mut impl Read, bytes: &mut [u8]) -> io::Result<bool> {
-    match input.read_exact(bytes) {
-        Ok(()) => Ok(true),
-        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(false),
-        Err(error) => Err(error),
+/// The shader file's valid length: its tag and every whole container.
+fn shader_whole(bytes: &[u8]) -> u64 {
+    if !bytes.starts_with(SHADERS_TAG) {
+        return 0;
     }
+    let mut at = Reader(&bytes[SHADERS_TAG.len()..]);
+    let mut whole = SHADERS_TAG.len();
+    while let Some(len) = at.u32() {
+        if at.bytes(len as usize).is_none() {
+            break;
+        }
+        whole += 4 + len as usize;
+    }
+    whole as u64
 }
 
-/// Hash the saved containers in place in the read buffer. Only complete
-/// records advance the append boundary, even when a length was torn.
-fn shader_index(path: &Path) -> io::Result<(HashSet<String>, u64)> {
-    let mut shaders = HashSet::new();
-    let file = match File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok((shaders, 0)),
-        Err(error) => return Err(error),
-    };
-    let mut reader = BufReader::with_capacity(CATALOG_BUFFER_CAPACITY, file);
-    let mut tag = [0; SHADERS_TAG.len()];
-    if !read_complete(&mut reader, &mut tag)? || &tag != SHADERS_TAG {
-        return Ok((shaders, 0));
+/// The pipelines file's valid length: its tag and every whole, readable record.
+fn list_whole(bytes: &[u8]) -> u64 {
+    if !bytes.starts_with(TAG) {
+        return 0;
     }
-    let mut whole = SHADERS_TAG.len() as u64;
-    let mut length = [0; 4];
-    while read_complete(&mut reader, &mut length)? {
-        let len = u32::from_le_bytes(length);
-        let mut left = len as usize;
-        let mut hash = blake3::Hasher::new();
-        while left > 0 {
-            let bytes = reader.fill_buf()?;
-            let count = left.min(bytes.len());
-            if count == 0 {
-                return Ok((shaders, whole));
-            }
-            hash.update(&bytes[..count]);
-            reader.consume(count);
-            left -= count;
+    let mut at = Reader(&bytes[TAG.len()..]);
+    let mut whole = TAG.len();
+    while let Some(len) = at.u32() {
+        let Some(body) = at.bytes(len as usize) else {
+            break;
+        };
+        if listed(body).is_none() {
+            break;
         }
-        shaders.insert(hash.finalize().to_hex()[..16].to_owned());
-        whole += 4 + u64::from(len);
+        whole += 4 + len as usize;
     }
+    whole as u64
+}
+
+/// Hash the saved containers in place from the read-only mapped catalog. Only
+/// complete records advance the append boundary, even when a length was torn.
+fn shader_index(path: &Path) -> io::Result<(HashSet<String>, u64)> {
+    let catalog = Catalog::open(path, shader_whole)?;
+    let mut shaders = HashSet::new();
+    let whole = visit_shaders(catalog.bytes(), |full, _| {
+        shaders.insert(full.to_hex()[..16].to_owned());
+    });
+    drop(catalog);
     Ok((shaders, whole))
 }
 
@@ -708,6 +721,7 @@ fn container_bytes_in(dir: &Path) -> io::Result<Vec<u8>> {
 
 /// The list of saved creations: empty without a file; an error other than a
 /// missing file is returned.
+#[cfg(test)]
 fn list_bytes_in(dir: &Path) -> io::Result<Vec<u8>> {
     read_or_empty(&dir.join(FILE))
 }
@@ -1070,12 +1084,14 @@ pub(crate) fn read_listed(
     dir: &Path,
     mut hand: impl FnMut(super::make::Pending) -> Arc<super::make::Pending>,
 ) -> io::Result<ListedRead> {
-    let (bytes, shaders_fingerprint) = read_fingerprinted(&dir.join(SHADERS_FILE))?;
-    let (mut stored, shaders_whole) = ListedShaders::new(&bytes);
-    let (list, list_fingerprint) = read_fingerprinted(&dir.join(FILE))?;
+    let shaders_catalog = Catalog::open(&dir.join(SHADERS_FILE), shader_whole)?;
+    let shaders_fingerprint = catalog_fingerprint(&shaders_catalog);
+    let (mut stored, shaders_whole) = ListedShaders::new(shaders_catalog.bytes());
+    let list_catalog = Catalog::open(&dir.join(FILE), list_whole)?;
+    let list_fingerprint = catalog_fingerprint(&list_catalog);
     let mut states = GraphicsStates::default();
     let (mut keys, mut without_shader) = (HashSet::new(), 0);
-    let whole = visit_listed(&list, |listed| {
+    let whole = visit_listed(list_catalog.bytes(), |listed| {
         let shaders: Option<Vec<Arc<Shader>>> =
             listed.shaders().iter().map(|&(stage, hash)| stored.resolve(stage, hash)).collect();
         let (graphics, described) = listed.graphics_cached(&mut states);
@@ -1089,8 +1105,15 @@ pub(crate) fn read_listed(
         let p = hand(super::make::Pending::new_described(shaders, graphics, described));
         keys.insert(if same { p.key().to_owned() } else { listed.key_with(described) });
     });
+    // Explicitly drop all parser borrows and close both read-only mappings
+    // before returning owned `ListedRead` data.
+    drop(states);
+    drop(list_catalog);
+    let shaders = stored.hashes();
+    drop(stored);
+    drop(shaders_catalog);
     let fingerprints = SeedFingerprints { list: list_fingerprint, shaders: shaders_fingerprint };
-    Ok(ListedRead { keys, whole, shaders: stored.hashes(), shaders_whole, fingerprints, without_shader })
+    Ok(ListedRead { keys, whole, shaders, shaders_whole, fingerprints, without_shader })
 }
 
 #[cfg(test)]
@@ -1846,6 +1869,75 @@ mod seed_tests {
         assert!(!seed_into(&empty, &dir, other()));
         drop(held);
         assert!(empty.lock().unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mmap_catalog_handles_missing_empty_and_torn_tail_recovery() {
+        // 1. Missing files yield FileFingerprint::Missing and stay seeded.
+        let dir = temp_dir("mmap-missing");
+        std::fs::create_dir_all(&dir).unwrap();
+        let read = read_listed(&dir, Arc::new).unwrap();
+        assert_eq!(read.fingerprints.list, FileFingerprint::Missing);
+        assert_eq!(read.fingerprints.shaders, FileFingerprint::Missing);
+        let disk = Mutex::new(None);
+        assert!(seed_into(&disk, &dir, read));
+        assert!(disk.lock().unwrap().as_ref().unwrap().still_seeded(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 2. Existing 0-byte files yield Present { len: 0, hash: blake3(&[]) } without mapping.
+        let dir = temp_dir("mmap-empty");
+        std::fs::create_dir_all(&dir).unwrap();
+        File::create(dir.join(FILE)).unwrap();
+        File::create(dir.join(SHADERS_FILE)).unwrap();
+        let read = read_listed(&dir, Arc::new).unwrap();
+        let empty_fp = FileFingerprint::Present { len: 0, hash: blake3::hash(&[]) };
+        assert_eq!(read.fingerprints.list, empty_fp);
+        assert_eq!(read.fingerprints.shaders, empty_fp);
+        let disk = Mutex::new(None);
+        assert!(seed_into(&disk, &dir, read));
+        assert!(disk.lock().unwrap().as_ref().unwrap().still_seeded(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 3. Torn-tail files reject seeding and recover cleanly via truncation in `save_to`.
+        let dir = temp_dir("mmap-torn");
+        write_catalog(&dir, false);
+        let clean_list_len = std::fs::metadata(dir.join(FILE)).unwrap().len();
+        let clean_shaders_len = std::fs::metadata(dir.join(SHADERS_FILE)).unwrap().len();
+        {
+            let mut f = OpenOptions::new().append(true).open(dir.join(FILE)).unwrap();
+            f.write_all(&[0xFF, 0x00, 0x00]).unwrap();
+            let mut s = OpenOptions::new().append(true).open(dir.join(SHADERS_FILE)).unwrap();
+            s.write_all(&[0xAA, 0xBB]).unwrap();
+        }
+        let read = read_listed(&dir, Arc::new).unwrap();
+        assert_eq!(read.whole, clean_list_len);
+        assert_eq!(read.shaders_whole, clean_shaders_len);
+        let disk = Mutex::new(None);
+        assert!(seed_into(&disk, &dir, read));
+        assert!(
+            !disk.lock().unwrap().as_ref().unwrap().still_seeded(&dir),
+            "torn catalog must fail seed verification so save_to repairs it"
+        );
+        let fresh_shader = super::super::shader("compute", b"fresh-shader-after-torn-tail");
+        let mut record = Record::new(false);
+        record.shader(&fresh_shader);
+        let key = super::super::make::key_of(
+            std::iter::once((fresh_shader.stage, fresh_shader.hash.as_str())),
+            None,
+        );
+        let noted = Mutex::new(Some(Noted::default()));
+        noted.lock().unwrap().as_mut().unwrap().note(&key, &record, std::slice::from_ref(&fresh_shader));
+        let mut disk_guard = disk.lock().unwrap();
+        let saved = save_to(&dir, &mut disk_guard, &noted, append_shaders);
+        assert!(
+            matches!(saved, Some(Ok((1, _)))),
+            "torn-tail truncation and append must succeed without ERROR_USER_MAPPED_FILE: {saved:?}"
+        );
+        let repaired = read_listed(&dir, Arc::new).unwrap();
+        assert_eq!(repaired.whole, std::fs::metadata(dir.join(FILE)).unwrap().len());
+        assert_eq!(repaired.shaders_whole, std::fs::metadata(dir.join(SHADERS_FILE)).unwrap().len());
+        assert!(repaired.keys.contains(&key));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
