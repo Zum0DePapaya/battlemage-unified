@@ -3199,6 +3199,7 @@ impl Drop for Resource {
         }
         crate::texture::forget(std::ptr::from_ref::<Resource>(self) as usize);
         crate::descriptor::forget(std::ptr::from_ref::<Resource>(self) as usize);
+        crate::hairtables::forget(std::ptr::from_ref::<Resource>(self) as usize);
         crate::copyback::buffers::forget(std::ptr::from_ref::<Resource>(self) as usize);
         if self.desc.dimension == BUFFER {
             crate::shadow::unregister(
@@ -4345,6 +4346,22 @@ pub(crate) mod placed_unmap_tests {
     pub(crate) fn cleanup(address: u64) {
         let mut batch = PlacedEvicted::new();
         batch.take_batch(&[(address, 1)]);
+    }
+
+    #[test]
+    fn hairtables_forget_on_final_texture_release() {
+        let _serial = crate::hairtables::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let memory = Box::new([0u8; 256]);
+        // SAFETY: `DESC` is 56 bytes in `ResourceDesc`'s layout.
+        let desc = unsafe { DESC.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+        let mut out = std::ptr::null();
+        let r = new_address_resource(memory.as_ptr() as u64, desc, 0, std::ptr::null());
+        assert_eq!(register_resource(r, &RESOURCE_IIDS[0], &mut out), S_OK);
+        let id = out as usize;
+        crate::hairtables::note_with(|| [Some(crate::descriptor::View::Shader(id, None)), None]);
+        assert!(crate::hairtables::read_at_recording(false, id));
+        drop(Held(out));
+        assert!(!crate::hairtables::read_at_recording(false, id));
     }
 
     #[test]

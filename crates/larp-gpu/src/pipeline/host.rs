@@ -763,6 +763,8 @@ pub(crate) struct HostPipeline {
     pub(crate) compute: bool,
     /// A mesh pipeline (graphics without vertex input).
     pub(crate) mesh: bool,
+    /// A hair resolve compute pipeline (`crate::hairtables`).
+    pub(crate) hair_resolve: bool,
     /// Whether the pipeline has a bound depth-stencil target (`DSVFormat != UNKNOWN`).
     pub(crate) has_depth: bool,
     /// Whether the pipeline can write depth or stencil.
@@ -933,6 +935,12 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> HostCreateOutcome {
 }
 
 impl HostPipeline {
+    /// Whether a pipeline with `compute` and first stage hash `first_hash` is
+    /// one of the hair resolve compute pipelines (`crate::hairtables`).
+    pub(crate) fn is_hair_resolve_hash(compute: bool, first_hash: Option<&str>) -> bool {
+        compute && first_hash.is_some_and(crate::hairtables::resolves)
+    }
+
     /// Convenience wrapper returning `Option<HostPipeline>` for callers that do
     /// not distinguish OOM/device-loss from refusal (e.g. offline warm).
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool) -> Option<HostPipeline> {
@@ -1253,9 +1261,11 @@ impl HostPipeline {
             };
             tracing::trace!(?shaders, "host pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
+            let hair_resolve = Self::is_hair_resolve_hash(true, bound.first().map(|s| s.shader.hash.as_str()));
             return HostCreateOutcome::Made(HostPipeline {
                 compute: true,
                 mesh: false,
+                hair_resolve,
                 has_depth: false,
                 depth_writes: false,
                 pso: PsoSlot::new(pso, false),
@@ -1383,6 +1393,7 @@ impl HostPipeline {
             return HostCreateOutcome::Made(HostPipeline {
                 compute: false,
                 mesh: true,
+                hair_resolve: false,
                 has_depth: g.depth_format.0 != 0,
                 depth_writes: depth_stencil_writes(&g.depth),
                 pso: PsoSlot::new(pso, super::make::trim_on()),
@@ -1577,6 +1588,7 @@ impl HostPipeline {
         HostCreateOutcome::Made(HostPipeline {
             compute: false,
             mesh: false,
+            hair_resolve: false,
             has_depth: g.depth_format.0 != 0,
             depth_writes: depth_stencil_writes(&g.depth),
             pso: PsoSlot::new(pso, super::make::trim_on()),

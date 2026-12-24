@@ -96,6 +96,7 @@ pub mod cardzones;
 pub mod overlap;
 mod fillclose;
 mod formatviews;
+mod hairtables;
 mod halves;
 pub mod hdr;
 pub mod hwinfo;
