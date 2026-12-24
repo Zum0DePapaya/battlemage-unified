@@ -1798,11 +1798,9 @@ struct Store {
     ceiling: u64,
     /// The active kept-side ceiling at that look after commit pressure.
     limit: u64,
-    /// Whether the card was over its soft budget target at the last look.
-    over_target: bool,
-    /// Whether the card actually exceeded the hard DXGI budget (`used > budget`);
-    /// when false, a small LRU floor stays warm to prevent destroy+reupload storms.
-    over_budget: bool,
+    /// Tapered kept-side floor from the last look at the card's memory
+    /// ([`kept_floor`]); `None` when no budget was reported.
+    floor: Option<u64>,
 }
 
 impl Store {
@@ -1893,6 +1891,7 @@ impl Store {
         let pressure = crate::commit_pressure::current();
         if self.looked == Some(frame) {
             self.limit = self.limit.min(kept_limit_under(self.ceiling, pressure));
+            self.floor = self.floor.map(|f| f.min(self.limit));
             self.trim_to_limit(frame);
             return;
         }
@@ -1906,22 +1905,21 @@ impl Store {
             });
             self.ceiling = kept_limit(None, kept_cap());
             self.limit = kept_limit_under(self.ceiling, pressure);
-            self.over_target = false;
-            self.over_budget = false;
+            self.floor = None;
             self.trim_to_limit(frame);
             return;
         };
-        let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
-        self.over_target = asked > 0;
-        self.over_budget = f.used > f.budget;
-        self.ceiling = kept_limit(Some(f.target()), kept_cap());
+        let target = f.target();
+        let asked = f.used.saturating_add(f.reserve()).saturating_sub(target);
+        self.ceiling = kept_limit(Some(target), kept_cap());
         self.limit = kept_limit_under(self.ceiling, pressure);
+        let floor = kept_floor(self.limit, f.used, target, f.budget);
+        self.floor = Some(floor);
         self.trim_to_limit(frame);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         if asked == 0 {
             return;
         }
-        let floor = kept_soft_floor(self.limit, self.over_budget);
         let dedicated = crate::host::host().map_or(0, |h| h.adapter_memory());
         let Some(holes) = free_block_bytes(credits_holes(dedicated), crate::texheap::bytes) else {
             return;
@@ -1933,12 +1931,15 @@ impl Store {
         }
     }
 
+    /// Active kept-side cap after applying both commit pressure (`self.limit`)
+    /// and the VRAM taper (`self.floor`), so a stale `floor` can never override
+    /// a tighter commit-pressure ceiling.
+    fn effective_cap(&self) -> u64 {
+        self.floor.map_or(self.limit, |f| f.min(self.limit))
+    }
+
     fn trim_to_limit(&mut self, frame: u64) {
-        let cap = if self.over_target {
-            kept_soft_floor(self.limit, self.over_budget)
-        } else {
-            self.limit
-        };
+        let cap = self.effective_cap();
         while cap == 0 || self.kept_bytes > cap {
             if self.drop_oldest(frame).is_none() {
                 break;
@@ -1983,11 +1984,8 @@ impl Store {
         evicted: &mut Vec<Arc<Hosted>>,
     ) {
         self.limit = self.limit.min(kept_limit_under(self.ceiling, pressure));
-        let cap = if self.over_target {
-            kept_soft_floor(self.limit, self.over_budget)
-        } else {
-            self.limit
-        };
+        self.floor = self.floor.map(|f| f.min(self.limit));
+        let cap = self.effective_cap();
         while cap == 0 || self.kept_bytes > cap {
             let Some((_, name)) = self.kept.pop_first() else {
                 break;
@@ -2028,12 +2026,30 @@ impl Store {
     }
 }
 
-/// Small LRU shock absorber kept while VRAM is between the soft target and the
+/// Small LRU shock absorber kept while VRAM is between the taper end and the
 /// hard DXGI budget so panning/mip cycling does not destroy and re-upload textures every frame.
 const KEPT_SOFT_FLOOR: u64 = 24 << 20;
 
-fn kept_soft_floor(limit: u64, over_budget: bool) -> u64 {
-    if over_budget { 0 } else { limit.min(KEPT_SOFT_FLOOR) }
+/// Smooth kept-mip floor between the soft VRAM target and the hard DXGI budget:
+/// - `budget == 0 || used > budget`: `0` (hard drop past DXGI budget for OOM safety)
+/// - `used <= target`: `limit` (keep full active ceiling while below soft target)
+/// - `target < used < end` (`end = budget - budget / 32`): linear taper to `least`
+/// - `end <= used <= budget`: `least = limit.min(KEPT_SOFT_FLOOR)`
+fn kept_floor(limit: u64, used: u64, target: u64, budget: u64) -> u64 {
+    if budget == 0 || used > budget {
+        return 0;
+    }
+    if used <= target {
+        return limit;
+    }
+    let least = limit.min(KEPT_SOFT_FLOOR);
+    let end = budget - budget / 32;
+    if used >= end || end <= target {
+        return least;
+    }
+    let span = end - target;
+    let remaining = end - used;
+    least + ((limit - least) as u128 * remaining as u128 / span as u128) as u64
 }
 
 /// Pacing and anti-ping-pong planner for aside/back texture migration.
@@ -2183,8 +2199,8 @@ fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
 #[cfg(test)]
 mod kept_cap_tests {
     use super::{
-        KEPT_SOFT_FLOOR, PlaceMove, ahead_allowed_under, kept_limit, kept_limit_under,
-        kept_soft_floor, parse_kept_cap, places_plan,
+        KEPT_SOFT_FLOOR, PlaceMove, Store, ahead_allowed_under, kept_floor, kept_limit,
+        kept_limit_under, parse_kept_cap, places_plan,
     };
     use crate::commit_pressure::CommitPressure::{Critical, Normal, Tight};
 
@@ -2200,11 +2216,122 @@ mod kept_cap_tests {
     }
 
     #[test]
-    fn kept_soft_floor_retains_small_lru_under_hard_budget_and_drops_past_budget() {
-        assert_eq!(kept_soft_floor(64 << 20, false), KEPT_SOFT_FLOOR);
-        assert_eq!(kept_soft_floor(8 << 20, false), 8 << 20);
-        assert_eq!(kept_soft_floor(0, false), 0);
-        assert_eq!(kept_soft_floor(64 << 20, true), 0);
+    fn kept_floor_tapers_linearly_on_b570_and_handles_edge_cases() {
+        let mib = 1u64 << 20;
+        let budget = 9216 * mib;
+        let target = 8640 * mib;
+        let limit = 360 * mib;
+
+        // Full active ceiling below or at soft target (even when used + reserve > target).
+        assert_eq!(kept_floor(limit, 8100 * mib, target, budget), limit);
+        assert_eq!(kept_floor(limit, 8400 * mib, target, budget), limit);
+        assert_eq!(kept_floor(limit, 8640 * mib, target, budget), limit);
+
+        // Exact midpoint between target (8640) and end (9216 - 288 = 8928) is 8784.
+        assert_eq!(kept_floor(limit, 8784 * mib, target, budget), 192 * mib);
+
+        // Soft floor from end (8928) through hard budget (9216), then hard drop to 0 past budget.
+        assert_eq!(kept_floor(limit, 8928 * mib, target, budget), KEPT_SOFT_FLOOR);
+        assert_eq!(kept_floor(limit, 9100 * mib, target, budget), KEPT_SOFT_FLOOR);
+        assert_eq!(kept_floor(limit, 9216 * mib, target, budget), KEPT_SOFT_FLOOR);
+        assert_eq!(kept_floor(limit, 9217 * mib, target, budget), 0);
+
+        // Monotonic non-increasing across 8000..=9300 MiB and never exceeds limit.
+        let mut prev = kept_floor(limit, 8000 * mib, target, budget);
+        assert_eq!(prev, limit);
+        for mb in 8001..=9300 {
+            let cur = kept_floor(limit, mb * mib, target, budget);
+            assert!(cur <= prev, "non-monotonic at {mb} MiB: {cur} > {prev}");
+            assert!(cur <= limit);
+            prev = cur;
+        }
+        assert_eq!(prev, 0);
+
+        // Edge case: limit < KEPT_SOFT_FLOOR (no underflow, constant until hard budget).
+        let small = 8 * mib;
+        assert_eq!(kept_floor(small, 8100 * mib, target, budget), small);
+        assert_eq!(kept_floor(small, 8784 * mib, target, budget), small);
+        assert_eq!(kept_floor(small, 9216 * mib, target, budget), small);
+        assert_eq!(kept_floor(small, 9217 * mib, target, budget), 0);
+
+        // Edge case: limit == 0 always yields 0.
+        assert_eq!(kept_floor(0, 8100 * mib, target, budget), 0);
+        assert_eq!(kept_floor(0, 8784 * mib, target, budget), 0);
+        assert_eq!(kept_floor(0, 9216 * mib, target, budget), 0);
+        assert_eq!(kept_floor(0, 9217 * mib, target, budget), 0);
+
+        // Edge case: budget == 0 yields 0 without divide-by-zero.
+        assert_eq!(kept_floor(limit, 0, 0, 0), 0);
+        assert_eq!(kept_floor(limit, 1, 0, 0), 0);
+
+        // Edge case: target == 0 (e.g. 256 MiB budget -> end = 248 MiB) still tapers cleanly.
+        assert_eq!(kept_floor(limit, 0, 0, 256 * mib), limit);
+        assert_eq!(kept_floor(limit, 124 * mib, 0, 256 * mib), 192 * mib);
+        assert_eq!(kept_floor(limit, 248 * mib, 0, 256 * mib), KEPT_SOFT_FLOOR);
+        assert_eq!(kept_floor(limit, 256 * mib, 0, 256 * mib), KEPT_SOFT_FLOOR);
+        assert_eq!(kept_floor(limit, 257 * mib, 0, 256 * mib), 0);
+
+        // Edge case: degenerate target >= end falls back cleanly to least without divide-by-zero.
+        assert_eq!(kept_floor(limit, 9000 * mib, 9000 * mib, budget), limit);
+        assert_eq!(kept_floor(limit, 9100 * mib, 9000 * mib, budget), KEPT_SOFT_FLOOR);
+        assert_eq!(kept_floor(limit, 9217 * mib, 9000 * mib, budget), 0);
+    }
+
+    #[test]
+    fn commit_pressure_clamps_kept_floor_on_tight_and_critical() {
+        let mib = 1u64 << 20;
+        let budget = 9216 * mib;
+        let target = 8640 * mib;
+        let ceiling = 360 * mib;
+
+        // Under Normal with used <= target, floor is Some(ceiling).
+        let mut store = Store {
+            ceiling,
+            limit: ceiling,
+            floor: Some(kept_floor(ceiling, 8100 * mib, target, budget)),
+            ..Store::default()
+        };
+        assert_eq!(store.floor, Some(ceiling));
+        assert_eq!(store.effective_cap(), ceiling);
+
+        // Tight halves cap even when floor was Some(ceiling).
+        let mut evicted = Vec::new();
+        store.trim_for_commit_pressure(Tight, 1, &mut evicted);
+        assert_eq!(store.limit, ceiling / 2);
+        assert_eq!(store.effective_cap(), ceiling / 2);
+
+        // Critical drops cap to 0 even when used <= target.
+        store.trim_for_commit_pressure(Critical, 1, &mut evicted);
+        assert_eq!(store.limit, 0);
+        assert_eq!(store.effective_cap(), 0);
+
+        // When VRAM already tapered below Tight's halved ceiling, Tight keeps the stricter floor
+        // and Critical still drops to 0.
+        let mut tapered = Store {
+            ceiling,
+            limit: ceiling,
+            floor: Some(kept_floor(ceiling, 9000 * mib, target, budget)),
+            ..Store::default()
+        };
+        assert_eq!(tapered.effective_cap(), KEPT_SOFT_FLOOR);
+        tapered.trim_for_commit_pressure(Tight, 1, &mut evicted);
+        assert_eq!(tapered.limit, ceiling / 2);
+        assert_eq!(tapered.effective_cap(), KEPT_SOFT_FLOOR);
+        tapered.trim_for_commit_pressure(Critical, 1, &mut evicted);
+        assert_eq!(tapered.limit, 0);
+        assert_eq!(tapered.effective_cap(), 0);
+
+        // Fresh-frame taper after commit-pressure reduction scales from the reduced limit.
+        let tight_limit = kept_limit_under(ceiling, Tight);
+        assert_eq!(kept_floor(tight_limit, 8784 * mib, target, budget), 102 * mib);
+        let critical_limit = kept_limit_under(ceiling, Critical);
+        assert_eq!(kept_floor(critical_limit, 8100 * mib, target, budget), 0);
+
+        // Defensive clamp in effective_cap(): stale higher floor can never override a lower limit.
+        let stale_tight = Store { ceiling, limit: ceiling / 2, floor: Some(ceiling), ..Store::default() };
+        assert_eq!(stale_tight.effective_cap(), ceiling / 2);
+        let stale_critical = Store { ceiling, limit: 0, floor: Some(ceiling), ..Store::default() };
+        assert_eq!(stale_critical.effective_cap(), 0);
     }
 
     #[test]
