@@ -19917,6 +19917,8 @@ impl Batch {
             let me = std::thread::current().id();
             let times = std::sync::Arc::new([const { std::sync::atomic::AtomicU64::new(0) }; 3]);
             let n = self.refreshes.len() as u64;
+            let bytes: usize = self.refreshes.iter().map(|r| r.to.saturating_sub(r.from)).sum();
+            let work = crate::shadow::wide_small::Work::refreshes(self.refreshes.len(), bytes);
             let jobs: Vec<Box<dyn FnOnce() + Send>> = self
                 .refreshes
                 .drain(..)
@@ -19934,7 +19936,7 @@ impl Batch {
                     }) as Box<dyn FnOnce() + Send>
                 })
                 .collect();
-            crate::shadow::wide_run(jobs);
+            crate::shadow::wide_run(work, jobs);
             let wall = started.elapsed().as_micros() as u64;
             for (i, v) in [1, wall, n, times[0].load(Ordering::Relaxed), times[1].load(Ordering::Relaxed), times[2].load(Ordering::Relaxed)]
                 .into_iter()

@@ -314,6 +314,7 @@ pub(super) enum RadixHandle {
 }
 
 impl RadixHandle {
+    #[allow(dead_code)]
     #[inline]
     pub(super) fn has_shadow(&self) -> bool {
         matches!(self, Self::Indexed { .. })
@@ -850,7 +851,10 @@ pub(super) enum FastLookup<T> {
     /// Materialized, non-`fed_kept` holder found lock-free.
     Hit { copy: Arc<T>, has_object: bool },
     /// Guaranteed miss: no registered entry holds `[address, end)`.
-    Miss { empty_granule: bool },
+    Miss {
+        #[allow(dead_code)]
+        empty_granule: bool,
+    },
     /// Fall back to the authoritative `BUFFERS` read/write lock path
     /// (unmaterialized entry, `fed_kept` TLS-span install, `>= 1 TiB`, overflow,
     /// or concurrent mutation).
@@ -1937,6 +1941,23 @@ mod tests {
         assert_eq!(h.radix.any_copy_at_with_tls(&mut tls, ep2, base + 0x110, |p| p.id == 88), Some(true));
         assert_eq!(h.radix.any_copy_at_with_tls(&mut tls, ep2, base + 0x300, |p| p.id == 88), Some(false));
         assert_eq!(h.radix.any_copy_at_with_tls(&mut tls, ep2, base + 0x300, |p| p.id == 77), Some(true));
+
+        // Verify a fresh TLS cache probing ONLY a fed-kept entry via
+        // `any_copy_at_with_tls` answers the boolean query without installing
+        // an ordinary TLS slot (keeping fed-kept payloads on the slow path).
+        let mut fresh_tls = TlsCache::new();
+        assert_eq!(
+            h.radix.any_copy_at_with_tls(&mut fresh_tls, ep2, base + GRANULE_SIZE + 0x10, |p| p.id == 77),
+            Some(true)
+        );
+        assert!(
+            fresh_tls.slots.is_none(),
+            "fed-kept boolean probe must not install an ordinary TLS slot"
+        );
+        assert!(matches!(
+            h.radix.lookup_with_tls(&mut fresh_tls, ep2, base + GRANULE_SIZE + 0x10, base + GRANULE_SIZE + 0x20),
+            FastLookup::SlowPath
+        ));
     }
 
     #[test]

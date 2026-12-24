@@ -54,12 +54,11 @@ use crate::watch::PAGE;
 
 /// `LARP_SHADOW_RADIX` (default on): the lock-free 2-level 64 KiB direct
 /// radix page table mirroring [`BUFFERS`] ([`RADIX`]). Adapted from
-/// larp-more-better v0.7.0 (GPL-3.0-or-later). Its `holding_locked`,
-/// `check_held_with_tls` and `any_copy_at_with_tls` probes are ported with
-/// it, kept for the table's other readers, but only `lookup_with_tls` is
-/// wired so far.
-#[allow(dead_code)]
+/// larp-more-better v0.7.0 (GPL-3.0-or-later). Wires `lookup_with_tls`,
+/// `any_copy_at_with_tls`, `check_held_with_tls`, and `holding_locked`.
 mod radix;
+
+pub(crate) mod wide_small;
 
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
@@ -1025,6 +1024,12 @@ fn next_job(batches: &mut Vec<WideBatch>) -> Option<Job> {
     job
 }
 
+/// How many threads [`wide`] keeps: a quarter of the processors, 2 to 6.
+fn wide_threads() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6))
+}
+
 fn workers() -> &'static Workers {
     static WORKERS: std::sync::OnceLock<Workers> = std::sync::OnceLock::new();
     static STARTED: std::sync::Once = std::sync::Once::new();
@@ -1033,8 +1038,7 @@ fn workers() -> &'static Workers {
         more: std::sync::Condvar::new(),
     });
     STARTED.call_once(|| {
-        let n = std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6);
-        for i in 0..n {
+        for i in 0..wide_threads() {
             let _ = std::thread::Builder::new().name(format!("larp-wide-{i}")).spawn(move || {
                 crate::host::frame_thread();
                 let workers = WORKERS.get().expect("made above");
@@ -1058,16 +1062,23 @@ fn workers() -> &'static Workers {
     workers
 }
 
-/// Runs `jobs` on the kept threads and on this one, and returns when all
-/// of them are done. The jobs copy and compare memory; they do not panic.
-fn wide(jobs: Vec<Job>) {
+/// Runs `jobs` (estimated at `work` total nanoseconds) on the kept threads and
+/// on this one, and returns when all of them are done. Below
+/// [`wide_small::THRESHOLD_NS`] runs inline on the calling thread; above it
+/// wakes workers in proportion to `work`.
+fn wide(work: wide_small::Work, jobs: Vec<Job>) {
+    wide_with(true, work, jobs);
+}
+
+fn wide_with(small: bool, work: wide_small::Work, jobs: Vec<Job>) {
     let _zone = larp_tracy::zone!("refreshes spread over threads");
-    if jobs.len() < 2 {
+    let threads = wide_threads();
+    let wide_small::Plan::Wake(wake) = wide_small::plan(small, work, jobs.len(), threads) else {
         for job in jobs {
             job();
         }
         return;
-    }
+    };
     static CALLS: AtomicU64 = AtomicU64::new(0);
     let id = CALLS.fetch_add(1, Ordering::Relaxed);
     let behind = WIDE_BEHIND.with(|b| b.get());
@@ -1092,7 +1103,11 @@ fn wide(jobs: Vec<Job>) {
             .collect();
         queue.push(WideBatch { id, jobs });
     }
-    workers.more.notify_all();
+    if !small || wake >= threads {
+        workers.more.notify_all();
+    } else {
+        (0..wake).for_each(|_| workers.more.notify_one());
+    }
     loop {
         let job = {
             let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
@@ -1127,8 +1142,8 @@ fn wide(jobs: Vec<Job>) {
 
 /// [`wide`], for the host's own work on host copies (a submission's
 /// refreshes, the merge of what shaders wrote to card copies).
-pub(crate) fn wide_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {
-    wide(jobs);
+pub(crate) fn wide_run(work: wide_small::Work, jobs: Vec<Box<dyn FnOnce() + Send>>) {
+    wide(work, jobs);
 }
 
 /// About this many bytes to a piece of work for [`wide`].
@@ -1151,7 +1166,9 @@ pub(crate) fn take_snapshots() {
     let _timed = Timed(std::time::Instant::now(), 9);
     #[cfg(feature = "diagnostics")]
     SNAP_STATS[8].fetch_add(1, Ordering::Relaxed);
-    wide(copy_jobs(snaps));
+    let total_bytes: usize = snaps.iter().map(|s| s.2).sum();
+    let work = wide_small::Work::bytes(snaps.len(), total_bytes);
+    wide(work, copy_jobs(snaps));
 }
 
 /// Diagnostics, since the last frame-rate line: refreshes around declared
@@ -1328,7 +1345,9 @@ fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usiz
         }));
     };
     let count = scans.len();
+    let mut total_bytes = 0usize;
     for (which, (data, before, start, from, to)) in scans.into_iter().enumerate() {
+        total_bytes = total_bytes.saturating_add(to.saturating_sub(from));
         let (mut at, mut place) = (from, 0);
         while at < to {
             // Cut where pieces end, so that every job sees whole pieces.
@@ -1351,7 +1370,7 @@ fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usiz
         }
     }
     flush(&mut group, &mut jobs);
-    wide(jobs);
+    wide(wide_small::Work::bytes(count, total_bytes), jobs);
     let mut found = std::mem::take(&mut *found.lock().unwrap_or_else(|e| e.into_inner()));
     found.sort_unstable_by_key(|f| (f.0, f.1));
     let mut out = vec![Vec::new(); count];
@@ -3599,33 +3618,54 @@ struct Entry<S = Arc<Shadow>> {
     /// the class its copy is [`Shadow::uploaded_copy`], made at its first
     /// use; once it has left the class, a mirrored copy.
     object: Option<Arc<crate::bufobj::Object>>,
+    /// This entry's handle in [`RADIX`], owned directly inside the table so
+    /// updates need no secondary map or mutex.
+    radix: Option<radix::RadixHandle>,
+}
+
+/// Title buffers by (start address, resource), paired with the writer side of
+/// [`RADIX`] so both are protected by [`BUFFERS`] alone.
+struct BufferTable {
+    map: Buffers,
+    writer: radix::RadixWriter,
 }
 
 /// Title buffers by (start address, resource), with their copy once made.
 /// Read by every lookup ([`find`]) of every recording thread; written where
 /// an entry is registered, removed or reclassed, or its copy is made or let
 /// go.
-static BUFFERS: RwLock<BTreeMap<(u64, usize), Entry>> = RwLock::new(BTreeMap::new());
+static BUFFERS: RwLock<BufferTable> = RwLock::new(BufferTable {
+    map: BTreeMap::new(),
+    writer: radix::RadixWriter::new(),
+});
 
 type Buffers = BTreeMap<(u64, usize), Entry>;
 
-fn buffers() -> std::sync::RwLockReadGuard<'static, Buffers> {
-    BUFFERS.read().unwrap_or_else(|e| e.into_inner())
+struct BuffersRead(std::sync::RwLockReadGuard<'static, BufferTable>);
+
+impl std::ops::Deref for BuffersRead {
+    type Target = Buffers;
+
+    #[inline]
+    fn deref(&self) -> &Buffers {
+        &self.0.map
+    }
+}
+
+fn buffers() -> BuffersRead {
+    BuffersRead(BUFFERS.read().unwrap_or_else(|e| e.into_inner()))
 }
 
 fn buffers_mut() -> BuffersMut {
-    let map = BUFFERS.write().unwrap_or_else(|e| e.into_inner());
+    let table = BUFFERS.write().unwrap_or_else(|e| e.into_inner());
     // Under the lock, before anything changes: an answer a thread kept
     // ([`Kept`]) is given no more.
     OPENED.fetch_add(1, Ordering::Release);
-    // Taken only under `BUFFERS.write()`: never contended.
-    let mirror = RADIX_MIRROR.lock().unwrap_or_else(|e| e.into_inner());
     // Even -> odd: lock-free readers of [`RADIX`] go to the table until the
     // guard is let go.
     RADIX.begin_write();
     BuffersMut {
-        map: std::mem::ManuallyDrop::new(map),
-        mirror: std::mem::ManuallyDrop::new(mirror),
+        table: std::mem::ManuallyDrop::new(table),
         dropped: Vec::new(),
     }
 }
@@ -3639,12 +3679,13 @@ fn buffers_mut() -> BuffersMut {
 // [`RADIX`] mirrors every entry of [`BUFFERS`] in a lock-free 2-level 64 KiB
 // page table (`< 1 TiB` title VAs). Every change to the table goes through
 // [`buffers_mut`], whose guard ([`BuffersMut`]) moves the radix epoch even ->
-// odd under the lock and back on drop, and each change of an entry's key set
-// or copy is mirrored there ([`BuffersMut::radix_reindex`],
-// [`BuffersMut::radix_shadow`]). A recording thread answers a materialized
-// plain or in-class ask with no lock; anything the radix cannot answer (fed
-// heap, no copy made, overflow, a writer in flight) falls through to
-// [`lookup`] unchanged.
+// odd under the lock and back on drop, and each entry owns its
+// [`radix::RadixHandle`] inside [`BufferTable`] alongside `writer`. A
+// recording thread answers a materialized plain or in-class ask, a
+// `copies()` probe, or a width-only `view_extent()` check with no lock;
+// anything the radix cannot answer (fed heap payload, no copy made,
+// `placed_copy` holder callback, overflow, `>= 1 TiB`, or a writer in flight)
+// falls through to [`BUFFERS`] unchanged.
 
 /// The lock-free mirror of [`BUFFERS`].
 static RADIX: radix::BufferRadix<Shadow> = radix::BufferRadix::new();
@@ -3654,16 +3695,6 @@ thread_local! {
     static RADIX_TLS: std::cell::RefCell<radix::TlsCache<Shadow>> =
         const { std::cell::RefCell::new(radix::TlsCache::new()) };
 }
-
-/// The writer side of [`RADIX`]: its slot allocators and each entry's
-/// handle. Locked only inside [`buffers_mut`] (under `BUFFERS.write()`).
-struct RadixMirror {
-    writer: radix::RadixWriter,
-    handles: BTreeMap<(u64, usize), radix::RadixHandle>,
-}
-
-static RADIX_MIRROR: Mutex<RadixMirror> =
-    Mutex::new(RadixMirror { writer: radix::RadixWriter::new(), handles: BTreeMap::new() });
 
 fn shadow_radix_from(value: Option<&str>) -> bool {
     !matches!(
@@ -3688,12 +3719,11 @@ fn shadow_radix_enabled() -> bool {
 #[cfg(feature = "diagnostics")]
 pub(crate) static SHADOW_RADIX_HITS: AtomicU64 = AtomicU64::new(0);
 
-/// The table opened for a change ([`buffers_mut`]): the map, with [`RADIX`]
-/// odd until it is let go.
+/// The table opened for a change ([`buffers_mut`]): the map and embedded
+/// radix writer, with [`RADIX`] odd until it is let go.
 struct BuffersMut {
-    map: std::mem::ManuallyDrop<std::sync::RwLockWriteGuard<'static, Buffers>>,
-    mirror: std::mem::ManuallyDrop<std::sync::MutexGuard<'static, RadixMirror>>,
-    /// The radix's counts on copies it let go: dropped with both locks let go.
+    table: std::mem::ManuallyDrop<std::sync::RwLockWriteGuard<'static, BufferTable>>,
+    /// The radix's counts on copies it let go: dropped after `BUFFERS.write()`.
     dropped: Vec<Arc<Shadow>>,
 }
 
@@ -3702,14 +3732,14 @@ impl std::ops::Deref for BuffersMut {
 
     #[inline]
     fn deref(&self) -> &Buffers {
-        &self.map
+        &self.table.map
     }
 }
 
 impl std::ops::DerefMut for BuffersMut {
     #[inline]
     fn deref_mut(&mut self) -> &mut Buffers {
-        &mut self.map
+        &mut self.table.map
     }
 }
 
@@ -3720,28 +3750,46 @@ impl BuffersMut {
         entry.object.is_none() && entry.shadow.as_ref().is_some_and(|s| s.fed)
     }
 
-    /// `key` was inserted, replaced or removed: [`RADIX`] follows the map.
-    fn radix_reindex(&mut self, key: (u64, usize)) {
+    /// Removes a detached [`radix::RadixHandle`] from [`RADIX`], deferring any
+    /// retired `Arc<Shadow>` drop until after `BUFFERS.write()` is released.
+    fn remove_radix_handle(&mut self, handle: Option<radix::RadixHandle>) {
         if !shadow_radix_enabled() {
             return;
         }
-        let Self { map, mirror, dropped } = self;
-        let mirror: &mut RadixMirror = mirror;
-        if let Some(handle) = mirror.handles.remove(&key) {
-            dropped.extend(mirror.writer.remove(&RADIX, handle));
+        if let Some(handle) = handle {
+            self.dropped.extend(self.table.writer.remove(&RADIX, handle));
         }
-        if let Some(entry) = map.get(&key) {
-            let handle = mirror.writer.insert(
-                &RADIX,
-                key.0,
-                entry.end,
-                key.1,
-                entry.object.is_some(),
-                entry.shadow.clone(),
-                Self::fed_kept(entry),
-            );
-            mirror.handles.insert(key, handle);
+    }
+
+    /// Removes `key` from the table and detaches its entry from [`RADIX`].
+    fn remove_with_radix(&mut self, key: &(u64, usize)) -> Option<Entry> {
+        let mut entry = self.table.map.remove(key)?;
+        self.remove_radix_handle(entry.radix.take());
+        Some(entry)
+    }
+
+    /// `key` was inserted or replaced: [`RADIX`] follows the map entry.
+    fn radix_index(&mut self, key: (u64, usize)) {
+        if !shadow_radix_enabled() {
+            return;
         }
+        let table: &mut BufferTable = &mut self.table;
+        let Some(entry) = table.map.get_mut(&key) else {
+            return;
+        };
+        if let Some(old) = entry.radix.take() {
+            self.dropped.extend(table.writer.remove(&RADIX, old));
+        }
+        let handle = table.writer.insert(
+            &RADIX,
+            key.0,
+            entry.end,
+            key.1,
+            entry.object.is_some(),
+            entry.shadow.clone(),
+            Self::fed_kept(entry),
+        );
+        entry.radix = Some(handle);
     }
 
     /// `key`'s copy was made, replaced or let go: [`RADIX`] follows it.
@@ -3749,17 +3797,18 @@ impl BuffersMut {
         if !shadow_radix_enabled() {
             return;
         }
-        let Self { map, mirror, dropped } = self;
-        let mirror: &mut RadixMirror = mirror;
-        let (Some(entry), Some(handle)) = (map.get(&key), mirror.handles.get_mut(&key)) else {
-            // Not mirrored yet (or gone): mirror it as it is.
-            self.radix_reindex(key);
+        let table: &mut BufferTable = &mut self.table;
+        let Some(entry) = table.map.get_mut(&key) else {
             return;
         };
         let fed_kept = Self::fed_kept(entry);
-        dropped.extend(match &entry.shadow {
-            Some(copy) => mirror.writer.set_shadow(&RADIX, handle, copy.clone(), fed_kept),
-            None => mirror.writer.clear_shadow(&RADIX, handle),
+        let Some(handle) = entry.radix.as_mut() else {
+            self.radix_index(key);
+            return;
+        };
+        self.dropped.extend(match &entry.shadow {
+            Some(copy) => table.writer.set_shadow(&RADIX, handle, copy.clone(), fed_kept),
+            None => table.writer.clear_shadow(&RADIX, handle),
         });
     }
 }
@@ -3772,10 +3821,9 @@ impl Drop for BuffersMut {
             RADIX.mark_poisoned();
         }
         RADIX.end_write();
-        // SAFETY: dropped once, here; neither is used again.
+        // SAFETY: dropped once, here; never used again.
         unsafe {
-            std::mem::ManuallyDrop::drop(&mut self.mirror);
-            std::mem::ManuallyDrop::drop(&mut self.map);
+            std::mem::ManuallyDrop::drop(&mut self.table);
         }
         drop(std::mem::take(&mut self.dropped));
     }
@@ -4006,8 +4054,7 @@ fn insert(resource: usize, start: u64, len: u64, class: Registered) {
                 .map(|(k, _)| *k)
                 .collect();
             for key in over {
-                let gone = map.remove(&key);
-                map.radix_reindex(key);
+                let gone = map.remove_with_radix(&key);
                 if let Some(entry) = &gone {
                     crate::descriptor::stage::changed(key.0, entry.end);
                 }
@@ -4023,14 +4070,15 @@ fn insert(resource: usize, start: u64, len: u64, class: Registered) {
             Registered::Taken(data) => (true, data, None),
             Registered::Uploaded(object) => (false, false, Some(object)),
         };
-        insert_entry(
+        let old_radix = insert_entry(
             &mut map,
             (start, resource),
-            Entry { end, shadow: None, taken, upload, object },
+            Entry { end, shadow: None, taken, upload, object, radix: None },
             &mut told,
             &mut stale,
         );
-        map.radix_reindex((start, resource));
+        map.remove_radix_handle(old_radix);
+        map.radix_index((start, resource));
         // The buffer answers for its range from now on (and the one it
         // replaced no more for its own). Told under the lock, as every
         // other change is: no find sees the new map with the old count.
@@ -4065,8 +4113,7 @@ pub(crate) fn let_go_object(object: &Arc<crate::bufobj::Object>) {
             .collect();
         let mut gone = Vec::new();
         for k in keys {
-            let Some(e) = map.remove(&k) else { continue };
-            map.radix_reindex(k);
+            let Some(e) = map.remove_with_radix(&k) else { continue };
             crate::descriptor::stage::changed(start, e.end);
             gone.extend(e.shadow);
         }
@@ -4162,8 +4209,7 @@ pub(crate) fn let_go_taken(start: u64) -> bool {
             map.range((start, 0)..=(start, usize::MAX)).filter(|(_, e)| e.taken).map(|(k, _)| *k).collect();
         let mut gone = Vec::new();
         for k in keys {
-            let Some(e) = map.remove(&k) else { continue };
-            map.radix_reindex(k);
+            let Some(e) = map.remove_with_radix(&k) else { continue };
             crate::descriptor::stage::changed(start, e.end);
             gone.push(e.shadow);
         }
@@ -4427,10 +4473,13 @@ fn insert_entry<S>(
     entry: Entry<S>,
     told: &mut u64,
     stale: &mut Vec<S>,
-) {
+) -> Option<radix::RadixHandle> {
     if let Some(old) = map.insert(key, entry) {
         *told = (*told).max(old.end);
         stale.extend(old.shadow);
+        old.radix
+    } else {
+        None
     }
 }
 
@@ -4439,7 +4488,7 @@ fn unregister_from<S, M>(
     resource: usize,
     start: u64,
     on_change: impl FnOnce(u64, u64),
-    after_remove: impl FnOnce(&mut M, (u64, usize)),
+    after_remove: impl FnOnce(&mut M, Option<radix::RadixHandle>),
     retire: impl FnOnce(S),
 ) where
     M: std::ops::DerefMut<Target = BTreeMap<(u64, usize), Entry<S>>>,
@@ -4448,8 +4497,9 @@ fn unregister_from<S, M>(
         let mut map = lock();
         // Another buffer or a window answers for its range from now on (told
         // under the lock).
-        let gone = map.remove(&(start, resource));
-        after_remove(&mut map, (start, resource));
+        let mut gone = map.remove(&(start, resource));
+        let handle = gone.as_mut().and_then(|e| e.radix.take());
+        after_remove(&mut map, handle);
         gone.and_then(|entry| {
             on_change(start, entry.end);
             entry.shadow
@@ -4468,7 +4518,7 @@ pub(crate) fn unregister(resource: usize, start: u64) {
         resource,
         start,
         crate::descriptor::stage::changed,
-        BuffersMut::radix_reindex,
+        BuffersMut::remove_radix_handle,
         crate::host::retire,
     );
 }
@@ -4476,6 +4526,14 @@ pub(crate) fn unregister(resource: usize, start: u64) {
 /// Whether `buffer` is the copy of a title buffer that holds `address`. Makes
 /// none.
 pub(crate) fn copies(address: u64, buffer: &ID3D12Resource) -> bool {
+    if shadow_radix_enabled() {
+        let epoch = RADIX.epoch();
+        if let Some(found) = RADIX_TLS.with_borrow_mut(|tls| {
+            RADIX.any_copy_at_with_tls(tls, epoch, address, |s| s.buffer == *buffer)
+        }) {
+            return found;
+        }
+    }
     buffers()
         .range(..=(address, usize::MAX))
         .rev()
@@ -4705,6 +4763,60 @@ fn holding(map: &Buffers, address: u64, end: u64) -> Option<(u64, usize)> {
     map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end).map(|(k, _)| *k)
 }
 
+/// [`holding`] on the global [`BUFFERS`] table (caller MUST hold `BUFFERS`
+/// read or write lock): resolves via [`RADIX::holding_locked`] with exact key
+/// revalidation, falling back to [`holding`] on `Err(())` (`>= 1 TiB`,
+/// overflow, or radix disabled).
+fn holding_locked_table(map: &Buffers, address: u64, end: u64) -> Option<(u64, usize)> {
+    if shadow_radix_enabled() {
+        if let Ok(holder) = RADIX.holding_locked(address, end) {
+            return match holder {
+                Some(h)
+                    if map
+                        .get(&h.key)
+                        .is_some_and(|e| h.key.0 <= address && e.end >= end) =>
+                {
+                    Some(h.key)
+                }
+                Some(_) => holding(map, address, end),
+                None => None,
+            };
+        }
+    }
+    holding(map, address, end)
+}
+
+/// [`holding_span`] on the global [`BUFFERS`] table (caller MUST hold
+/// `BUFFERS` read or write lock): uses [`RADIX::holding_locked`] for the
+/// holder key and sound lower bound (`min_from`), computes the exact upper
+/// reuse boundary (`until`) from `map`, and falls back to [`holding_span`]
+/// on `Err(())` or key revalidation failure.
+fn holding_span_locked_table(map: &Buffers, address: u64, end: u64) -> Option<((u64, usize), u64, u64)> {
+    if shadow_radix_enabled() {
+        if let Ok(holder) = RADIX.holding_locked(address, end) {
+            return match holder {
+                Some(h)
+                    if map
+                        .get(&h.key)
+                        .is_some_and(|e| h.key.0 <= address && e.end >= end) =>
+                {
+                    let until = map
+                        .range((
+                            std::ops::Bound::Excluded((address, usize::MAX)),
+                            std::ops::Bound::Unbounded,
+                        ))
+                        .next()
+                        .map_or(u64::MAX, |(k, _)| k.0);
+                    Some((h.key, h.min_from, until))
+                }
+                Some(_) => holding_span(map, address, end),
+                None => None,
+            };
+        }
+    }
+    holding_span(map, address, end)
+}
+
 /// The outermost registered title buffer of the graphics heap that holds
 /// the buffer `key`, as `[start, end)`: the heap's own title buffer (the
 /// title's resource over its transient pool, frame heaps and pools), inside
@@ -4802,7 +4914,7 @@ fn placed_range(
 /// longest buffer at `base` rounded up to 16 B and the view's elements end
 /// inside that buffer, the view is that buffer's.
 pub(crate) fn view_extent(base: u64, width: u64, read_end: u64) -> u64 {
-    view_extent_with(base, width, read_end, |_| {})
+    view_extent_with(base, width, read_end, true, |_| {})
 }
 
 /// Also return an already-resolved copy for the heap pass or descriptor
@@ -4811,7 +4923,7 @@ pub(crate) fn view_extent(base: u64, width: u64, read_end: u64) -> u64 {
 /// changing class.
 pub(crate) fn placed_copy(base: u64, width: u64, read_end: u64) -> (u64, Option<Arc<Shadow>>) {
     let mut ready = None;
-    let width = view_extent_with(base, width, read_end, |entry| {
+    let width = view_extent_with(base, width, read_end, false, |entry| {
         if let Some(shadow) = &entry.shadow
             && !shadow.fed
             && !crate::pieces::meets_reservation(base, entry.end)
@@ -4831,7 +4943,13 @@ pub(crate) fn placed_copy(base: u64, width: u64, read_end: u64) -> (u64, Option<
     (width, ready)
 }
 
-fn view_extent_with(base: u64, width: u64, read_end: u64, use_holder: impl FnOnce(&Entry)) -> u64 {
+fn view_extent_with(
+    base: u64,
+    width: u64,
+    read_end: u64,
+    width_only: bool,
+    use_holder: impl FnOnce(&Entry),
+) -> u64 {
     if width == 0 || !width.is_multiple_of(16) {
         return width;
     }
@@ -4839,6 +4957,20 @@ fn view_extent_with(base: u64, width: u64, read_end: u64, use_holder: impl FnOnc
     // (A kept answer: a registered buffer holds it.)
     if kept(base, end, |_| ()).is_some() {
         return width;
+    }
+    // Lock-free radix membership check:
+    // - `Held` short-circuits ONLY width-only queries (`view_extent`);
+    //   `placed_copy` (`width_only == false`) requires the actual holder
+    //   `&Entry` via `use_holder` and therefore must not skip `BUFFERS`.
+    // - `EmptyGranule` proves no non-empty buffer holds `[base, end)` or
+    //   starts at `base`, so both paths return `width` with no holder.
+    if shadow_radix_enabled() {
+        let epoch = RADIX.epoch();
+        match RADIX_TLS.with_borrow_mut(|tls| RADIX.check_held_with_tls(tls, epoch, base, end)) {
+            radix::FastViewExtent::Held if width_only => return width,
+            radix::FastViewExtent::EmptyGranule => return width,
+            _ => {}
+        }
     }
     let map = buffers();
     let registration = view_registration(&map, base, end);
@@ -5112,7 +5244,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
         // to make is decided there.
         let (key, seen, plan) = {
             let map = buffers();
-            let Some((key, from, until)) = holding_span(&map, address, end) else {
+            let Some((key, from, until)) = holding_span_locked_table(&map, address, end) else {
                 return missed(map, address, end, len);
             };
             let entry = &map[&key];
@@ -5177,7 +5309,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
         // Stored under the write lock, the entry found again.
         loop {
             let mut map = buffers_mut();
-            let entry = match holding(&map, address, end) {
+            let entry = match holding_locked_table(&map, address, end) {
                 Some(k) if k == key => map.get_mut(&key).filter(|e| seen.holds(e)),
                 _ => None,
             };
@@ -6008,7 +6140,7 @@ mod retire_tests {
     }
 
     fn test_entry(end: u64, shadow: Option<TrackDrop>) -> Entry<TrackDrop> {
-        Entry { end, shadow, taken: false, upload: false, object: None }
+        Entry { end, shadow, taken: false, upload: false, object: None, radix: None }
     }
 
     #[test]
@@ -6080,7 +6212,7 @@ mod retire_tests {
 
     #[test]
     fn placed_lookup_only_reuses_the_holder_the_clipped_range_would_find() {
-        let entry = |end| Entry { end, shadow: None, taken: false, upload: false, object: None };
+        let entry = |end| Entry { end, shadow: None, taken: false, upload: false, object: None, radix: None };
         let mut map = Buffers::new();
         let base = 4096;
         // A 252-byte allocation underneath a 256-byte descriptor.
@@ -6124,8 +6256,12 @@ mod retire_tests {
 mod shadow_radix_tests {
     use super::*;
 
+    /// Serializes tests that assert on global `RADIX` overflow / non-overflow state.
+    static RADIX_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn register_and_unregister_are_mirrored_in_the_radix() {
+        let _guard = RADIX_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         assert!(shadow_radix_enabled());
         // High in the 1 TiB aperture: no other test registers there.
         let start = 0x7A_0000_0000u64 + 0x3000;
@@ -6170,15 +6306,192 @@ mod shadow_radix_tests {
     /// lock); the table's own walk where the radix cannot answer.
     fn holder_of(address: u64, end: u64) -> Option<(u64, usize)> {
         let map = buffers();
-        match RADIX.holding_locked(address, end) {
-            Ok(holder) => holder.map(|h| h.key),
-            Err(()) => holding(&map, address, end),
-        }
+        holding_locked_table(&map, address, end)
     }
 
     fn mirror_has(start: u64, resource: usize) -> bool {
-        let _map = buffers();
-        RADIX_MIRROR.lock().unwrap_or_else(|e| e.into_inner()).handles.contains_key(&(start, resource))
+        buffers().get(&(start, resource)).is_some_and(|e| e.radix.is_some())
+    }
+
+    #[test]
+    fn view_extent_and_placed_copy_respect_holder_callback_and_padding() {
+        let _guard = RADIX_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(shadow_radix_enabled());
+        // Distinct high-aperture slice unused by other tests.
+        let base = 0x7B_0000_0000u64;
+        let resource = 0x5A_D1C6;
+        // Register a 252-byte buffer (16-byte padded width = 256).
+        insert(resource, base, 252, Registered::Mirrored);
+        // Padded width-only query clips to 252 when read_end <= base + 252.
+        assert_eq!(view_extent(base, 256, base + 248), 252);
+        // Read past registered end keeps full 256.
+        assert_eq!(view_extent(base, 256, base + 256), 256);
+
+        // Register a larger 512-byte buffer that holds [base + 0x1000, base + 0x1100).
+        let held_base = base + 0x1000;
+        let held_res = 0x5A_D1C7;
+        insert(held_res, held_base, 512, Registered::Mirrored);
+        // Width-only query hits FastViewExtent::Held and returns 256.
+        assert_eq!(view_extent(held_base, 256, held_base + 256), 256);
+        // `view_extent_with(..., false, cb)` MUST invoke `cb` even when `Held`!
+        let mut called_end = None;
+        let got = view_extent_with(held_base, 256, held_base + 256, false, |entry| {
+            called_end = Some(entry.end);
+        });
+        assert_eq!(got, 256);
+        assert_eq!(
+            called_end,
+            Some(held_base + 512),
+            "placed_copy callback must still run when radix reports Held"
+        );
+        // Empty granule returns width and does not invoke callback.
+        let empty_base = base + 4 * radix::GRANULE_SIZE;
+        let mut empty_called = false;
+        assert_eq!(
+            view_extent_with(empty_base, 256, empty_base + 256, false, |_| {
+                empty_called = true;
+            }),
+            256
+        );
+        assert!(!empty_called);
+
+        unregister(resource, base);
+        unregister(held_res, held_base);
+    }
+
+    #[test]
+    fn holding_span_locked_preserves_lower_and_upper_bounds_and_aperture_fallbacks() {
+        let _guard = RADIX_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(shadow_radix_enabled());
+        // Clean region well inside 1 TiB aperture.
+        let base = 0x7C_0000_0000u64;
+        let outer_len = 4 * radix::GRANULE_SIZE;
+        insert(0x7C01, base, outer_len, Registered::Mirrored);
+        // Inner buffer ending before query, and a sibling buffer after query.
+        insert(0x7C02, base + 0x200, 0x300, Registered::Mirrored); // [base+0x200, base+0x500)
+        insert(0x7C03, base + 0x2000, 0x400, Registered::Mirrored); // starts above query
+
+        let query = base + 0x1000;
+        let query_end = query + 0x100;
+        {
+            let map = buffers();
+            let (k_fast, from_fast, until_fast) =
+                holding_span_locked_table(&map, query, query_end).expect("radix span");
+            let (k_slow, from_slow, until_slow) =
+                holding_span(&map, query, query_end).expect("slow span");
+            assert_eq!(k_fast, (base, 0x7C01));
+            assert_eq!(k_fast, k_slow);
+            assert_eq!(until_fast, base + 0x2000);
+            assert_eq!(until_fast, until_slow);
+            // `from_fast` is a sound lower bound: `from_slow <= from_fast <= query`
+            // and above the passed-over inner buffer's end (`base + 0x500`).
+            assert!(from_fast >= base + 0x500);
+            assert!(from_fast >= from_slow);
+            assert!(from_fast <= query);
+            // Every address in [from_fast, until_fast) with end <= outer end
+            // resolves to the same outer holder.
+            for probe in [from_fast, query, until_fast - 1] {
+                assert_eq!(holding_locked_table(&map, probe, probe + 1), Some(k_fast));
+                assert_eq!(holding(&map, probe, probe + 1), Some(k_fast));
+            }
+            // At `until_fast`, the next buffer takes precedence!
+            assert_eq!(
+                holding_locked_table(&map, until_fast, until_fast + 0x100),
+                Some((base + 0x2000, 0x7C03))
+            );
+        }
+
+        // Straddling 1 TiB aperture boundary: start < APERTURE_END, end > APERTURE_END.
+        let straddle = radix::APERTURE_END - radix::GRANULE_SIZE;
+        insert(0x7C04, straddle, 2 * radix::GRANULE_SIZE, Registered::Mirrored);
+        {
+            let map = buffers();
+            // Below 1 TiB: answered by radix.
+            assert_eq!(
+                holding_locked_table(&map, straddle + 0x8000, radix::APERTURE_END + 0x4000),
+                Some((straddle, 0x7C04))
+            );
+            // At or above 1 TiB: radix returns Err(()), fallback finds it in BTreeMap.
+            assert!(RADIX.holding_locked(radix::APERTURE_END, radix::APERTURE_END + 64).is_err());
+            assert_eq!(
+                holding_locked_table(&map, radix::APERTURE_END, radix::APERTURE_END + 64),
+                Some((straddle, 0x7C04))
+            );
+            let (k, from, until) =
+                holding_span_locked_table(&map, radix::APERTURE_END, radix::APERTURE_END + 64)
+                    .expect("fallback span above 1 TiB");
+            assert_eq!(k, (straddle, 0x7C04));
+            assert!(from <= radix::APERTURE_END);
+            assert!(until > radix::APERTURE_END);
+        }
+
+        // Deeper than 64 inner buffers: radix finds outer buffer while `.take(64)`
+        // does not; verify exact divergence semantics explicitly.
+        let deep_base = 0x7D_0000_0000u64;
+        insert(0x7D00, deep_base, 8 * radix::GRANULE_SIZE, Registered::Mirrored);
+        for i in 0..70u64 {
+            insert(0x7D10 + i as usize, deep_base + 0x1000 + i * 0x400, 0x200, Registered::Mirrored);
+        }
+        let deep_gap = deep_base + 4 * radix::GRANULE_SIZE + 0x100;
+        {
+            let map = buffers();
+            assert_eq!(
+                holding_locked_table(&map, deep_gap, deep_gap + 0x100),
+                Some((deep_base, 0x7D00)),
+                "radix resolves outer holder behind >64 inner buffers"
+            );
+            assert_eq!(
+                holding(&map, deep_gap, deep_gap + 0x100),
+                None,
+                "legacy .take(64) scan truncates before reaching outer holder"
+            );
+            // Unbounded reverse scan agrees with radix.
+            let unbounded = map
+                .range(..=(deep_gap, usize::MAX))
+                .rev()
+                .find(|(_, e)| e.end >= deep_gap + 0x100)
+                .map(|(k, _)| *k);
+            assert_eq!(unbounded, Some((deep_base, 0x7D00)));
+        }
+
+        for i in 0..70u64 {
+            unregister(0x7D10 + i as usize, deep_base + 0x1000 + i * 0x400);
+        }
+        unregister(0x7D00, deep_base);
+        unregister(0x7C04, straddle);
+        unregister(0x7C03, base + 0x2000);
+        unregister(0x7C02, base + 0x200);
+        unregister(0x7C01, base);
+    }
+
+    #[test]
+    fn overflow_entry_forces_fallback_and_restores_radix_on_unregister() {
+        let _guard = RADIX_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(shadow_radix_enabled());
+        let base = 0x7E_0000_0000u64;
+        insert(0x7E01, base, 2 * radix::GRANULE_SIZE, Registered::Mirrored);
+        // Giant span (> 16 GiB = 262,144 granules) triggers radix overflow fallback.
+        let giant_start = 0x20_0000_0000u64;
+        let giant_len = (1u64 << 34) + 16 * radix::GRANULE_SIZE;
+        insert(0x7E02, giant_start, giant_len, Registered::Mirrored);
+        {
+            let map = buffers();
+            assert!(RADIX.holding_locked(base + 16, base + 32).is_err());
+            assert_eq!(holding_locked_table(&map, base + 16, base + 32), Some((base, 0x7E01)));
+            assert_eq!(
+                holding_locked_table(&map, giant_start + 0x1000, giant_start + 0x2000),
+                Some((giant_start, 0x7E02))
+            );
+        }
+        unregister(0x7E02, giant_start);
+        {
+            let _map = buffers();
+            assert_eq!(
+                RADIX.holding_locked(base + 16, base + 32).ok().flatten().map(|h| h.key),
+                Some((base, 0x7E01))
+            );
+        }
+        unregister(0x7E01, base);
     }
 
     /// Old and in-place gap, join, and clip lists agree on random inputs and empty ranges.
