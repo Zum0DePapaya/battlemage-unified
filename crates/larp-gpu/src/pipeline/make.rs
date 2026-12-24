@@ -1768,6 +1768,17 @@ pub(crate) fn feed_watchdog_at(at: usize) {
     feeder();
 }
 
+/// Pulses the title's watchdog heartbeat once (e.g. while a Win32 modal resize/move
+/// loop blocks the title's window thread). No-op when the heartbeat address is unknown.
+pub(crate) fn pulse_watchdog() {
+    let at = HEARTBEAT.load(Ordering::Relaxed);
+    if at != 0 {
+        // SAFETY: `at` is the aligned 8-byte heartbeat word from `larp_loader::watchdog_heartbeat`.
+        unsafe { (*(at as *const AtomicU64)).fetch_add(1, Ordering::Relaxed) };
+        FEEDS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// Whether the watchdog is fed for the whole run and not only while a title
 /// thread waits for a pipeline: with GPU-based validation on
 /// (`LARP_D3D12_GBV` with the debug layer; [`crate::host::d3d12_gbv_on`]). Validation

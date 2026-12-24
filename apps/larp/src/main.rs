@@ -5,6 +5,7 @@
 
 mod advisor;
 mod agility;
+mod alone;
 mod audit;
 mod bench;
 mod census;
@@ -423,6 +424,14 @@ fn main() -> Result<()> {
             card_budget,
             title_args,
         } => {
+            // Acquire process-lifetime single-instance OS lock only for live execution;
+            // offline commands (`warm`, `translate`, `zip-logs`, etc.) stay unblocked.
+            let _run_lock = if execute {
+                let cfg = larp_core::Config::load()?;
+                Some(alone::acquire(&cfg.data_dir)?)
+            } else {
+                None
+            };
             // The log's first lines: which larp this is and what it runs on.
             header::print(&run_options(unimplemented, strict, execute, console, stream_budget, card_budget, title_args.len()));
             // Save the real executable path, then apply the mod alias before

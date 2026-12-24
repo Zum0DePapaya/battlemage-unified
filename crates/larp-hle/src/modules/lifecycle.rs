@@ -309,6 +309,60 @@ fn detach_ime(hwnd: HWND) {
     }
 }
 
+const SIZEMOVE_TIMER_ID: usize = 0x5A17_E001;
+const SIZEMOVE_TIMER_MS: u32 = 1000;
+static SIZEMOVE_ACTIVE: LazyLock<Mutex<std::collections::HashSet<usize>>> =
+    LazyLock::new(|| Mutex::new(std::collections::HashSet::new()));
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SizeMoveAction {
+    None,
+    StartTimer,
+    Pulse,
+    StopTimer,
+}
+
+fn classify_sizemove(hwnd: usize, message: u32, wparam: WPARAM, lparam: LPARAM) -> SizeMoveAction {
+    match message {
+        wm::WM_ENTERSIZEMOVE => SizeMoveAction::StartTimer,
+        wm::WM_TIMER if wparam == SIZEMOVE_TIMER_ID => SizeMoveAction::Pulse,
+        wm::WM_EXITSIZEMOVE | wm::WM_CANCELMODE | wm::WM_KILLFOCUS | wm::WM_DESTROY | wm::WM_NCDESTROY => {
+            SizeMoveAction::StopTimer
+        }
+        wm::WM_CAPTURECHANGED if lparam as usize != hwnd => SizeMoveAction::StopTimer,
+        _ => SizeMoveAction::None,
+    }
+}
+
+fn handle_sizemove_watchdog(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> bool {
+    let key = hwnd as usize;
+    match classify_sizemove(key, message, wparam, lparam) {
+        SizeMoveAction::None => false,
+        SizeMoveAction::StartTimer => {
+            let mut active = SIZEMOVE_ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+            if active.insert(key) {
+                // SAFETY: valid window handle on its owning thread; null timer proc posts WM_TIMER.
+                unsafe { wm::SetTimer(hwnd, SIZEMOVE_TIMER_ID, SIZEMOVE_TIMER_MS, None) };
+            }
+            drop(active);
+            super::d3d12x::pulse_watchdog();
+            false
+        }
+        SizeMoveAction::Pulse => {
+            super::d3d12x::pulse_watchdog();
+            true
+        }
+        SizeMoveAction::StopTimer => {
+            let was_active = SIZEMOVE_ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+            if was_active {
+                // SAFETY: kills the scoped timer we installed on `hwnd`.
+                unsafe { wm::KillTimer(hwnd, SIZEMOVE_TIMER_ID) };
+            }
+            false
+        }
+    }
+}
+
 fn is_close_message(message: u32, wparam: WPARAM) -> bool {
     message == wm::WM_CLOSE || (message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize)
 }
@@ -322,16 +376,20 @@ extern "system" fn window_proc(
     // A user close (close button, Alt+F4, window/taskbar menu, or WM_CLOSE from another app/F10);
     // a console title never sees one, so handle both WM_CLOSE and WM_SYSCOMMAND/SC_CLOSE cleanly.
     if is_close_message(message, wparam) {
+        handle_sizemove_watchdog(hwnd, wm::WM_EXITSIZEMOVE, 0, 0);
         end_title("window closed", Box::new(|| {}));
         return 0;
     }
-    // Alt or F10 puts a window into menu mode: the system runs a modal menu
-    // loop on the thread that owns the window, which is the title's. The
-    // title then stops (no frames, no input) until a key ends the loop, and
+    // Alt, F10, or Alt+Space puts a window into menu mode: the system runs a
+    // modal menu loop on the thread that owns the window, which is the title's.
+    // The title then stops (no frames, no input) until a key ends the loop, and
     // nothing shows it, since the window has no menu bar;
     // the title aborts itself about half a minute later. A console has no window
     // menu. The mouse still opens it from the title bar.
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_KEYMENU as usize {
+        return 0;
+    }
+    if handle_sizemove_watchdog(hwnd, message, wparam, lparam) {
         return 0;
     }
     // Alt+Enter is the layer's (a console title has no such key): the
@@ -615,5 +673,22 @@ mod wndproc_tests {
         assert!(!is_close_message(wm::WM_SYSCOMMAND, wm::SC_KEYMENU as usize));
         assert!(!is_close_message(wm::WM_SYSCOMMAND, wm::SC_MINIMIZE as usize));
         assert!(!is_close_message(wm::WM_NCDESTROY, 0));
+    }
+
+    #[test]
+    fn sizemove_watchdog_starts_pulses_and_stops_on_exit_cancel_or_capture_loss() {
+        let hwnd = 0x1234usize;
+        assert_eq!(classify_sizemove(hwnd, wm::WM_ENTERSIZEMOVE, 0, 0), SizeMoveAction::StartTimer);
+        assert_eq!(classify_sizemove(hwnd, wm::WM_TIMER, SIZEMOVE_TIMER_ID, 0), SizeMoveAction::Pulse);
+        assert_eq!(classify_sizemove(hwnd, wm::WM_TIMER, 99, 0), SizeMoveAction::None);
+        assert_eq!(classify_sizemove(hwnd, wm::WM_EXITSIZEMOVE, 0, 0), SizeMoveAction::StopTimer);
+        assert_eq!(classify_sizemove(hwnd, wm::WM_CANCELMODE, 0, 0), SizeMoveAction::StopTimer);
+        assert_eq!(classify_sizemove(hwnd, wm::WM_CAPTURECHANGED, 0, 0), SizeMoveAction::StopTimer);
+        assert_eq!(
+            classify_sizemove(hwnd, wm::WM_CAPTURECHANGED, 0, hwnd as isize),
+            SizeMoveAction::None
+        );
+        assert_eq!(classify_sizemove(hwnd, wm::WM_KILLFOCUS, 0, 0), SizeMoveAction::StopTimer);
+        assert_eq!(classify_sizemove(hwnd, wm::WM_NCDESTROY, 0, 0), SizeMoveAction::StopTimer);
     }
 }

@@ -63,6 +63,11 @@ pub fn feed_watchdog_at(at: usize) {
     larp_gpu::pipeline::feed_watchdog_at(at);
 }
 
+/// Pulses the title's watchdog heartbeat once (e.g. during modal resize/move loops).
+pub(crate) fn pulse_watchdog() {
+    larp_gpu::pipeline::pulse_watchdog();
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "d3d12x",

@@ -180,6 +180,69 @@ fn next_tick(kind: u32) -> (u64, Duration, Duration) {
         interval,
     )
 }
+/// High-resolution waitable-timer sleep (thread-local handle created with
+/// `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`), falling back to `std::thread::sleep`
+/// if unavailable or for zero durations.
+#[cfg(windows)]
+fn pace_sleep(duration: Duration) {
+    if duration.is_zero() {
+        return;
+    }
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::Threading::{
+        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, INFINITE,
+        SetWaitableTimer, TIMER_ALL_ACCESS, WaitForSingleObject,
+    };
+    struct Timer(HANDLE);
+    impl Drop for Timer {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: owned waitable timer handle created on this thread.
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+    thread_local! {
+        static TIMER: Option<Timer> = {
+            // SAFETY: null security/name, high-resolution flag, full timer access.
+            let h = unsafe {
+                CreateWaitableTimerExW(
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                    TIMER_ALL_ACCESS,
+                )
+            };
+            (!h.is_null()).then_some(Timer(h))
+        };
+    }
+    let waited = TIMER.with(|t| {
+        let Some(timer) = t.as_ref() else { return false };
+        // Relative due time in negative 100 ns intervals (at least 1 tick).
+        let ticks = (duration.as_nanos() / 100).max(1).min(i64::MAX as u128) as i64;
+        let due = -ticks;
+        // SAFETY: valid timer handle and stack due time; no APC routine.
+        let ok = unsafe { SetWaitableTimer(timer.0, &due, 0, None, std::ptr::null(), 0) };
+        if ok == 0 {
+            return false;
+        }
+        unsafe { WaitForSingleObject(timer.0, INFINITE) };
+        true
+    });
+    if !waited {
+        std::thread::sleep(duration);
+    }
+}
+
+#[cfg(not(windows))]
+fn pace_sleep(duration: Duration) {
+    if !duration.is_zero() {
+        std::thread::sleep(duration);
+    }
+}
+
 /// Device method: blocks until the next tick (or the time-out); an origin
 /// wait then hands out the new frame's token. Other events keep the token
 /// the title passes. Ticks are absolute (start plus whole intervals), so
@@ -225,10 +288,10 @@ pub(crate) extern "system" fn wait(
     }
     crate::framewaits::slept(wait.min(limit).as_micros() as u64);
     let hr = if wait > limit {
-        std::thread::sleep(limit);
+        pace_sleep(limit);
         TIMEOUT
     } else {
-        std::thread::sleep(wait);
+        pace_sleep(wait);
         last(kind).fetch_max(tick, Ordering::Relaxed);
         if even {
             // The begin kept on the even schedule when on time (the sleep's few hundred

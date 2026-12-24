@@ -46,6 +46,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_R16G16B16A16_TYPELESS, DXGI_FORMAT_R32G32B32A32_FLOAT,
     DXGI_FORMAT_R32G32B32A32_TYPELESS, DXGI_SAMPLE_DESC,
 };
+use windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED;
 use windows::core::{Interface, s};
 
 use crate::ffx::{self, Header};
@@ -652,6 +653,82 @@ fn flags_of(ctx_flags: u32, has_exposure: bool, has_reactive: bool) -> u32 {
         flags |= FLAG_RESPONSIVE_PIXEL_MASK;
     }
     flags
+}
+
+/// Dedicated single owning thread for all XeSS SDK calls (`CreateContext`,
+/// `GetOptimalInputResolution`, `Init`, `SetJitterScale`, `SetVelocityScale`,
+/// `SetExposureMultiplier`, `Execute`, `DestroyContext`), ensuring strict
+/// thread affinity including fence-deferred `OwnedContext::drop` destructions.
+struct SdkWorker {
+    tx: std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>,
+}
+
+thread_local! {
+    static ON_XESS_SDK_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+impl SdkWorker {
+    fn spawn(name: &str) -> Result<Self, String> {
+        let (tx, rx) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>();
+        std::thread::Builder::new()
+            .name(name.to_owned())
+            .spawn(move || {
+                ON_XESS_SDK_THREAD.set(true);
+                while let Ok(job) = rx.recv() {
+                    job();
+                }
+            })
+            .map_err(|e| format!("failed to spawn XeSS SDK thread: {e}"))?;
+        Ok(Self { tx })
+    }
+
+    fn call<R: Send + 'static>(&self, f: impl FnOnce() -> R + Send + 'static) -> Result<R, String> {
+        if ON_XESS_SDK_THREAD.get() {
+            return Ok(f());
+        }
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+        self.tx
+            .send(Box::new(move || {
+                let _ = done_tx.send(f());
+            }))
+            .map_err(|_| "XeSS SDK thread stopped".to_owned())?;
+        done_rx
+            .recv()
+            .map_err(|_| "XeSS SDK thread exited during call".to_owned())
+    }
+
+    fn send(&self, f: impl FnOnce() + Send + 'static) {
+        if ON_XESS_SDK_THREAD.get() {
+            f();
+            return;
+        }
+        if self.tx.send(Box::new(f)).is_err() {
+            tracing::warn!("XeSS: SDK worker stopped before queued destruction ran");
+        }
+    }
+}
+
+fn sdk_worker() -> Result<&'static SdkWorker, String> {
+    static WORKER: OnceLock<Result<SdkWorker, String>> = OnceLock::new();
+    match WORKER.get_or_init(|| SdkWorker::spawn("larp-xess-sdk")) {
+        Ok(w) => Ok(w),
+        Err(e) => Err(e.clone()),
+    }
+}
+
+/// Validates XeSS SDK `GetOptimalInputResolution` min/max bounds against zero,
+/// inverted ranges, output bounds, and grid-rounding overflow.
+fn valid_quality_range(output: Size2, opt: Size2, min: Size2, max: Size2) -> bool {
+    min.x > 0
+        && min.y > 0
+        && max.x >= min.x
+        && max.y >= min.y
+        && max.x <= output.x
+        && max.y <= output.y
+        && opt.x >= min.x
+        && opt.x <= max.x
+        && opt.y >= min.y
+        && opt.y <= max.y
 }
 
 /// Picks the candidate XeSS quality preset whose `[min..=max]` range contains
@@ -1275,6 +1352,15 @@ fn raw_device_removed_reason(device: &ID3D12Device) -> windows::core::HRESULT {
     unsafe { (Interface::vtable(device).GetDeviceRemovedReason)(device.as_raw()) }
 }
 
+/// Fail-closed device-removal reason: missing host device is treated as removed.
+fn device_removed_reason_for(reason: Option<windows::core::HRESULT>) -> windows::core::HRESULT {
+    reason.unwrap_or(DXGI_ERROR_DEVICE_REMOVED)
+}
+
+fn host_device_removed_reason() -> windows::core::HRESULT {
+    device_removed_reason_for(crate::host::host().map(|h| raw_device_removed_reason(&h.device)))
+}
+
 fn classify_execute_result(
     result: i32,
     device_removed_reason: windows::core::HRESULT,
@@ -1307,29 +1393,43 @@ fn flags_compatible(runtime_flags: u32, requested_flags: u32) -> bool {
 }
 
 /// Owns a raw `xess_context_handle_t` and its COM dependencies (pipeline
-/// library + D3D12 device). Destroyed **exactly once** on drop, strictly after
-/// `crate::host::retire` confirms all referencing GPU fences have completed.
+/// library + D3D12 device). Destroyed **exactly once** on the dedicated XeSS
+/// owning thread, strictly after `crate::host::retire` confirms all referencing
+/// GPU fences have completed.
 struct OwnedContext {
     handle: XessContext,
     destroy: DestroyContextFn,
-    /// Kept alive until after `destroy(handle)` completes.
-    _pso_cache: Option<PipelineCache>,
-    _device: ID3D12Device,
+    /// Kept alive until after `destroy(handle)` completes on the owning thread.
+    pso_cache: Option<PipelineCache>,
+    device: Option<ID3D12Device>,
 }
 
-// SAFETY: only destroyed after all referencing command lists and GPU fences retire.
+// SAFETY: handle and COM dependencies are sent strictly to the owning XeSS SDK thread for drop.
 unsafe impl Send for OwnedContext {}
 
 impl Drop for OwnedContext {
     fn drop(&mut self) {
         let ctx = std::mem::replace(&mut self.handle, null_mut());
         if !ctx.is_null() {
-            // SAFETY: created by `xessD3D12CreateContext`, with all referencing GPU work retired.
-            let code = unsafe { (self.destroy)(ctx) };
-            if code != SUCCESS {
-                tracing::warn!(code, "XeSS: xessDestroyContext failed");
+            let ctx_addr = ctx as usize;
+            let destroy = self.destroy;
+            let pso_cache = self.pso_cache.take();
+            let device = self.device.take();
+            let run_destroy = move || {
+                // Keep COM dependencies alive until after `xessDestroyContext` completes.
+                let _pso_cache = pso_cache;
+                let _device = device;
+                // SAFETY: created by `xessD3D12CreateContext`, with all referencing GPU work retired.
+                let code = unsafe { destroy(ctx_addr as XessContext) };
+                if code != SUCCESS {
+                    tracing::warn!(code, "XeSS: xessDestroyContext failed");
+                }
+                DESTROYED.fetch_add(1, Relaxed);
+            };
+            match sdk_worker() {
+                Ok(worker) => worker.send(run_destroy),
+                Err(_) => run_destroy(),
             }
-            DESTROYED.fetch_add(1, Relaxed);
         }
     }
 }
@@ -1339,6 +1439,9 @@ struct RuntimeState {
     velocity_scale: Option<[f32; 2]>,
     exposure_multiplier: Option<f32>,
     had_nonzero_jitter: bool,
+    /// Set to `true` under `state` mutex on any failed `xessD3D12Execute` so no
+    /// concurrent caller holding an `Arc<Runtime>` can execute on a broken handle.
+    invalidated: bool,
     history_rules: crate::historyrules::HistoryRules,
     sanitizer: Option<SanitizeScratch>,
     contract_tracker: InputContractTracker,
@@ -1356,10 +1459,11 @@ struct Runtime {
     flags: u32,
     range: (Size2, Size2),
     quality: i32,
+    candidates: Vec<(i32, &'static str, Size2, Size2, Size2)>,
     owned: Mutex<Option<OwnedContext>>,
 }
 
-// SAFETY: XeSS context handle is accessed strictly under `state` mutex.
+// SAFETY: XeSS context handle is accessed strictly under `state` mutex and on the owning SDK thread.
 unsafe impl Send for Runtime {}
 // SAFETY: as above.
 unsafe impl Sync for Runtime {}
@@ -1375,10 +1479,17 @@ impl Drop for Runtime {
 
 impl Runtime {
     fn fits(&self, output: Size2, render: Size2, flags: u32) -> bool {
-        self.output == output
-            && flags_compatible(self.flags, flags)
-            && (self.range.0.x..=self.range.1.x).contains(&render.x)
-            && (self.range.0.y..=self.range.1.y).contains(&render.y)
+        if self.output != output
+            || !flags_compatible(self.flags, flags)
+            || !(self.range.0.x..=self.range.1.x).contains(&render.x)
+            || !(self.range.0.y..=self.range.1.y).contains(&render.y)
+        {
+            return false;
+        }
+        // Refresh tier selection on explicit scale/preset changes even when
+        // SDK `[min..=max]` ranges overlap across adjacent presets.
+        pick_closest_quality(render, &self.candidates)
+            .is_some_and(|(q, _, _, _)| q == self.quality)
     }
 }
 
@@ -1414,67 +1525,104 @@ fn once_failed(what: &str, code: i32) {
     }
 }
 
-fn make_runtime(api: &Api, output: Size2, render: Size2, flags: u32) -> Result<Arc<Runtime>, String> {
+fn make_runtime(api: &'static Api, output: Size2, render: Size2, flags: u32) -> Result<Arc<Runtime>, String> {
     let host = crate::host::host().ok_or_else(|| "no host D3D12 device".to_owned())?;
-    let mut context: XessContext = null_mut();
-    // SAFETY: live D3D12 device and valid out pointer.
-    let code = unsafe { (api.create_context)(host.device.as_raw(), &mut context) };
-    if code != SUCCESS || context.is_null() {
-        return Err(format!("xessD3D12CreateContext failed ({code})"));
-    }
-    let mut candidates = Vec::with_capacity(QUALITIES.len());
-    for (quality, name) in QUALITIES {
-        let (mut opt, mut min, mut max) = (Size2::default(), Size2::default(), Size2::default());
-        // SAFETY: live XeSS context and valid pointers.
-        let r = unsafe { (api.optimal_input)(context, &output, quality, &mut opt, &mut min, &mut max) };
-        if r == SUCCESS {
-            candidates.push((quality, name, opt, min, max));
-        }
-    }
-    let Some((quality, mode_name, range, optimal)) = pick_closest_quality(render, &candidates) else {
-        // SAFETY: context created above.
-        unsafe { (api.destroy_context)(context) };
-        return Err(format!(
-            "no XeSS quality preset accepts {}x{} -> {}x{}",
-            render.x, render.y, output.x, output.y
-        ));
-    };
-    let mut pso_cache = open_pipeline_library(&host.device);
-    let mut params = InitParams {
-        output,
-        quality,
-        flags,
-        creation_node_mask: 0,
-        visible_node_mask: 0,
-        temp_buffer_heap: null_mut(),
-        buffer_heap_offset: 0,
-        temp_texture_heap: null_mut(),
-        texture_heap_offset: 0,
-        pipeline_library: pso_cache.as_ref().map_or(null_mut(), |(c, _, _)| c.lib.as_raw()),
-    };
-    let init_started = std::time::Instant::now();
-    // SAFETY: live XeSS context and valid InitParams (and pipeline_library if non-null).
-    let mut code = unsafe { (api.init)(context, &params) };
-    if code != SUCCESS && !params.pipeline_library.is_null() {
-        tracing::warn!(code, "XeSS: xessD3D12Init failed with pipeline library; retrying without cache");
-        pso_cache = None;
-        params.pipeline_library = null_mut();
-        // SAFETY: live XeSS context and valid InitParams.
-        code = unsafe { (api.init)(context, &params) };
-    }
-    if code != SUCCESS {
-        // SAFETY: context created above.
-        unsafe { (api.destroy_context)(context) };
-        return Err(format!("xessD3D12Init failed ({code})"));
-    }
-    let init_ms = init_started.elapsed().as_millis() as u64;
+    let worker = sdk_worker()?;
+    let device = host.device.clone();
+    let jitter_scale = env_pair("LARP_XESS_JITTER");
+    let pso_cache = open_pipeline_library(&device);
+    let device_for_worker = device.clone();
+    let (ctx_addr, quality, mode_name, range, optimal, candidates, pso_cache, init_ms) =
+        worker.call(move || -> Result<_, String> {
+            let mut context: XessContext = null_mut();
+            // SAFETY: live D3D12 device and valid out pointer, executed on owning SDK thread.
+            let code = unsafe { (api.create_context)(device_for_worker.as_raw(), &mut context) };
+            if code != SUCCESS || context.is_null() {
+                return Err(format!("xessD3D12CreateContext failed ({code})"));
+            }
+            let mut candidates = Vec::with_capacity(QUALITIES.len());
+            for (quality, name) in QUALITIES {
+                let (mut opt, mut min, mut max) = (Size2::default(), Size2::default(), Size2::default());
+                // SAFETY: live XeSS context and valid pointers on owning SDK thread.
+                let r = unsafe { (api.optimal_input)(context, &output, quality, &mut opt, &mut min, &mut max) };
+                if r == SUCCESS && valid_quality_range(output, opt, min, max) {
+                    candidates.push((quality, name, opt, min, max));
+                } else if r == SUCCESS {
+                    tracing::warn!(
+                        mode = name,
+                        output = format_args!("{}x{}", output.x, output.y),
+                        opt = format_args!("{}x{}", opt.x, opt.y),
+                        min = format_args!("{}x{}", min.x, min.y),
+                        max = format_args!("{}x{}", max.x, max.y),
+                        "XeSS: ignoring invalid SDK optimal/min/max bounds"
+                    );
+                }
+            }
+            let Some((quality, mode_name, range, optimal)) = pick_closest_quality(render, &candidates) else {
+                // SAFETY: context created above on this owning thread.
+                unsafe { (api.destroy_context)(context) };
+                return Err(format!(
+                    "no XeSS quality preset accepts {}x{} -> {}x{}",
+                    render.x, render.y, output.x, output.y
+                ));
+            };
+            let mut pso_cache = pso_cache;
+            let mut params = InitParams {
+                output,
+                quality,
+                flags,
+                creation_node_mask: 0,
+                visible_node_mask: 0,
+                temp_buffer_heap: null_mut(),
+                buffer_heap_offset: 0,
+                temp_texture_heap: null_mut(),
+                texture_heap_offset: 0,
+                pipeline_library: pso_cache.as_ref().map_or(null_mut(), |(c, _, _)| c.lib.as_raw()),
+            };
+            let init_started = std::time::Instant::now();
+            // SAFETY: live XeSS context and valid InitParams (and pipeline_library if non-null).
+            let mut code = unsafe { (api.init)(context, &params) };
+            if code != SUCCESS && !params.pipeline_library.is_null() {
+                // Check GetDeviceRemovedReason BEFORE retrying Init without cache:
+                // never retry Init on a removed/hung GPU device.
+                let reason = raw_device_removed_reason(&device_for_worker);
+                if reason != S_OK {
+                    // SAFETY: context created above on this owning thread.
+                    unsafe { (api.destroy_context)(context) };
+                    return Err(format!(
+                        "xessD3D12Init failed ({code}) on a removed host GPU device ({reason})"
+                    ));
+                }
+                tracing::warn!(code, "XeSS: xessD3D12Init failed with pipeline library; retrying without cache");
+                pso_cache = None;
+                params.pipeline_library = null_mut();
+                // SAFETY: live XeSS context and valid InitParams.
+                code = unsafe { (api.init)(context, &params) };
+            }
+            if code != SUCCESS {
+                // SAFETY: context created above on this owning thread.
+                unsafe { (api.destroy_context)(context) };
+                return Err(format!("xessD3D12Init failed ({code})"));
+            }
+            let init_ms = init_started.elapsed().as_millis() as u64;
+            // SAFETY: initialized XeSS context on this owning thread.
+            unsafe { (api.set_jitter_scale)(context, jitter_scale[0], jitter_scale[1]) };
+            Ok((
+                context as usize,
+                quality,
+                mode_name,
+                range,
+                optimal,
+                candidates,
+                pso_cache,
+                init_ms,
+            ))
+        })??;
+    let context = ctx_addr as XessContext;
     let cached_pso_bytes = pso_cache.as_ref().map_or(0, |(_, _, loaded)| *loaded);
     if let Some((ref cache, Some(ref path), loaded_len)) = pso_cache {
         save_pipeline_library(&cache.lib, path, loaded_len);
     }
-    let jitter_scale = env_pair("LARP_XESS_JITTER");
-    // SAFETY: initialized XeSS context.
-    unsafe { (api.set_jitter_scale)(context, jitter_scale[0], jitter_scale[1]) };
     CREATED.fetch_add(1, Relaxed);
     tracing::info!(
         version = VERSION.get().map_or("unknown", String::as_str),
@@ -1496,6 +1644,7 @@ fn make_runtime(api: &Api, output: Size2, render: Size2, flags: u32) -> Result<A
             velocity_scale: None,
             exposure_multiplier: None,
             had_nonzero_jitter: false,
+            invalidated: false,
             history_rules: crate::historyrules::HistoryRules::default(),
             sanitizer: None,
             contract_tracker: InputContractTracker::default(),
@@ -1504,11 +1653,12 @@ fn make_runtime(api: &Api, output: Size2, render: Size2, flags: u32) -> Result<A
         flags,
         range,
         quality,
+        candidates,
         owned: Mutex::new(Some(OwnedContext {
             handle: context,
             destroy: api.destroy_context,
-            _pso_cache: pso_cache.map(|(c, _, _)| c),
-            _device: host.device.clone(),
+            pso_cache: pso_cache.map(|(c, _, _)| c),
+            device: Some(device),
         })),
     }))
 }
@@ -1689,16 +1839,14 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                             (Some(made), old)
                         }
                         Err(why) => {
-                            // Never cache refusal on a removed device: fail fast into device-loss handling.
-                            if let Some(h) = crate::host::host() {
-                                let reason = raw_device_removed_reason(&h.device);
-                                if reason != S_OK {
-                                    drop(refused);
-                                    drop(slot);
-                                    crate::host::fail(format_args!(
-                                        "XeSS context init failed ({why}) on a removed host GPU device ({reason})"
-                                    ));
-                                }
+                            // Fail closed on missing or removed host device: never cache refusal on a dead device.
+                            let reason = host_device_removed_reason();
+                            if reason != S_OK {
+                                drop(refused);
+                                drop(slot);
+                                crate::host::fail(format_args!(
+                                    "XeSS context init failed ({why}) on a missing or removed host GPU device ({reason})"
+                                ));
                             }
                             *refused = Some(asked);
                             FAILED.fetch_add(1, Relaxed);
@@ -1722,6 +1870,15 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 let sy = if title.vectors_scale[1] == 0.0 { 1.0 } else { title.vectors_scale[1] } * mv_mul[1];
                 let exp_mul = exposure_multiplier_for(runtime.flags, title.pre_exposure, pre_exposure_override());
                 let mut xess_state = runtime.state.lock().unwrap_or_else(|e| e.into_inner());
+                if xess_state.invalidated {
+                    drop(xess_state);
+                    let mut slot = ctx.runtime.lock().unwrap_or_else(|e| e.into_inner());
+                    if slot.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &runtime)) {
+                        let _ = slot.take();
+                    }
+                    SKIPPED.fetch_add(1, Relaxed);
+                    return;
+                }
                 let mut next_had_nonzero_jitter = xess_state.had_nonzero_jitter;
                 let rule_reset = xess_state
                     .history_rules
@@ -1784,25 +1941,53 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 };
                 crate::cardzones::own(list, CARD_UPSCALING);
                 let cmd_raw = list.list().as_raw();
-                // SAFETY: initialized XeSS context, open host list, live resources in required states.
-                let r = unsafe {
-                    if xess_state.velocity_scale != Some([sx, sy]) {
-                        let _ = (api.set_velocity_scale)(xess_state.context, sx, sy);
-                        xess_state.velocity_scale = Some([sx, sy]);
-                    }
-                    if let Some(set_exp) = api.set_exposure_multiplier
-                        && xess_state.exposure_multiplier != Some(exp_mul)
-                    {
-                        let _ = set_exp(xess_state.context, exp_mul);
-                        xess_state.exposure_multiplier = Some(exp_mul);
-                    }
-                    (api.execute)(xess_state.context, cmd_raw, &params)
+                let ctx_addr = xess_state.context as usize;
+                let cmd_addr = cmd_raw as usize;
+                let params_addr = (&params as *const ExecuteParams) as usize;
+                let update_vel = if xess_state.velocity_scale != Some([sx, sy]) { Some([sx, sy]) } else { None };
+                let update_exp = if api.set_exposure_multiplier.is_some()
+                    && xess_state.exposure_multiplier != Some(exp_mul)
+                {
+                    Some(exp_mul)
+                } else {
+                    None
                 };
+                // Execute strictly on the owning XeSS SDK thread; wait synchronously so
+                // `cmd_raw` and `params` remain valid for the entire call.
+                let r = match sdk_worker() {
+                    Ok(worker) => worker
+                        .call(move || {
+                            // SAFETY: initialized XeSS context, open host list, live resources in required states;
+                            // caller holds `runtime.state` mutex and waits synchronously.
+                            unsafe {
+                                let ctx_ptr = ctx_addr as XessContext;
+                                if let Some([vx, vy]) = update_vel {
+                                    let _ = (api.set_velocity_scale)(ctx_ptr, vx, vy);
+                                }
+                                if let (Some(set_exp), Some(em)) = (api.set_exposure_multiplier, update_exp) {
+                                    let _ = set_exp(ctx_ptr, em);
+                                }
+                                (api.execute)(ctx_ptr, cmd_addr as *mut c_void, params_addr as *const ExecuteParams)
+                            }
+                        })
+                        .unwrap_or(-1000),
+                    Err(_) => -1000,
+                };
+                if update_vel.is_some() {
+                    xess_state.velocity_scale = Some([sx, sy]);
+                }
+                if update_exp.is_some() {
+                    xess_state.exposure_multiplier = Some(exp_mul);
+                }
                 if let Some(ref tex) = sanitized {
                     restore_sanitize_uav(list, tex);
                 }
                 if r == SUCCESS {
                     xess_state.had_nonzero_jitter = next_had_nonzero_jitter;
+                } else {
+                    // Invalidate the failed runtime UNDER the execution mutex before releasing lock
+                    // so no concurrent caller can reuse this broken handle.
+                    xess_state.invalidated = true;
                 }
                 drop(xess_state);
                 let _ = runtime.quality;
@@ -1823,13 +2008,11 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         let Some((result, runtime, out_raw)) = exec_result else {
             let tripped = ctx.recovery.lock().unwrap_or_else(|e| e.into_inner()).is_tripped();
             if tripped && missing.is_empty() {
-                if let Some(h) = crate::host::host() {
-                    let reason = raw_device_removed_reason(&h.device);
-                    if reason != S_OK {
-                        crate::host::fail(format_args!(
-                            "XeSS copy fallback skipped on a removed host GPU device ({reason})"
-                        ));
-                    }
+                let reason = host_device_removed_reason();
+                if reason != S_OK {
+                    crate::host::fail(format_args!(
+                        "XeSS copy fallback skipped on a missing or removed host GPU device ({reason})"
+                    ));
                 }
                 if recover_output_copy(
                     list,
@@ -1853,8 +2036,9 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         state.after_foreign(list);
         if result != SUCCESS {
             // Exact `GetDeviceRemovedReason() == S_OK` gate BEFORE any recovery (`14820`):
-            // any non-S_OK HRESULT routes straight into device-loss handling.
-            let reason = crate::host::host().map_or(S_OK, |h| raw_device_removed_reason(&h.device));
+            // missing host fails closed to DXGI_ERROR_DEVICE_REMOVED; any non-S_OK HRESULT
+            // routes straight into device-loss handling.
+            let reason = host_device_removed_reason();
             let outcome = {
                 let mut breaker = ctx.recovery.lock().unwrap_or_else(|e| e.into_inner());
                 classify_execute_result(result, reason, &mut breaker)
@@ -2036,18 +2220,54 @@ mod tests {
     #[test]
     fn pick_closest_quality_selects_nearest_optimal_preset() {
         let s = |x, y| Size2 { x, y };
+        // Official XeSS 2.x 1080p scaling ratios:
+        // AA=1.0x, Ultra Quality Plus=1.3x, Ultra Quality=1.5x, Quality=1.7x,
+        // Balanced=2.0x, Performance=2.3x, Ultra Performance=3.0x.
         let candidates = [
             (QUALITY_AA, "native AA", s(1920, 1080), s(1920, 1080), s(1920, 1080)),
-            (QUALITY_QUALITY, "quality", s(1280, 720), s(960, 540), s(1920, 1080)),
-            (QUALITY_BALANCED, "balanced", s(1129, 635), s(960, 540), s(1920, 1080)),
-            (QUALITY_PERFORMANCE, "performance", s(960, 540), s(640, 360), s(1920, 1080)),
+            (QUALITY_ULTRA_QUALITY_PLUS, "ultra quality plus", s(1477, 831), s(1280, 720), s(1920, 1080)),
+            (QUALITY_ULTRA_QUALITY, "ultra quality", s(1280, 720), s(960, 540), s(1920, 1080)),
+            (QUALITY_QUALITY, "quality", s(1129, 635), s(960, 540), s(1920, 1080)),
+            (QUALITY_BALANCED, "balanced", s(960, 540), s(640, 360), s(1920, 1080)),
+            (QUALITY_PERFORMANCE, "performance", s(835, 470), s(640, 360), s(1920, 1080)),
             (QUALITY_ULTRA_PERFORMANCE, "ultra performance", s(640, 360), s(480, 270), s(1280, 720)),
         ];
         assert_eq!(pick_closest_quality(s(1920, 1080), &candidates).unwrap().0, QUALITY_AA);
-        assert_eq!(pick_closest_quality(s(1280, 720), &candidates).unwrap().0, QUALITY_QUALITY);
-        assert_eq!(pick_closest_quality(s(1120, 624), &candidates).unwrap().0, QUALITY_BALANCED);
-        assert_eq!(pick_closest_quality(s(960, 540), &candidates).unwrap().0, QUALITY_PERFORMANCE);
+        assert_eq!(pick_closest_quality(s(1477, 831), &candidates).unwrap().0, QUALITY_ULTRA_QUALITY_PLUS);
+        assert_eq!(pick_closest_quality(s(1280, 720), &candidates).unwrap().0, QUALITY_ULTRA_QUALITY);
+        assert_eq!(pick_closest_quality(s(1120, 624), &candidates).unwrap().0, QUALITY_QUALITY);
+        assert_eq!(pick_closest_quality(s(960, 540), &candidates).unwrap().0, QUALITY_BALANCED);
+        assert_eq!(pick_closest_quality(s(832, 468), &candidates).unwrap().0, QUALITY_PERFORMANCE);
         assert_eq!(pick_closest_quality(s(640, 360), &candidates).unwrap().0, QUALITY_ULTRA_PERFORMANCE);
+
+        // Validate SDK min/max clamping against zero, inverted, and out-of-output bounds.
+        let out = s(1920, 1080);
+        assert!(valid_quality_range(out, s(1129, 635), s(960, 540), s(1920, 1080)));
+        assert!(!valid_quality_range(out, s(1129, 635), s(0, 540), s(1920, 1080)));
+        assert!(!valid_quality_range(out, s(1129, 635), s(1200, 540), s(1000, 1080)));
+        assert!(!valid_quality_range(out, s(1129, 635), s(960, 540), s(1928, 1080)));
+        assert!(!valid_quality_range(out, s(800, 450), s(960, 540), s(1920, 1080)));
+    }
+
+    #[test]
+    fn sdk_worker_enforces_single_owning_thread_and_missing_host_fails_closed() {
+        let worker = SdkWorker::spawn("test-xess-owner").unwrap();
+        let init_tid = worker.call(|| std::thread::current().id()).unwrap();
+        let exec_tid = worker.call(|| std::thread::current().id()).unwrap();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            worker.send(move || {
+                let _ = tx.send(std::thread::current().id());
+            });
+        })
+        .join()
+        .unwrap();
+        let destroy_tid = rx.recv().unwrap();
+        assert_eq!(init_tid, exec_tid);
+        assert_eq!(init_tid, destroy_tid);
+
+        assert_eq!(device_removed_reason_for(None), DXGI_ERROR_DEVICE_REMOVED);
+        assert_eq!(device_removed_reason_for(Some(S_OK)), S_OK);
     }
 
     #[test]

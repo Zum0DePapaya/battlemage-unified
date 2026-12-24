@@ -63,6 +63,47 @@ pub const QUOTA_EXCEEDED: HRESULT = 0x8083_0006_u32 as i32;
 pub const BUFFER_TOO_SMALL: HRESULT = 0x8083_0007_u32 as i32;
 pub const BLOB_NOT_FOUND: HRESULT = 0x8083_0008_u32 as i32;
 
+/// Internal classification for Win32 `ERROR_ACCESS_DENIED` (5) and
+/// `ERROR_SHARING_VIOLATION` (32): never returned across the public ABI;
+/// always mapped to [`NO_ACCESS`] via [`public_hr`].
+const OUT_OF_REACH: HRESULT = 0x8083_7FFF_u32 as i32;
+const _: () = {
+    assert!(OUT_OF_REACH != INVALID_CONTAINER_NAME);
+    assert!(OUT_OF_REACH != NO_ACCESS);
+    assert!(OUT_OF_REACH != OUT_OF_LOCAL_STORAGE);
+    assert!(OUT_OF_REACH != UPDATE_TOO_BIG);
+    assert!(OUT_OF_REACH != QUOTA_EXCEEDED);
+    assert!(OUT_OF_REACH != BUFFER_TOO_SMALL);
+    assert!(OUT_OF_REACH != BLOB_NOT_FOUND);
+    assert!(OUT_OF_REACH != S_OK);
+};
+const WIN32_ERROR_ACCESS_DENIED: i32 = 5;
+const WIN32_ERROR_SHARING_VIOLATION: i32 = 32;
+
+fn is_out_of_reach_io(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::PermissionDenied
+        || matches!(
+            e.raw_os_error(),
+            Some(WIN32_ERROR_ACCESS_DENIED | WIN32_ERROR_SHARING_VIOLATION)
+        )
+}
+
+fn classify_io_hr(e: &std::io::Error) -> HRESULT {
+    if e.kind() == std::io::ErrorKind::StorageFull {
+        OUT_OF_LOCAL_STORAGE
+    } else if is_out_of_reach_io(e) {
+        OUT_OF_REACH
+    } else {
+        NO_ACCESS
+    }
+}
+
+/// Maps internal error classifications (such as [`OUT_OF_REACH`]) to the
+/// public XGameSave ABI error code ([`NO_ACCESS`]).
+fn public_hr(hr: HRESULT) -> HRESULT {
+    if hr == OUT_OF_REACH { NO_ACCESS } else { hr }
+}
+
 /// Per user and title, as documented.
 const QUOTA: u64 = 256 << 20;
 /// What one update may write in all, as documented.
@@ -155,9 +196,17 @@ impl Version {
     }
 
     fn sizes(&self) -> Vec<(String, u64)> {
-        let size = |i| std::fs::metadata(self.blob(i)).map_or(0, |m| m.len());
-        let blobs = self.blobs.iter().enumerate();
-        blobs.map(|(i, n)| (n.clone(), size(i))).collect()
+        self.sizes_checked().unwrap_or_default()
+    }
+
+    fn sizes_checked(&self) -> Result<Vec<(String, u64)>, HRESULT> {
+        let mut out = Vec::with_capacity(self.blobs.len());
+        for (i, n) in self.blobs.iter().enumerate() {
+            let path = self.blob(i);
+            let meta = std::fs::metadata(&path).map_err(|e| classify_io_hr(&e))?;
+            out.push((n.clone(), meta.len()));
+        }
+        Ok(out)
     }
 }
 
@@ -311,9 +360,17 @@ fn commit(
 
 /// The containers under a provider's root, by exact name; containers in
 /// the old one-file-per-blob layout are converted first.
-fn containers(root: &Path) -> Vec<(String, PathBuf)> {
+/// Propagates inaccessible/sharing-violation errors instead of silently
+/// returning an empty list.
+fn containers_checked(root: &Path) -> Result<Vec<(String, PathBuf)>, HRESULT> {
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(classify_io_hr(&e)),
+    };
     let mut out = Vec::new();
-    for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
+    for entry in entries {
+        let entry = entry.map_err(|e| classify_io_hr(&e))?;
         let path = entry.path();
         let file = entry.file_name().to_string_lossy().into_owned();
         if !path.is_dir() {
@@ -322,56 +379,83 @@ fn containers(root: &Path) -> Vec<(String, PathBuf)> {
         if file.ends_with(".gone") {
             let _ = std::fs::remove_dir_all(&path);
         } else if file.contains('~') {
-            if let Ok(Some(v)) = current(&path) {
-                out.push((v.name, path));
+            match current(&path) {
+                Ok(Some(v)) => out.push((v.name, path)),
+                Ok(None) => {}
+                Err(e) if is_out_of_reach_io(&e) => return Err(OUT_OF_REACH),
+                Err(_) => {}
             }
-        } else if let Some(name) = decode(&file)
-            && let Some(dir) = migrate(root, &name, &path)
-        {
-            out.push((name, dir));
+        } else if let Some(name) = decode(&file) {
+            match migrate_checked(root, &name, &path) {
+                Ok(Some(dir)) => out.push((name, dir)),
+                Ok(None) => {}
+                Err(hr) => return Err(hr),
+            }
         }
     }
     out.sort();
     out.dedup();
-    out
+    Ok(out)
+}
+
+#[cfg(test)]
+fn containers(root: &Path) -> Vec<(String, PathBuf)> {
+    containers_checked(root).unwrap_or_default()
+}
+
+/// Checks that every blob inside a legacy directory can be opened for reading
+/// before allowing post-commit cleanup to delete the legacy directory.
+fn ensure_legacy_dir_accessible(old: &Path) -> Result<(), HRESULT> {
+    for entry in std::fs::read_dir(old).map_err(|e| classify_io_hr(&e))? {
+        let entry = entry.map_err(|e| classify_io_hr(&e))?;
+        if entry.file_type().map_err(|e| classify_io_hr(&e))?.is_dir() {
+            continue;
+        }
+        let path = entry.path();
+        let _ = std::fs::File::open(&path).map_err(|e| classify_io_hr(&e))?;
+    }
+    Ok(())
 }
 
 /// Moves a container of the old layout (blob files named by encoded name,
 /// a `.display` file) into a committed version, then removes it.
-fn migrate(root: &Path, name: &str, old: &Path) -> Option<PathBuf> {
+/// Refuses replacement and refuses deleting `old` while any blob is locked
+/// or inaccessible ([`OUT_OF_REACH`]).
+fn migrate_checked(root: &Path, name: &str, old: &Path) -> Result<Option<PathBuf>, HRESULT> {
     let dir = container_dir(root, name);
-    let done = current_named(&dir, name).ok()?.is_some(); // a crash after the commit
+    let done = current_named(&dir, name)
+        .map_err(|e| classify_io_hr(&e))?
+        .is_some(); // a crash after the commit
     if !done {
         // Every blob is read or nothing is moved: a blob left out here would
         // be deleted with the old folder below, now or at a later open. What
         // cannot be read now (another program holds it) stays where it is.
-        let refused = |what: &Path, e: std::io::Error| -> Option<PathBuf> {
+        let refused = |what: &Path, e: std::io::Error| -> HRESULT {
+            let hr = classify_io_hr(&e);
             tracing::warn!(
                 container = name,
                 file = %what.display(),
+                out_of_reach = hr == OUT_OF_REACH,
                 %e,
                 "game save: not moved to the versioned layout yet"
             );
-            None
+            hr
         };
         let display = match std::fs::read_to_string(old.join(".display")) {
             Ok(display) => display,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(e) => return refused(&old.join(".display"), e),
+            Err(e) => return Err(refused(&old.join(".display"), e)),
         };
         let mut blobs: Vec<(String, Vec<u8>)> = Vec::new();
-        for entry in std::fs::read_dir(old).ok()? {
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(e) => return refused(old, e),
-            };
+        for entry in std::fs::read_dir(old).map_err(|e| refused(old, e))? {
+            let entry = entry.map_err(|e| refused(old, e))?;
             let Some(blob) = entry.file_name().to_str().and_then(decode) else { continue };
-            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            if entry.file_type().map_err(|e| refused(&entry.path(), e))?.is_dir() {
                 continue;
             }
             match std::fs::read(entry.path()) {
                 Ok(data) => blobs.push((blob, data)),
-                Err(e) => return refused(&entry.path(), e),
+                Err(e) => return Err(refused(&entry.path(), e)),
             }
         }
         blobs.sort();
@@ -379,15 +463,25 @@ fn migrate(root: &Path, name: &str, old: &Path) -> Option<PathBuf> {
             .iter()
             .map(|(n, d)| (n.as_str(), Source::Data(d)))
             .collect();
-        commit(&dir, 1, name, &display, &sources).ok()?;
+        commit(&dir, 1, name, &display, &sources).map_err(|e| classify_io_hr(&e))?;
+    } else {
+        // Even after commit recovery, refuse deleting the legacy directory while
+        // any blob remains locked or inaccessible.
+        ensure_legacy_dir_accessible(old)?;
     }
-    std::fs::remove_dir_all(old).ok()?;
+    std::fs::remove_dir_all(old).map_err(|e| classify_io_hr(&e))?;
     tracing::debug!(container = name, "game save: moved to the versioned layout");
-    Some(dir)
+    Ok(Some(dir))
+}
+
+#[cfg(test)]
+fn migrate(root: &Path, name: &str, old: &Path) -> Option<PathBuf> {
+    migrate_checked(root, name, old).ok().flatten()
 }
 
 fn used_bytes(root: &Path) -> u64 {
-    containers(root)
+    containers_checked(root)
+        .unwrap_or_default()
         .iter()
         .filter_map(|(name, dir)| current_named(dir, name).ok().flatten())
         .map(|v| v.sizes().iter().map(|(_, size)| size).sum::<u64>())
@@ -436,7 +530,13 @@ impl Provider {
             .join(file_name(config));
         std::fs::create_dir_all(&root).map_err(|_| NO_ACCESS)?;
         let _saves = saves_lock();
-        containers(&root); // converts old containers now
+        if let Err(hr) = containers_checked(&root) {
+            if hr == OUT_OF_REACH {
+                tracing::warn!(root = %root.display(), "game save: inaccessible container(s) detected during provider open");
+            } else {
+                return Err(public_hr(hr));
+            }
+        }
         Ok(Provider { root })
     }
 
@@ -493,11 +593,7 @@ fn save_status(op: &str, container: &str, hr: HRESULT, cause: impl std::fmt::Dis
 }
 
 fn io_error(op: &str, name: &str, dir: &Path, e: &std::io::Error) -> HRESULT {
-    let hr = if e.kind() == std::io::ErrorKind::StorageFull {
-        OUT_OF_LOCAL_STORAGE
-    } else {
-        NO_ACCESS
-    };
+    let hr = public_hr(classify_io_hr(e));
     save_status(op, name, hr, format_args!("{}: {e}", dir.display()))
 }
 
@@ -775,6 +871,77 @@ fn crash_after_migration_commit_does_not_duplicate_container() {
     assert_eq!(used, 4);
 }
 
+#[cfg(test)]
+#[test]
+fn out_of_reach_classifies_win32_access_denied_and_sharing_violation() {
+    let denied = std::io::Error::from_raw_os_error(WIN32_ERROR_ACCESS_DENIED);
+    let sharing = std::io::Error::from_raw_os_error(WIN32_ERROR_SHARING_VIOLATION);
+    let not_found = std::io::Error::from(std::io::ErrorKind::NotFound);
+
+    assert!(is_out_of_reach_io(&denied));
+    assert!(is_out_of_reach_io(&sharing));
+    assert!(!is_out_of_reach_io(&not_found));
+
+    assert_eq!(classify_io_hr(&denied), OUT_OF_REACH);
+    assert_eq!(classify_io_hr(&sharing), OUT_OF_REACH);
+    assert_eq!(public_hr(OUT_OF_REACH), NO_ACCESS);
+    assert_eq!(public_hr(OUT_OF_LOCAL_STORAGE), OUT_OF_LOCAL_STORAGE);
+    assert_eq!(public_hr(BLOB_NOT_FOUND), BLOB_NOT_FOUND);
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn sharing_violation_propagates_through_migration_and_enumeration() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("larp-oor-{}-{unique}", std::process::id()));
+    let old = root.join(file_name("slot"));
+    std::fs::create_dir_all(&old).unwrap();
+    std::fs::write(old.join(file_name("a")), b"first").unwrap();
+    let locked_blob = old.join(file_name("b"));
+    std::fs::write(&locked_blob, b"second").unwrap();
+
+    // 1. Pre-commit migration refuses replacement & preserves legacy dir.
+    {
+        let _held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&locked_blob)
+            .unwrap();
+        assert_eq!(migrate_checked(&root, "slot", &old), Err(OUT_OF_REACH));
+        assert!(old.is_dir(), "legacy directory must not be deleted while locked");
+        assert_eq!(containers_checked(&root), Err(OUT_OF_REACH));
+
+        extern "system" fn never_called(_: *const ContainerInfo, _: *mut c_void) -> bool {
+            panic!("callback must not run on OUT_OF_REACH");
+        }
+        let hr = report(&root, |_| true, std::ptr::null_mut(), never_called);
+        assert_eq!(hr, NO_ACCESS, "public enumeration must map OUT_OF_REACH to NO_ACCESS");
+    }
+
+    // 2. Post-commit recovery ALSO refuses deleting legacy dir while a blob is locked.
+    let dir = container_dir(&root, "slot");
+    commit(&dir, 1, "slot", "", &[("a", Source::Data(b"first")), ("b", Source::Data(b"second"))]).unwrap();
+    {
+        let _held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&locked_blob)
+            .unwrap();
+        assert_eq!(migrate_checked(&root, "slot", &old), Err(OUT_OF_REACH));
+        assert!(old.is_dir(), "post-commit recovery must not delete legacy directory with locked blob");
+    }
+
+    // 3. Once unlocked, recovery completes and removes the legacy directory.
+    assert_eq!(migrate_checked(&root, "slot", &old), Ok(Some(dir)));
+    assert!(!old.exists());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// Deletes a container: renamed away (one step), then removed.
 fn delete(root: &Path, name: &str) -> HRESULT {
     let _saves = saves_lock();
@@ -868,24 +1035,51 @@ pub struct BlobInfo {
 
 /// Calls `callback` with the information of each container that passes
 /// `keep` until it returns false; never under our lock (it may call us).
-fn report(root: &Path, keep: impl Fn(&str) -> bool, context: *mut c_void, callback: ContainerCallback) {
+/// Propagates inaccessible/sharing-violation errors as [`NO_ACCESS`] (internal
+/// [`OUT_OF_REACH`]) instead of silently returning an empty list.
+fn report(root: &Path, keep: impl Fn(&str) -> bool, context: *mut c_void, callback: ContainerCallback) -> HRESULT {
     let infos: Vec<(CString, CString, u32, u64, i64)> = {
         let _saves = saves_lock();
-        containers(root)
-            .into_iter()
-            .filter(|(name, _)| keep(name))
-            .filter_map(|(name, dir)| current_named(&dir, &name).ok().flatten())
-            .map(|v| {
-                let modified = std::fs::metadata(v.dir.join(MANIFEST))
-                    .and_then(|m| m.modified())
+        let found = match containers_checked(root) {
+            Ok(found) => found,
+            Err(hr) => {
+                return save_status("enumerate_containers", "<root>", public_hr(hr), "inaccessible save root or container");
+            }
+        };
+        let mut out = Vec::new();
+        for (name, dir) in found.into_iter().filter(|(name, _)| keep(name)) {
+            let v = match current_named(&dir, &name) {
+                Ok(Some(v)) => v,
+                Ok(None) => continue,
+                Err(e) => return io_error("enumerate_containers", &name, &dir, &e),
+            };
+            let modified = match std::fs::metadata(v.dir.join(MANIFEST)) {
+                Ok(m) => m
+                    .modified()
                     .ok()
                     .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map_or(0, |d| d.as_secs() as i64);
-                let size = v.sizes().iter().map(|(_, s)| s).sum();
-                let count = v.blobs.len() as u32;
-                (cstring(&v.name), cstring(&v.display), count, size, modified)
-            })
-            .collect()
+                    .map_or(0, |d| d.as_secs() as i64),
+                Err(e) if is_out_of_reach_io(&e) => {
+                    return io_error("enumerate_containers", &name, &v.dir, &e);
+                }
+                Err(_) => 0,
+            };
+            let sizes = match v.sizes_checked() {
+                Ok(s) => s,
+                Err(hr) => {
+                    return save_status(
+                        "enumerate_containers",
+                        &name,
+                        public_hr(hr),
+                        format_args!("blob metadata unreadable in {}", v.dir.display()),
+                    );
+                }
+            };
+            let size = sizes.iter().map(|(_, s)| s).sum();
+            let count = v.blobs.len() as u32;
+            out.push((cstring(&v.name), cstring(&v.display), count, size, modified));
+        }
+        out
     };
     for (name, display, blob_count, total_size, last_modified) in &infos {
         let info = ContainerInfo {
@@ -900,6 +1094,7 @@ fn report(root: &Path, keep: impl Fn(&str) -> bool, context: *mut c_void, callba
             break;
         }
     }
+    S_OK
 }
 
 fn cstring(s: &str) -> CString {
@@ -999,8 +1194,7 @@ extern "system" fn container_info(
     if !valid_container(&name) {
         return INVALID_CONTAINER_NAME;
     }
-    report(&p.root, |n| n == name, context, callback);
-    S_OK
+    report(&p.root, |n| n == name, context, callback)
 }
 
 extern "system" fn enumerate_containers(
@@ -1012,8 +1206,7 @@ extern "system" fn enumerate_containers(
     let (Some(p), Some(callback)) = (get(provider), callback) else {
         return E_INVALIDARG;
     };
-    report(&p.root, |_| true, context, callback);
-    S_OK
+    report(&p.root, |_| true, context, callback)
 }
 
 /// The container exists once an update to it is submitted.
@@ -1048,8 +1241,24 @@ extern "system" fn enumerate_blobs(
     let prefix = text(prefix).unwrap_or_default();
     let blobs = {
         let _saves = saves_lock();
-        let version = current_named(&c.dir, &c.name).ok().flatten();
-        version.map(|v| v.sizes()).unwrap_or_default()
+        let version = match current_named(&c.dir, &c.name) {
+            Ok(v) => v,
+            Err(e) => return io_error("enumerate_blobs", &c.name, &c.dir, &e),
+        };
+        match version {
+            Some(v) => match v.sizes_checked() {
+                Ok(sizes) => sizes,
+                Err(hr) => {
+                    return save_status(
+                        "enumerate_blobs",
+                        &c.name,
+                        public_hr(hr),
+                        format_args!("blob metadata unreadable in {}", v.dir.display()),
+                    );
+                }
+            },
+            None => Vec::new(),
+        }
     };
     for (name, size) in blobs.into_iter().filter(|(n, _)| n.starts_with(&prefix)) {
         let name = cstring(&name);

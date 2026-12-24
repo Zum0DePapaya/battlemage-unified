@@ -1296,6 +1296,11 @@ pub fn feed_watchdog_at(at: usize) {
     make::feed_watchdog_at(at);
 }
 
+/// Pulses the title's watchdog heartbeat once (used by the scoped resize/move timer).
+pub fn pulse_watchdog() {
+    make::pulse_watchdog();
+}
+
 /// Whether the title is kept at its menu while its pipelines are made
 /// (`make::holding_input`).
 pub fn holding_input() -> bool {
