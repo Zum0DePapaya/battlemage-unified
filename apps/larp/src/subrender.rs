@@ -176,8 +176,21 @@ fn init_avx_state() -> u8 {
 static TEST_CLOBBER_SIMD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 #[cfg(test)]
+static TEST_LAST_CALLEE_RFLAGS: AtomicU64 = AtomicU64::new(u64::MAX);
+
+#[cfg(test)]
 #[inline(never)]
 fn maybe_clobber_simd_for_test() {
+    let flags: u64;
+    unsafe {
+        std::arch::asm!(
+            "pushfq",
+            "pop {0}",
+            out(reg) flags,
+            options(preserves_flags),
+        );
+    }
+    TEST_LAST_CALLEE_RFLAGS.store(flags, Ordering::SeqCst);
     if !TEST_CLOBBER_SIMD.load(Ordering::Relaxed) {
         return;
     }
@@ -345,21 +358,19 @@ macro_rules! save_all_trampoline {
     .def ", $name, "; .scl 2; .type 32; .endef
     .seh_proc ", $name, "
 ", $name, ":
-    pushfq
-    .seh_stackalloc 8
     push rbp
     .seh_pushreg rbp
-    sub rsp, 48
-    .seh_stackalloc 48
-    lea rbp, [rsp + 48]
-    .seh_setframe rbp, 48
+    mov rbp, rsp
+    .seh_setframe rbp, 0
     .seh_endprologue
-    mov [rbp - 8],  rcx
-    mov [rbp - 16], rdx
-    mov [rbp - 24], r8
-    mov [rbp - 32], r9
-    mov [rbp - 40], r10
-    mov [rbp - 48], r11
+    pushfq
+    sub rsp, 56
+    mov [rbp - 16], rcx
+    mov [rbp - 24], rdx
+    mov [rbp - 32], r8
+    mov [rbp - 40], r9
+    mov [rbp - 48], r10
+    mov [rbp - 56], r11
     sub rsp, 0x240
     and rsp, -32
     movzx eax, byte ptr [rip + {avx_state}]
@@ -423,9 +434,10 @@ macro_rules! save_all_trampoline {
     movups [rsp + 0x100], xmm14
     movups [rsp + 0x110], xmm15
 4:
-    mov rcx, [rbp + 40]
-    mov rdx, [rbp + 32]
-    mov r8,  [rbp + 24]
+    mov rcx, [rbp + 32]
+    mov rdx, [rbp + 24]
+    mov r8,  [rbp + 16]
+    cld
     call ", $callee, "
     cmp byte ptr [rsp + 0x220], 0
     je 5f
@@ -464,15 +476,16 @@ macro_rules! save_all_trampoline {
     movups xmm14, [rsp + 0x100]
     movups xmm15, [rsp + 0x110]
 6:
-    mov r11, [rbp - 48]
-    mov r10, [rbp - 40]
-    mov r9,  [rbp - 32]
-    mov r8,  [rbp - 24]
-    mov rdx, [rbp - 16]
-    mov rcx, [rbp - 8]
-    mov rsp, rbp
-    pop rbp
+    mov r11, [rbp - 56]
+    mov r10, [rbp - 48]
+    mov r9,  [rbp - 40]
+    mov r8,  [rbp - 32]
+    mov rdx, [rbp - 24]
+    mov rcx, [rbp - 16]
+    push qword ptr [rbp - 8]
     popfq
+    lea rsp, [rbp]
+    pop rbp
     ret
     .seh_endproc
 "
@@ -488,35 +501,47 @@ macro_rules! shadow_view_wrapper {
     .def ", $name, "; .scl 2; .type 32; .endef
     .seh_proc ", $name, "
 ", $name, ":
-    pushfq
-    .seh_stackalloc 8
+    push rbp
+    .seh_pushreg rbp
+    mov rbp, rsp
+    .seh_setframe rbp, 0
     .seh_endprologue
+    pushfq
     cmp eax, 80
     jae 1f
     mov rax, [rax + rdx]
     mov ", $dst, ", [rax + rcx*8]
     popfq
+    lea rsp, [rbp]
+    pop rbp
     ret
 1:
     popfq
+    lea rsp, [rbp]
+    pop rbp
     jmp ", $slow, "
     .seh_endproc
 
-    .def ", $slow, "; .scl 3; .type 32; .endef
+    .globl ", $slow, "
+    .def ", $slow, "; .scl 2; .type 32; .endef
     .seh_proc ", $slow, "
 ", $slow, ":
-    pushfq
-    .seh_stackalloc 8
-    sub rsp, 24
-    .seh_stackalloc 24
+    push rbp
+    .seh_pushreg rbp
+    mov rbp, rsp
+    .seh_setframe rbp, 0
     .seh_endprologue
+    pushfq
+    sub rsp, 24
     mov [rsp + 16], rdx
     mov [rsp + 8],  rax
     mov [rsp],      rcx
     call larp_shadow_view
     mov ", $dst, ", rax
-    add rsp, 24
+    push qword ptr [rbp - 8]
     popfq
+    lea rsp, [rbp]
+    pop rbp
     ret
     .seh_endproc
 "
@@ -532,36 +557,48 @@ macro_rules! track_wrapper {
     .def ", $name, "; .scl 2; .type 32; .endef
     .seh_proc ", $name, "
 ", $name, ":
-    pushfq
-    .seh_stackalloc 8
+    push rbp
+    .seh_pushreg rbp
+    mov rbp, rsp
+    .seh_setframe rbp, 0
     .seh_endprologue
+    pushfq
     cmp ", $slot32, ", 5
     jae 1f
     ", $fast_op, "
     popfq
+    lea rsp, [rbp]
+    pop rbp
     ret
 1:
     popfq
+    lea rsp, [rbp]
+    pop rbp
     jmp ", $slow, "
     .seh_endproc
 
-    .def ", $slow, "; .scl 3; .type 32; .endef
+    .globl ", $slow, "
+    .def ", $slow, "; .scl 2; .type 32; .endef
     .seh_proc ", $slow, "
 ", $slow, ":
-    pushfq
-    .seh_stackalloc 8
-    sub rsp, 32
-    .seh_stackalloc 32
+    push rbp
+    .seh_pushreg rbp
+    mov rbp, rsp
+    .seh_setframe rbp, 0
     .seh_endprologue
-    mov [rsp + 24], rax
+    pushfq
+    sub rsp, 40
+    mov [rbp - 16], rax
     mov [rsp + 16], ", $entry, "
     mov [rsp + 8],  ", $slot64, "
     mov qword ptr [rsp], ", $kind, "
     call larp_track_cell
     ", $slow_op, "
-    mov rax, [rsp + 24]
-    add rsp, 32
+    mov rax, [rbp - 16]
+    push qword ptr [rbp - 8]
     popfq
+    lea rsp, [rbp]
+    pop rbp
     ret
     .seh_endproc
 "
@@ -1063,6 +1100,8 @@ mod tests {
 
     /// Arithmetic status flags mask: CF (0) | PF (2) | AF (4) | ZF (6) | SF (7) | OF (11).
     const STATUS_FLAGS_MASK: u64 = 0x08D5;
+    const DF_FLAG: u64 = 0x0400;
+    const STATUS_AND_DF_MASK: u64 = STATUS_FLAGS_MASK | DF_FLAG;
 
     static TRAMPOLINE_LOCK: Mutex<()> = Mutex::new(());
 
@@ -1121,6 +1160,14 @@ mod tests {
     unsafe extern "C" {
         fn larp_track_cell();
         fn larp_shadow_view();
+        fn larp_shadow_view_r12_slow();
+        fn larp_shadow_view_r15_slow();
+        fn larp_track_load_first_slow();
+        fn larp_track_store_first_slow();
+        fn larp_track_clear_second_slow();
+        fn larp_track_load_second_slow();
+        fn larp_track_store_second_slow();
+        fn larp_track_clear_first_slow();
         fn larp_test_invoke_with_canaries(
             spec: *const CallSpec,
             in_regs: *const RegsSnapshot,
@@ -1219,12 +1266,12 @@ mod tests {
         movups xmm14, [rdx + 0x1C0]
         movups xmm15, [rdx + 0x1E0]
     3:
-        // Load desired status flags into RFLAGS
+        // Load desired status flags + DF into RFLAGS
         pushfq
         pop rax
-        and rax, -0x8D6
+        and rax, -0xCD6
         mov r9, [rdx + 0x270]
-        and r9, 0x8D5
+        and r9, 0xCD5
         or rax, r9
         push rax
         popfq
@@ -1245,8 +1292,9 @@ mod tests {
         mov rdx, [rdx + 0x218]
         // Call the trampoline or wrapper under test
         call qword ptr [rbp - 0xB0]
-        // Capture returned RFLAGS and GPRs before clobbering anything
+        // Capture returned RFLAGS (including DF) then clear DF before returning to Rust
         pushfq
+        cld
         push rdx
         mov rdx, [rbp - 0xA8]
         mov [rdx + 0x200], rax
@@ -1314,7 +1362,7 @@ mod tests {
         movups xmm13, [rbp - 0x80]
         movups xmm14, [rbp - 0x90]
         movups xmm15, [rbp - 0xA0]
-        mov rsp, rbp
+        lea rsp, [rbp]
         pop r15
         pop r14
         pop r13
@@ -1420,26 +1468,38 @@ mod tests {
             let _guard = TrampolineTestGuard::enter(init_state, true);
             let flags_pattern = STATUS_FLAGS_MASK; // CF|PF|AF|ZF|SF|OF all set
 
-            // 1. Direct `larp_track_cell`
+            // 1. Direct `larp_track_cell` (including caller DF = 1)
             let entry_key = 0x55AA_1000usize + init_state as usize;
             let expected_cell = track_cell(entry_key, 6, 1) as usize as u64;
-            let in_regs = canary_regs(flags_pattern);
-            let mut out_regs = zeroed_regs();
-            let spec = CallSpec {
-                target: larp_track_cell as *const () as usize,
-                arg1: entry_key,
-                arg2: 6,
-                arg3: 1,
-                push_args: 1,
-                use_avx: u64::from(full_ymm),
-            };
-            unsafe { larp_test_invoke_with_canaries(&spec, &in_regs, &mut out_regs) };
-            assert_eq!(out_regs.rax, expected_cell, "{mode_name} larp_track_cell: rax must return cell ptr");
-            assert_eq!(out_regs.rflags & STATUS_FLAGS_MASK, flags_pattern, "{mode_name} larp_track_cell: flags");
-            assert_non_rax_gprs_eq(&in_regs, &out_regs, mode_name);
-            assert_simd_eq(&in_regs, &out_regs, full_ymm, &format!("{mode_name} larp_track_cell"));
+            for &in_flags in &[flags_pattern, flags_pattern | DF_FLAG] {
+                TEST_LAST_CALLEE_RFLAGS.store(u64::MAX, Ordering::SeqCst);
+                let in_regs = canary_regs(in_flags);
+                let mut out_regs = zeroed_regs();
+                let spec = CallSpec {
+                    target: larp_track_cell as *const () as usize,
+                    arg1: entry_key,
+                    arg2: 6,
+                    arg3: 1,
+                    push_args: 1,
+                    use_avx: u64::from(full_ymm),
+                };
+                unsafe { larp_test_invoke_with_canaries(&spec, &in_regs, &mut out_regs) };
+                assert_eq!(out_regs.rax, expected_cell, "{mode_name} larp_track_cell: rax must return cell ptr");
+                assert_eq!(
+                    TEST_LAST_CALLEE_RFLAGS.load(Ordering::SeqCst) & DF_FLAG,
+                    0,
+                    "{mode_name} larp_track_cell: Rust callee must see DF = 0 (cld)"
+                );
+                assert_eq!(
+                    out_regs.rflags & STATUS_AND_DF_MASK,
+                    in_flags,
+                    "{mode_name} larp_track_cell: caller status flags + DF must be restored"
+                );
+                assert_non_rax_gprs_eq(&in_regs, &out_regs, mode_name);
+                assert_simd_eq(&in_regs, &out_regs, full_ymm, &format!("{mode_name} larp_track_cell"));
+            }
 
-            // 2. Direct `larp_shadow_view`
+            // 2. Direct `larp_shadow_view` (including caller DF = 1)
             let mut src_view = [0u8; 32];
             for (i, b) in src_view.iter_mut().enumerate() {
                 *b = 0xA0u8.wrapping_add(i as u8);
@@ -1449,23 +1509,35 @@ mod tests {
             let row_addr = row_storage.as_ptr() as usize;
             let expected_view = shadow_view(row_addr, 96, 2) as u64;
 
-            let in_regs = canary_regs(0x0041); // CF | ZF
-            let mut out_regs = zeroed_regs();
-            let spec = CallSpec {
-                target: larp_shadow_view as *const () as usize,
-                arg1: row_addr,
-                arg2: 96,
-                arg3: 2,
-                push_args: 1,
-                use_avx: u64::from(full_ymm),
-            };
-            unsafe { larp_test_invoke_with_canaries(&spec, &in_regs, &mut out_regs) };
-            assert_eq!(out_regs.rax, expected_view, "{mode_name} larp_shadow_view: rax must return view ptr");
-            assert_eq!(out_regs.rflags & STATUS_FLAGS_MASK, 0x0041, "{mode_name} larp_shadow_view: flags");
-            assert_non_rax_gprs_eq(&in_regs, &out_regs, mode_name);
-            assert_simd_eq(&in_regs, &out_regs, full_ymm, &format!("{mode_name} larp_shadow_view"));
-            let copied = unsafe { std::slice::from_raw_parts(out_regs.rax as *const u8, 32) };
-            assert_eq!(copied, &src_view);
+            for &in_flags in &[0x0041u64, 0x0041u64 | DF_FLAG] {
+                TEST_LAST_CALLEE_RFLAGS.store(u64::MAX, Ordering::SeqCst);
+                let in_regs = canary_regs(in_flags);
+                let mut out_regs = zeroed_regs();
+                let spec = CallSpec {
+                    target: larp_shadow_view as *const () as usize,
+                    arg1: row_addr,
+                    arg2: 96,
+                    arg3: 2,
+                    push_args: 1,
+                    use_avx: u64::from(full_ymm),
+                };
+                unsafe { larp_test_invoke_with_canaries(&spec, &in_regs, &mut out_regs) };
+                assert_eq!(out_regs.rax, expected_view, "{mode_name} larp_shadow_view: rax must return view ptr");
+                assert_eq!(
+                    TEST_LAST_CALLEE_RFLAGS.load(Ordering::SeqCst) & DF_FLAG,
+                    0,
+                    "{mode_name} larp_shadow_view: Rust callee must see DF = 0 (cld)"
+                );
+                assert_eq!(
+                    out_regs.rflags & STATUS_AND_DF_MASK,
+                    in_flags,
+                    "{mode_name} larp_shadow_view: caller status flags + DF must be restored"
+                );
+                assert_non_rax_gprs_eq(&in_regs, &out_regs, mode_name);
+                assert_simd_eq(&in_regs, &out_regs, full_ymm, &format!("{mode_name} larp_shadow_view"));
+                let copied = unsafe { std::slice::from_raw_parts(out_regs.rax as *const u8, 32) };
+                assert_eq!(copied, &src_view);
+            }
         }
     }
 
@@ -1712,9 +1784,20 @@ mod tests {
             ) -> *mut std::ffi::c_void;
         }
 
-        let symbols: &[(&str, usize)] = &[
-            ("larp_track_cell", larp_track_cell as *const () as usize),
-            ("larp_shadow_view", larp_shadow_view as *const () as usize),
+        let inner_and_slow: &[(&str, usize, usize)] = &[
+            ("larp_track_cell", larp_track_cell as *const () as usize, 64),
+            ("larp_shadow_view", larp_shadow_view as *const () as usize, 64),
+            ("larp_shadow_view_r12_slow", larp_shadow_view_r12_slow as *const () as usize, 12),
+            ("larp_shadow_view_r15_slow", larp_shadow_view_r15_slow as *const () as usize, 12),
+            ("larp_track_load_first_slow", larp_track_load_first_slow as *const () as usize, 12),
+            ("larp_track_store_first_slow", larp_track_store_first_slow as *const () as usize, 12),
+            ("larp_track_clear_second_slow", larp_track_clear_second_slow as *const () as usize, 12),
+            ("larp_track_load_second_slow", larp_track_load_second_slow as *const () as usize, 12),
+            ("larp_track_store_second_slow", larp_track_store_second_slow as *const () as usize, 12),
+            ("larp_track_clear_first_slow", larp_track_clear_first_slow as *const () as usize, 12),
+        ];
+
+        let fast_wrappers: &[(&str, usize)] = &[
             ("larp_shadow_view_r12", larp_shadow_view_r12 as *const () as usize),
             ("larp_shadow_view_r15", larp_shadow_view_r15 as *const () as usize),
             ("larp_track_load_first", larp_track_load_first as *const () as usize),
@@ -1725,7 +1808,57 @@ mod tests {
             ("larp_track_clear_first", larp_track_clear_first as *const () as usize),
         ];
 
-        for &(name, addr) in symbols {
+        let verify_unwind = |label: &str,
+                             image_base: u64,
+                             entry: *const RuntimeFunction,
+                             pc: u64,
+                             rsp: u64,
+                             rbp: u64,
+                             expected_rip: u64,
+                             expected_rbp: u64,
+                             expected_rsp: u64| {
+            let mut ctx = Win64Context::new();
+            ctx.set_u64(CTX_RIP, pc);
+            ctx.set_u64(CTX_RBP, rbp);
+            ctx.set_u64(CTX_RSP, rsp);
+
+            let mut handler_data = std::ptr::null_mut();
+            let mut establisher = 0u64;
+            unsafe {
+                RtlVirtualUnwind(
+                    0,
+                    image_base,
+                    pc,
+                    entry,
+                    &mut ctx,
+                    &mut handler_data,
+                    &mut establisher,
+                    std::ptr::null_mut(),
+                );
+            }
+            assert_eq!(ctx.get_u64(CTX_RIP), expected_rip, "{label}: RtlVirtualUnwind recovered wrong RIP");
+            assert_eq!(ctx.get_u64(CTX_RBP), expected_rbp, "{label}: RtlVirtualUnwind recovered wrong RBP");
+            assert_eq!(ctx.get_u64(CTX_RSP), expected_rsp, "{label}: RtlVirtualUnwind recovered wrong RSP");
+        };
+
+        // Strict Win64 Unwind v1 epilog pattern preceded by body `popfq`:
+        // `popfq` (9D), `lea rsp, [rbp]` (48 8D 65 00), `pop rbp` (5D), `ret` (C3).
+        const POPFQ_EPILOG_RET: [u8; 7] = [0x9D, 0x48, 0x8D, 0x65, 0x00, 0x5D, 0xC3];
+        const POPFQ_EPILOG_PREFIX: [u8; 6] = [0x9D, 0x48, 0x8D, 0x65, 0x00, 0x5D];
+
+        let mut fake_stack = [0u64; 128];
+        let caller_ret = 0x0000_7FF6_1234_5678u64;
+        let caller_rbp = 0x0000_00AA_BBCC_DDEEu64;
+        fake_stack[101] = caller_ret; // [rbp + 8] return address
+        fake_stack[100] = caller_rbp; // [rbp + 0] saved RBP
+        let frame_rbp = (&fake_stack[100] as *const u64) as u64;
+        let caller_rsp = (&fake_stack[102] as *const u64) as u64;
+        let dynamic_rsp = (frame_rbp - 64 - 0x240) & !31u64;
+
+        // Verify RtlVirtualUnwind across mid-body, pre-epilog `popfq`, and EVERY
+        // instruction offset inside the epilog for both inner trampolines and all
+        // 8 slow wrappers.
+        for &(name, addr, body_off) in inner_and_slow {
             let mut image_base = 0u64;
             let entry = unsafe { RtlLookupFunctionEntry(addr as u64, &mut image_base, std::ptr::null_mut()) };
             assert!(!entry.is_null(), "{name} missing Win64 SEH RUNTIME_FUNCTION entry");
@@ -1737,54 +1870,67 @@ mod tests {
                 rf.end_address
             );
             assert!(image_base != 0, "{name} returned zero image_base");
+
+            let begin = image_base + rf.begin_address as u64;
+            let end = image_base + rf.end_address as u64;
+            let code = unsafe { std::slice::from_raw_parts(begin as *const u8, (end - begin) as usize) };
+            assert!(
+                code.ends_with(&POPFQ_EPILOG_RET),
+                "{name} must end with `popfq; lea rsp, [rbp]; pop rbp; ret`, got {:02X?}",
+                &code[code.len().saturating_sub(12)..]
+            );
+            let epilog_start = end - 6; // `lea rsp, [rbp]`
+            let body_rsp = if body_off >= 64 { dynamic_rsp } else { frame_rbp - 32 };
+
+            // Mid-body (including past dynamic `and rsp, -32` for inner trampolines)
+            verify_unwind(&format!("{name} mid-body"), image_base, entry, begin + body_off as u64, body_rsp, frame_rbp, caller_ret, caller_rbp, caller_rsp);
+            // Body instruction immediately before epilog (`popfq`)
+            verify_unwind(&format!("{name} pre-epilog popfq"), image_base, entry, epilog_start - 1, body_rsp, frame_rbp, caller_ret, caller_rbp, caller_rsp);
+            // Epilog instruction 1: `lea rsp, [rbp]`
+            verify_unwind(&format!("{name} epilog lea rsp,[rbp]"), image_base, entry, epilog_start, body_rsp, frame_rbp, caller_ret, caller_rbp, caller_rsp);
+            // Epilog instruction 2: `pop rbp` (after `lea rsp, [rbp]`)
+            verify_unwind(&format!("{name} epilog pop rbp"), image_base, entry, epilog_start + 4, frame_rbp, frame_rbp, caller_ret, caller_rbp, caller_rsp);
+            // Epilog instruction 3: `ret` (after `pop rbp`)
+            verify_unwind(&format!("{name} epilog ret"), image_base, entry, epilog_start + 5, frame_rbp + 8, caller_rbp, caller_ret, caller_rbp, caller_rsp);
         }
 
-        // Verify RtlVirtualUnwind actually unwinds across dynamic `and rsp, -32`
-        // inside both `larp_track_cell` and `larp_shadow_view` using `.seh_setframe rbp, 48`.
-        for &(name, addr) in &[
-            ("larp_track_cell", larp_track_cell as *const () as usize),
-            ("larp_shadow_view", larp_shadow_view as *const () as usize),
-        ] {
+        // Verify all 8 fast wrappers at mid-body and EVERY instruction offset of
+        // both their `ret` epilog and their tail-call `jmp $slow` epilog.
+        for &(name, addr) in fast_wrappers {
             let mut image_base = 0u64;
-            let control_pc = (addr + 64) as u64; // past `.seh_endprologue`
-            let entry = unsafe { RtlLookupFunctionEntry(control_pc, &mut image_base, std::ptr::null_mut()) };
-            assert!(!entry.is_null(), "{name}+64 missing RUNTIME_FUNCTION");
+            let entry = unsafe { RtlLookupFunctionEntry(addr as u64, &mut image_base, std::ptr::null_mut()) };
+            assert!(!entry.is_null(), "{name} missing Win64 SEH RUNTIME_FUNCTION entry");
+            let rf = unsafe { &*entry };
+            assert!(rf.end_address > rf.begin_address && image_base != 0);
 
-            let mut fake_stack = [0u64; 128];
-            let caller_ret = 0x0000_7FF6_1234_5678u64;
-            let caller_rbp = 0x0000_00AA_BBCC_DDEEu64;
-            fake_stack[102] = caller_ret; // [rbp + 16]
-            fake_stack[101] = 0x202;      // [rbp + 8] saved RFLAGS
-            fake_stack[100] = caller_rbp; // [rbp + 0] saved RBP
-            let rbp = (&fake_stack[100] as *const u64) as u64;
-            let dynamic_rsp = (rbp - 48 - 0x240) & !31u64;
+            let begin = image_base + rf.begin_address as u64;
+            let end = image_base + rf.end_address as u64;
+            let code = unsafe { std::slice::from_raw_parts(begin as *const u8, (end - begin) as usize) };
 
-            let mut ctx = Win64Context::new();
-            ctx.set_u64(CTX_RIP, control_pc);
-            ctx.set_u64(CTX_RBP, rbp);
-            ctx.set_u64(CTX_RSP, dynamic_rsp);
-
-            let mut handler_data = std::ptr::null_mut();
-            let mut establisher = 0u64;
-            unsafe {
-                RtlVirtualUnwind(
-                    0,
-                    image_base,
-                    control_pc,
-                    entry,
-                    &mut ctx,
-                    &mut handler_data,
-                    &mut establisher,
-                    std::ptr::null_mut(),
-                );
+            let mut epilog_matches = Vec::new();
+            for i in 0..=code.len().saturating_sub(POPFQ_EPILOG_PREFIX.len() + 1) {
+                if code[i..i + POPFQ_EPILOG_PREFIX.len()] == POPFQ_EPILOG_PREFIX {
+                    let term = code[i + POPFQ_EPILOG_PREFIX.len()];
+                    if term == 0xC3 || term == 0xEB || term == 0xE9 {
+                        epilog_matches.push((i, term));
+                    }
+                }
             }
-            assert_eq!(ctx.get_u64(CTX_RIP), caller_ret, "{name}: RtlVirtualUnwind recovered wrong RIP");
-            assert_eq!(ctx.get_u64(CTX_RBP), caller_rbp, "{name}: RtlVirtualUnwind recovered wrong RBP");
             assert_eq!(
-                ctx.get_u64(CTX_RSP),
-                (&fake_stack[103] as *const u64) as u64,
-                "{name}: RtlVirtualUnwind recovered wrong RSP"
+                epilog_matches.len(),
+                2,
+                "{name} must contain both fast-ret and tail-jmp Win64 v1 epilogs, found {epilog_matches:X?}"
             );
+
+            verify_unwind(&format!("{name} mid-body"), image_base, entry, begin + 5, frame_rbp - 8, frame_rbp, caller_ret, caller_rbp, caller_rsp);
+            for (idx, term) in epilog_matches {
+                let kind = if term == 0xC3 { "ret" } else { "jmp" };
+                let epilog_start = begin + idx as u64 + 1; // `lea rsp, [rbp]`
+                verify_unwind(&format!("{name} ({kind}) pre-epilog popfq"), image_base, entry, epilog_start - 1, frame_rbp - 8, frame_rbp, caller_ret, caller_rbp, caller_rsp);
+                verify_unwind(&format!("{name} ({kind}) epilog lea rsp,[rbp]"), image_base, entry, epilog_start, frame_rbp, frame_rbp, caller_ret, caller_rbp, caller_rsp);
+                verify_unwind(&format!("{name} ({kind}) epilog pop rbp"), image_base, entry, epilog_start + 4, frame_rbp, frame_rbp, caller_ret, caller_rbp, caller_rsp);
+                verify_unwind(&format!("{name} ({kind}) epilog {kind}"), image_base, entry, epilog_start + 5, frame_rbp + 8, caller_rbp, caller_ret, caller_rbp, caller_rsp);
+            }
         }
     }
 

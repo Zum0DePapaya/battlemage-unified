@@ -1900,10 +1900,13 @@ mod seed_tests {
         let _ = std::fs::remove_dir_all(&dir);
 
         // 3. Torn-tail files reject seeding and recover cleanly via truncation in `save_to`.
+        // `write_catalog` already appends a 7-byte torn tail to both files.
         let dir = temp_dir("mmap-torn");
         write_catalog(&dir, false);
-        let clean_list_len = std::fs::metadata(dir.join(FILE)).unwrap().len();
-        let clean_shaders_len = std::fs::metadata(dir.join(SHADERS_FILE)).unwrap().len();
+        let clean_list_len = list_whole(&std::fs::read(dir.join(FILE)).unwrap());
+        let clean_shaders_len = shader_whole(&std::fs::read(dir.join(SHADERS_FILE)).unwrap());
+        assert!(clean_list_len < std::fs::metadata(dir.join(FILE)).unwrap().len());
+        assert!(clean_shaders_len < std::fs::metadata(dir.join(SHADERS_FILE)).unwrap().len());
         {
             let mut f = OpenOptions::new().append(true).open(dir.join(FILE)).unwrap();
             f.write_all(&[0xFF, 0x00, 0x00]).unwrap();

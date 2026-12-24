@@ -181,7 +181,16 @@ impl Catalog {
 
     #[cfg(windows)]
     fn map(file: &File, len: usize) -> Option<Mapped> {
-        let read_guard = CATALOG_MAP_LOCK.read().unwrap_or_else(|e| e.into_inner());
+        // Non-blocking `try_read()`: if a truncation writer is active or queued
+        // (for instance while this thread already holds another catalog's read
+        // guard in `created::read_listed`), fall back cleanly to `Self::owned`
+        // instead of deadlocking on a recursive read lock under writer-fair
+        // Windows SRWLock.
+        let read_guard = match CATALOG_MAP_LOCK.try_read() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
         // SAFETY: `file` stays open across `Mapped::new`; on error, `read_guard`
         // drops cleanly and the caller falls back to `Self::owned`.
         unsafe { Mapped::new(file, len, read_guard) }.ok()
@@ -277,8 +286,10 @@ mod tests {
     use super::*;
     use std::fs::OpenOptions;
     use std::io::Write;
-    use std::sync::{Arc, Barrier};
+    use std::sync::{Arc, Barrier, Mutex};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    static TEST_SERIAL: Mutex<()> = Mutex::new(());
 
     fn unique_temp_path(label: &str) -> std::path::PathBuf {
         static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -308,6 +319,7 @@ mod tests {
 
     #[test]
     fn valid_nonempty_catalog_maps_read_only_and_matches_buffered_fallback() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let path = unique_temp_path("valid");
         let payload: Vec<u8> = (0u8..=255).cycle().take(8192).collect();
         std::fs::write(&path, &payload).unwrap();
@@ -331,6 +343,7 @@ mod tests {
 
     #[test]
     fn torn_tail_unmaps_and_serializes_truncation_without_user_mapped_file_error() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let path = unique_temp_path("torn");
         let valid_prefix = b"VICPSOS1\x02\x00\x00\x00\x00\x00";
         let mut content = valid_prefix.to_vec();
@@ -393,5 +406,64 @@ mod tests {
         reader.join().unwrap();
         assert_eq!(std::fs::metadata(&path).unwrap().len(), valid_prefix.len() as u64);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn second_catalog_falls_back_to_owned_when_truncate_writer_is_queued() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let path1 = unique_temp_path("reentrant-1");
+        let path2 = unique_temp_path("reentrant-2");
+        let payload1: Vec<u8> = (0u8..=255).cycle().take(4096).collect();
+        let payload2: Vec<u8> = (128u8..=255).cycle().take(4096).collect();
+        std::fs::write(&path1, &payload1).unwrap();
+        std::fs::write(&path2, &payload2).unwrap();
+
+        let first = Catalog::open(&path1, |b| b.len() as u64).unwrap();
+        #[cfg(windows)]
+        assert!(first.mapped(), "first catalog should map read-only");
+
+        let writer_ready = Arc::new(Barrier::new(2));
+        let writer_acquired = Arc::new(AtomicBool::new(false));
+        let wb = Arc::clone(&writer_ready);
+        let wa = Arc::clone(&writer_acquired);
+        let writer = std::thread::spawn(move || {
+            wb.wait();
+            let _guard = lock_for_truncate();
+            wa.store(true, Ordering::Release);
+        });
+
+        writer_ready.wait();
+        // Wait until the truncation writer is queued on `CATALOG_MAP_LOCK`
+        // (under writer-fair Windows SRWLock, `try_read()` returns WouldBlock).
+        #[cfg(windows)]
+        {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while std::time::Instant::now() < deadline {
+                if matches!(CATALOG_MAP_LOCK.try_read(), Err(std::sync::TryLockError::WouldBlock)) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert!(
+                matches!(CATALOG_MAP_LOCK.try_read(), Err(std::sync::TryLockError::WouldBlock)),
+                "truncation writer must be queued on CATALOG_MAP_LOCK"
+            );
+        }
+
+        // Opening a second catalog on the same thread while holding `first`
+        // must complete immediately via owned fallback instead of deadlocking.
+        let second = Catalog::open(&path2, |b| b.len() as u64).unwrap();
+        #[cfg(windows)]
+        assert!(!second.mapped(), "second catalog must fall back to owned while writer is queued");
+        assert_eq!(second.bytes(), &payload2[..]);
+        assert!(!writer_acquired.load(Ordering::Acquire), "writer must still wait for first mapping");
+
+        drop(second);
+        drop(first);
+        writer.join().unwrap();
+        assert!(writer_acquired.load(Ordering::Acquire));
+
+        let _ = std::fs::remove_file(&path1);
+        let _ = std::fs::remove_file(&path2);
     }
 }

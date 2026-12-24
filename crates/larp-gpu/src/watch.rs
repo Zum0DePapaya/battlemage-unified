@@ -1833,10 +1833,11 @@ fn free_or_orphan(slot: &OwnSlot) {
 
 thread_local! {
     static MY_SLOT: std::cell::OnceCell<SlotOwner> = const { std::cell::OnceCell::new() };
-    /// Spilled reads currently held in `SPANS.reads` by this thread: `(id, at, end)`.
-    /// Used solely for nested blocking deadlock prevention when spilling to `SPANS`.
-    static LISTED_READS: std::cell::RefCell<Vec<(u64, usize, usize)>> =
-        const { std::cell::RefCell::new(Vec::new()) };
+    /// Number of spilled reads currently held in `SPANS.reads` by this thread.
+    /// Combined with `MY_SLOT`, tells [`title_memory_reading`] whether this
+    /// thread already holds any outer read (preventing single- and multi-thread
+    /// ABBA deadlocks against pending remappers).
+    static LISTED_READ_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 fn take_own_slot() -> Option<&'static OwnSlot> {
@@ -1867,31 +1868,16 @@ fn own_slot() -> Option<&'static OwnSlot> {
 }
 
 /// Returns true if THIS thread currently holds any active read (either in its
-/// `OwnSlot` or spilled in `LISTED_READS`) that meets `[at, end)`.
-fn thread_holds_meeting(at: usize, end: usize) -> bool {
+/// `OwnSlot` or spilled in `SPANS.reads`).
+fn thread_holds_any_read() -> bool {
     let in_own = MY_SLOT
         .try_with(|m| {
-            let Some(slot) = m.get().and_then(|o| o.0) else {
-                return false;
-            };
-            if (slot.seq.load(Ordering::Relaxed) & 1) == 0 {
-                return false;
-            }
-            let r_at = slot.at.load(Ordering::Relaxed);
-            let r_end = slot.end.load(Ordering::Relaxed);
-            r_at < r_end && meet(r_at, r_end, at, end)
+            m.get()
+                .and_then(|o| o.0)
+                .is_some_and(|slot| (slot.seq.load(Ordering::Relaxed) & 1) != 0)
         })
         .unwrap_or(false);
-    if in_own {
-        return true;
-    }
-    LISTED_READS
-        .try_with(|cell| {
-            cell.borrow()
-                .iter()
-                .any(|&(_, r_at, r_end)| r_at < r_end && meet(r_at, r_end, at, end))
-        })
-        .unwrap_or(false)
+    in_own || LISTED_READ_DEPTH.try_with(|c| c.get() > 0).unwrap_or(false)
 }
 
 /// Attempts lock-free fast-path publication of `[at, end)` into this thread's
@@ -1998,7 +1984,7 @@ impl Spans {
         self.next += 1;
         let id = self.next;
         self.reads.push((id, at, end));
-        let _ = LISTED_READS.try_with(|cell| cell.borrow_mut().push((id, at, end)));
+        let _ = LISTED_READ_DEPTH.try_with(|c| c.set(c.get() + 1));
         Span(id, false)
     }
 }
@@ -2010,13 +1996,7 @@ struct Span(u64, bool);
 impl Drop for Span {
     fn drop(&mut self) {
         if !self.1 {
-            let id = self.0;
-            let _ = LISTED_READS.try_with(|cell| {
-                let mut list = cell.borrow_mut();
-                if let Some(pos) = list.iter().rposition(|r| r.0 == id) {
-                    list.swap_remove(pos);
-                }
-            });
+            let _ = LISTED_READ_DEPTH.try_with(|c| c.set(c.get().saturating_sub(1)));
         }
         let mut s = spans();
         if self.1 {
@@ -2256,22 +2236,15 @@ pub fn title_memory_reading(at: usize, len: usize) -> Reading {
     if let Some(slot) = read_own(at, end) {
         return Reading(Held::Own(slot), std::marker::PhantomData);
     }
+    // If this thread already holds any outer read (`holds_outer`), it may be
+    // blocking a pending remapper (`!c.3`) directly or transitively (ABBA across
+    // threads). Registering nested reads directly under `SPANS` when conflicting
+    // remaps are only pending breaks all reader/pending-remapper cycles while
+    // still waiting for active remaps (`c.3 == true`, which have already drained
+    // all overlapping readers and cannot form a cycle).
+    let holds_outer = thread_holds_any_read();
     let mut s = spans();
-    while s.changes.iter().any(|c| {
-        if !meet(c.1, c.2, at, end) {
-            return false;
-        }
-        // Active remapping (`c.3 == true`) never waits on our outer read.
-        if c.3 {
-            return true;
-        }
-        // Pending remapping (`!c.3`): if it overlaps an active read already
-        // held by THIS thread, it is waiting on us; waiting on it would
-        // deadlock. Registering this nested read directly in `SPANS.reads`
-        // prevents deadlock AND protects the nested range independently even
-        // if the outer `Reading` drops first.
-        !thread_holds_meeting(c.1, c.2)
-    }) {
+    while s.changes.iter().any(|c| meet(c.1, c.2, at, end) && (c.3 || !holds_outer)) {
         s = spans_wait(s, crate::stall::Doing::ReadingWait, at);
     }
     Reading(Held::Listed(s.read(at, end)), std::marker::PhantomData)
@@ -3198,10 +3171,15 @@ mod tests {
         );
     }
 
+    // Serialize tests that assert process-wide `CHANGES_LIVE == 0` fast-path
+    // hits against tests that deliberately park remappers for tens of ms.
+    static WATCH_REMAP_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn tls_watch_slots_stress_exclusion_and_fast_path() {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, AtomicUsize};
+        let _serial = WATCH_REMAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
         let base = 0x5500_0000usize;
         let len = 0x4000usize;
@@ -3273,6 +3251,7 @@ mod tests {
         use std::sync::{Arc, Barrier};
         use std::sync::atomic::AtomicBool;
         use std::time::{Duration, Instant};
+        let _serial = WATCH_REMAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
         // Disjoint address region unused by other tests.
         let base = 0x6100_0000usize;
@@ -3339,6 +3318,132 @@ mod tests {
         drop(nested);
         handle.join().unwrap();
         assert!(remapper_entered.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn nested_blocking_reads_across_disjoint_ranges_avoid_abba_deadlock() {
+        use std::sync::{Arc, Barrier};
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
+        let _serial = WATCH_REMAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        let range_a = 0x6300_0000usize;
+        let range_b = 0x6301_0000usize;
+        let len = 0x1000usize;
+
+        let readers_ready = Arc::new(Barrier::new(5));
+        let remappers_pending = Arc::new(Barrier::new(3));
+        let nested_acquired = Arc::new(Barrier::new(2));
+        let remapper_a_entered = Arc::new(AtomicBool::new(false));
+        let remapper_b_entered = Arc::new(AtomicBool::new(false));
+
+        let rr1 = Arc::clone(&readers_ready);
+        let rp1 = Arc::clone(&remappers_pending);
+        let na1 = Arc::clone(&nested_acquired);
+        let ra1 = Arc::clone(&remapper_a_entered);
+        let rb1 = Arc::clone(&remapper_b_entered);
+        let reader1 = std::thread::spawn(move || {
+            let outer_a = title_memory_reading(range_a, len);
+            rr1.wait();
+            rp1.wait();
+            // Thread 1 holds A and requests nested blocking read B while pending
+            // remapper B waits on Thread 2 (which holds B and requests A).
+            let inner_b = title_memory_reading(range_b, len);
+            assert!(!ra1.load(Ordering::SeqCst));
+            assert!(!rb1.load(Ordering::SeqCst));
+            na1.wait();
+            drop(inner_b);
+            drop(outer_a);
+        });
+
+        let rr2 = Arc::clone(&readers_ready);
+        let rp2 = Arc::clone(&remappers_pending);
+        let na2 = Arc::clone(&nested_acquired);
+        let ra2 = Arc::clone(&remapper_a_entered);
+        let rb2 = Arc::clone(&remapper_b_entered);
+        let reader2 = std::thread::spawn(move || {
+            let outer_b = title_memory_reading(range_b, len);
+            rr2.wait();
+            rp2.wait();
+            let inner_a = title_memory_reading(range_a, len);
+            assert!(!ra2.load(Ordering::SeqCst));
+            assert!(!rb2.load(Ordering::SeqCst));
+            na2.wait();
+            drop(inner_a);
+            drop(outer_b);
+        });
+
+        let rr3 = Arc::clone(&readers_ready);
+        let ra3 = Arc::clone(&remapper_a_entered);
+        let remapper_a = std::thread::spawn(move || {
+            rr3.wait();
+            let guard = title_memory_remapping(range_a, len);
+            ra3.store(true, Ordering::SeqCst);
+            drop(guard);
+        });
+
+        let rr4 = Arc::clone(&readers_ready);
+        let rb4 = Arc::clone(&remapper_b_entered);
+        let remapper_b = std::thread::spawn(move || {
+            rr4.wait();
+            let guard = title_memory_remapping(range_b, len);
+            rb4.store(true, Ordering::SeqCst);
+            drop(guard);
+        });
+
+        // Both outer reads are held; release both remappers.
+        readers_ready.wait();
+
+        // Wait until both remappers are queued as pending (`!c.3`) in `SPANS`.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let both_pending = {
+                let s = spans();
+                let a = s.changes.iter().any(|c| !c.3 && meet(c.1, c.2, range_a, range_a + len));
+                let b = s.changes.iter().any(|c| !c.3 && meet(c.1, c.2, range_b, range_b + len));
+                a && b
+            };
+            if both_pending {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!remapper_a_entered.load(Ordering::SeqCst));
+        assert!(!remapper_b_entered.load(Ordering::SeqCst));
+
+        // Release both readers to request their cross-range nested reads.
+        remappers_pending.wait();
+
+        reader1.join().unwrap();
+        reader2.join().unwrap();
+        remapper_a.join().unwrap();
+        remapper_b.join().unwrap();
+        assert!(remapper_a_entered.load(Ordering::SeqCst));
+        assert!(remapper_b_entered.load(Ordering::SeqCst));
+
+        // Also confirm an ACTIVE remap (`c.3 == true`) still blocks a nested
+        // reader on that range until the active remap drops.
+        let active_ready = Arc::new(Barrier::new(2));
+        let active_released = Arc::new(AtomicBool::new(false));
+        let ar = Arc::clone(&active_ready);
+        let rel = Arc::clone(&active_released);
+        let active_remapper = std::thread::spawn(move || {
+            let guard = title_memory_remapping(range_b, len);
+            ar.wait();
+            std::thread::sleep(Duration::from_millis(30));
+            rel.store(true, Ordering::SeqCst);
+            drop(guard);
+        });
+        let outer_a = title_memory_reading(range_a, len);
+        active_ready.wait();
+        let nested_b = title_memory_reading(range_b, len);
+        assert!(
+            active_released.load(Ordering::SeqCst),
+            "nested reader must still wait for an already-active remap"
+        );
+        drop(nested_b);
+        drop(outer_a);
+        active_remapper.join().unwrap();
     }
 
     #[test]

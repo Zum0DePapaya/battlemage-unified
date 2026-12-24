@@ -2758,18 +2758,22 @@ pub(crate) fn lingered(finished: u64) -> Vec<(u64, Arc<Hosted>)> {
     if LINGERING.load(Relaxed) == 0 {
         return Vec::new();
     }
-    let frame = crate::frame::current();
-    let (now_serial, oldest_live) = crate::descriptor::stage::live_window();
-    lingered_at(finished, frame, now_serial, oldest_live)
+    lingered_at(finished, crate::frame::current())
 }
 
-fn lingered_at(finished: u64, frame: u64, now_serial: u64, oldest_live: u64) -> Vec<(u64, Arc<Hosted>)> {
+fn lingered_at(finished: u64, frame: u64) -> Vec<(u64, Arc<Hosted>)> {
     if LINGERING.load(Relaxed) == 0 {
         return Vec::new();
     }
     let mut over = Vec::new();
     let mut removed = 0u64;
     with_registry(|r| {
+        // Sample `live_window()` inside `REGISTRY` strictly before acquiring
+        // `HELD`/`LINGER` (preserving acyclic lock order `REGISTRY -> ORDER`,
+        // `REGISTRY -> HELD -> LINGER -> FREED`) so a recording list that
+        // begins and updates `linger_keep_serial` before `lingered()` enters
+        // `REGISTRY` cannot be missed by a stale `oldest_live == u64::MAX`.
+        let (now_serial, oldest_live) = crate::descriptor::stage::live_window();
         let holding = (HOLDING.load(Relaxed) > 0).then(held);
         let mut all = LINGER.lock().unwrap_or_else(|e| e.into_inner());
         // A freed slot held on it stays until its hold ends ([`freed_held`]).
@@ -5899,9 +5903,12 @@ mod shown_tests {
         with_queue(|q| q.unbind.retain(|(h, _)| *h != slot));
     }
 
+    static LINGER_TEST_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn linger_does_not_expire_while_unsubmitted_recording_list_remains_live() {
         use crate::descriptor::stage;
+        let _serial = LINGER_TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
 
         // Case 1: Recording list begins BEFORE linger, holds/references the
         // lingering texture (including via `Hold::Keep`) while 5+ frames and
@@ -5931,9 +5938,9 @@ mod shown_tests {
             let mut other = stage::Live::default();
             other.begin();
             other.end();
-            let (now_serial, oldest_live) = stage::live_window();
+            let (_, oldest_live) = stage::live_window();
             assert!(oldest_live <= rec_serial);
-            let expired = lingered_at(100 + step * 10, 10 + step, now_serial, oldest_live);
+            let expired = lingered_at(100 + step * 10, 10 + step);
             assert!(
                 expired.iter().all(|(h, _)| *h != slot1),
                 "frame +{step}: unsubmitted recording list must block linger retirement"
@@ -5947,8 +5954,7 @@ mod shown_tests {
         // Simulate transferring recording-list ownership to an in-flight GPU submission.
         let in_flight_submission = Some(recording);
         {
-            let (now_serial, oldest_live) = stage::live_window();
-            let expired = lingered_at(200, 20, now_serial, oldest_live);
+            let expired = lingered_at(200, 20);
             assert!(
                 expired.iter().all(|(h, _)| *h != slot1),
                 "in-flight submitted list must still protect linger until GPU completion"
@@ -5958,8 +5964,7 @@ mod shown_tests {
 
         // Submission completes -> `Live::drop` / `end()` releases the serial.
         drop(in_flight_submission);
-        let (now_serial, oldest_live) = stage::live_window();
-        let expired = lingered_at(200, 20, now_serial, oldest_live);
+        let expired = lingered_at(200, 20);
         assert!(
             expired.iter().any(|(h, hst)| *h == slot1 && Arc::ptr_eq(hst, &tex1)),
             "linger must expire cleanly once the recording list submits and completes"
@@ -5978,15 +5983,13 @@ mod shown_tests {
         let mut reset_list = stage::Live::default();
         reset_list.begin();
         for step in 1..=6u64 {
-            let (now_serial, oldest_live) = stage::live_window();
-            let expired = lingered_at(300 + step, 30 + step, now_serial, oldest_live);
+            let expired = lingered_at(300 + step, 30 + step);
             assert!(expired.iter().all(|(h, _)| *h != slot2));
             assert!(!linger_over(slot2));
         }
         // List reset calls `Live::end()`.
         reset_list.end();
-        let (now_serial, oldest_live) = stage::live_window();
-        let expired = lingered_at(310, 40, now_serial, oldest_live);
+        let expired = lingered_at(310, 40);
         assert!(expired.iter().any(|(h, hst)| *h == slot2 && Arc::ptr_eq(hst, &tex2)));
         assert!(linger_over(slot2));
 
@@ -5998,5 +6001,56 @@ mod shown_tests {
         assert!(!linger_over(slot3), "re-bound slot must reject stale linger nulling");
         with_registry(|r| r.forget_slot(slot3));
         assert!(linger_over(slot3));
+    }
+
+    #[test]
+    fn lingered_samples_live_window_inside_registry_and_blocks_premature_retirement() {
+        use crate::descriptor::stage;
+        use std::sync::Barrier;
+
+        let _serial = LINGER_TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+
+        let slot = 0x7FFF_D00F_0100u64;
+        let addr = 0x7FFE_6000u32;
+        let tex = hosted();
+        set_up(slot, addr, Before::Released, &tex);
+        linger_at(slot, tex.clone(), 100, 10);
+
+        // Start with no live command list (`oldest_live == u64::MAX`).
+        assert_eq!(stage::live_window().1, u64::MAX);
+
+        let entered_registry = Arc::new(Barrier::new(2));
+        let worker_barrier = Arc::clone(&entered_registry);
+        let worker = std::thread::spawn(move || {
+            worker_barrier.wait();
+            lingered_at(200, 20)
+        });
+
+        let mut recording = stage::Live::default();
+        with_registry(|r| {
+            // Release worker into `lingered_at` while `REGISTRY` is held and no
+            // recording list is live yet. Sampling `live_window()` before
+            // `REGISTRY` would capture stale `oldest_live == u64::MAX` here.
+            entered_registry.wait();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            let rec_serial = recording.begin();
+            assert_ne!(rec_serial, 0);
+            r.linger_keep_serial.insert(slot, rec_serial);
+        });
+
+        let expired = worker.join().unwrap();
+        assert!(
+            expired.iter().all(|(h, _)| *h != slot),
+            "lingered() must observe live serial started before REGISTRY is entered"
+        );
+        assert!(!linger_over(slot));
+
+        recording.end();
+        let expired = lingered_at(200, 20);
+        assert!(
+            expired.iter().any(|(h, hst)| *h == slot && Arc::ptr_eq(hst, &tex)),
+            "slot must retire cleanly once the recording list ends"
+        );
+        assert!(linger_over(slot));
     }
 }
