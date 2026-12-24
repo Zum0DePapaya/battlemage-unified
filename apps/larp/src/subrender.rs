@@ -44,7 +44,7 @@
 //! at five: the moved arrays alone change nothing it does.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
 use larp_game::subrender::{Act, By, Fill, Subrender, Table};
 
@@ -109,9 +109,84 @@ impl Live {
 /// title clears a record it allocates, and so are they then.
 static TRACK: std::sync::RwLock<Option<std::collections::HashMap<usize, &'static [std::sync::atomic::AtomicU64; 6]>>> = std::sync::RwLock::new(None);
 
+/// Cached CPU + OS XSAVE AVX support for the assembly trampolines:
+/// `0` = uninitialized, `1` = SSE fallback, `2` = AVX (`vmovups` + `vzeroupper`).
+static AVX_STATE: AtomicU8 = AtomicU8::new(0);
+
+fn init_avx_state() -> u8 {
+    let state = if std::arch::is_x86_feature_detected!("avx") { 2 } else { 1 };
+    AVX_STATE.store(state, Ordering::Release);
+    state
+}
+
+#[cfg(test)]
+static TEST_CLOBBER_SIMD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+#[inline(never)]
+fn maybe_clobber_simd_for_test() {
+    if !TEST_CLOBBER_SIMD.load(Ordering::Relaxed) {
+        return;
+    }
+    if AVX_STATE.load(Ordering::Relaxed) == 2 && std::arch::is_x86_feature_detected!("avx") {
+        // Clobber all 256 bits of volatile ymm0..5 and the volatile upper 128
+        // bits of ymm6..15 (leaving Win64 non-volatile lower xmm6..15 intact),
+        // then execute vzeroupper.
+        unsafe {
+            std::arch::asm!(
+                "vpcmpeqd xmm0, xmm0, xmm0",
+                "vinsertf128 ymm0, ymm0, xmm0, 1",
+                "vmovdqa ymm1, ymm0",
+                "vmovdqa ymm2, ymm0",
+                "vmovdqa ymm3, ymm0",
+                "vmovdqa ymm4, ymm0",
+                "vmovdqa ymm5, ymm0",
+                "vinsertf128 ymm6, ymm6, xmm0, 1",
+                "vinsertf128 ymm7, ymm7, xmm0, 1",
+                "vinsertf128 ymm8, ymm8, xmm0, 1",
+                "vinsertf128 ymm9, ymm9, xmm0, 1",
+                "vinsertf128 ymm10, ymm10, xmm0, 1",
+                "vinsertf128 ymm11, ymm11, xmm0, 1",
+                "vinsertf128 ymm12, ymm12, xmm0, 1",
+                "vinsertf128 ymm13, ymm13, xmm0, 1",
+                "vinsertf128 ymm14, ymm14, xmm0, 1",
+                "vinsertf128 ymm15, ymm15, xmm0, 1",
+                "vzeroupper",
+                out("ymm0") _,
+                out("ymm1") _,
+                out("ymm2") _,
+                out("ymm3") _,
+                out("ymm4") _,
+                out("ymm5") _,
+                options(nostack),
+            );
+        }
+    } else {
+        unsafe {
+            std::arch::asm!(
+                "pcmpeqd xmm0, xmm0",
+                "movdqa xmm1, xmm0",
+                "movdqa xmm2, xmm0",
+                "movdqa xmm3, xmm0",
+                "movdqa xmm4, xmm0",
+                "movdqa xmm5, xmm0",
+                out("xmm0") _,
+                out("xmm1") _,
+                out("xmm2") _,
+                out("xmm3") _,
+                out("xmm4") _,
+                out("xmm5") _,
+                options(nostack),
+            );
+        }
+    }
+}
+
 /// Where record `entry` keeps pointer `kind` (0, 1) of queue slot `slot`
 /// (5 to 7).
 extern "C" fn track_cell(entry: usize, slot: usize, kind: usize) -> *const std::sync::atomic::AtomicU64 {
+    #[cfg(test)]
+    maybe_clobber_simd_for_test();
     let at = ((slot - BUILT) * 2 + kind).min(5);
     if let Some(cells) = TRACK.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&entry)) {
         return &cells[at];
@@ -146,6 +221,8 @@ static SHADOW_VIEWS: std::sync::RwLock<Option<std::collections::HashMap<(usize, 
 /// on one thread: an added thread's is a copy of the first thread's, taken
 /// again at every use so that it follows the title's making the views anew.
 extern "C" fn shadow_view(row: usize, scaled: usize, index: usize) -> usize {
+    #[cfg(test)]
+    maybe_clobber_simd_for_test();
     let key = (row, scaled >> 4, index);
     let known = SHADOW_VIEWS.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&key).copied());
     let view = known.unwrap_or_else(|| {
@@ -172,232 +249,314 @@ unsafe extern "C" {
 
 // One routine for each of the six instructions (`track_slots`), called in
 // its place: the instruction itself for a slot below five, else the same
-// on the cell `track_cell` gives. `larp_track_cell` takes the record,
-// the slot and the kind on the stack, returns the cell in rax and keeps
-// every other register and the flags; the two that clear keep the flags
-// themselves, the others stand before a `test` or a `cmp`.
+// on the cell `track_cell` gives. `larp_track_cell` and `larp_shadow_view`
+// take their three arguments on the stack, return the Rust pointer in rax,
+// and preserve RFLAGS, every other GPR, and full YMM0-15 (with runtime
+// CPU/OS AVX gating and SSE fallback). All six tracking wrappers preserve
+// incoming RAX and RFLAGS on both fast and slow paths, and every routine
+// declares valid Win64 SEH unwind info.
+macro_rules! save_all_trampoline {
+    ($name:literal, $callee:literal) => {
+        concat!(
+            "
+    .globl ", $name, "
+    .def ", $name, "; .scl 2; .type 32; .endef
+    .seh_proc ", $name, "
+", $name, ":
+    pushfq
+    .seh_stackalloc 8
+    push rbp
+    .seh_pushreg rbp
+    sub rsp, 48
+    .seh_stackalloc 48
+    lea rbp, [rsp + 48]
+    .seh_setframe rbp, 48
+    .seh_endprologue
+    mov [rbp - 8],  rcx
+    mov [rbp - 16], rdx
+    mov [rbp - 24], r8
+    mov [rbp - 32], r9
+    mov [rbp - 40], r10
+    mov [rbp - 48], r11
+    sub rsp, 0x240
+    and rsp, -32
+    movzx eax, byte ptr [rip + {avx_state}]
+    cmp al, 2
+    je 2f
+    cmp al, 1
+    je 3f
+    mov [rsp], rbx
+    mov eax, 1
+    cpuid
+    mov rbx, [rsp]
+    and ecx, 0x18000000
+    cmp ecx, 0x18000000
+    jne 1f
+    xor ecx, ecx
+    xgetbv
+    and eax, 6
+    cmp eax, 6
+    jne 1f
+    mov byte ptr [rip + {avx_state}], 2
+    jmp 2f
+1:
+    mov byte ptr [rip + {avx_state}], 1
+    jmp 3f
+2:
+    mov byte ptr [rsp + 0x220], 1
+    vmovups [rsp + 0x20],  ymm0
+    vmovups [rsp + 0x40],  ymm1
+    vmovups [rsp + 0x60],  ymm2
+    vmovups [rsp + 0x80],  ymm3
+    vmovups [rsp + 0xA0],  ymm4
+    vmovups [rsp + 0xC0],  ymm5
+    vmovups [rsp + 0xE0],  ymm6
+    vmovups [rsp + 0x100], ymm7
+    vmovups [rsp + 0x120], ymm8
+    vmovups [rsp + 0x140], ymm9
+    vmovups [rsp + 0x160], ymm10
+    vmovups [rsp + 0x180], ymm11
+    vmovups [rsp + 0x1A0], ymm12
+    vmovups [rsp + 0x1C0], ymm13
+    vmovups [rsp + 0x1E0], ymm14
+    vmovups [rsp + 0x200], ymm15
+    vzeroupper
+    jmp 4f
+3:
+    mov byte ptr [rsp + 0x220], 0
+    movups [rsp + 0x20],  xmm0
+    movups [rsp + 0x30],  xmm1
+    movups [rsp + 0x40],  xmm2
+    movups [rsp + 0x50],  xmm3
+    movups [rsp + 0x60],  xmm4
+    movups [rsp + 0x70],  xmm5
+    movups [rsp + 0x80],  xmm6
+    movups [rsp + 0x90],  xmm7
+    movups [rsp + 0xA0],  xmm8
+    movups [rsp + 0xB0],  xmm9
+    movups [rsp + 0xC0],  xmm10
+    movups [rsp + 0xD0],  xmm11
+    movups [rsp + 0xE0],  xmm12
+    movups [rsp + 0xF0],  xmm13
+    movups [rsp + 0x100], xmm14
+    movups [rsp + 0x110], xmm15
+4:
+    mov rcx, [rbp + 40]
+    mov rdx, [rbp + 32]
+    mov r8,  [rbp + 24]
+    call ", $callee, "
+    cmp byte ptr [rsp + 0x220], 0
+    je 5f
+    vmovups ymm0,  [rsp + 0x20]
+    vmovups ymm1,  [rsp + 0x40]
+    vmovups ymm2,  [rsp + 0x60]
+    vmovups ymm3,  [rsp + 0x80]
+    vmovups ymm4,  [rsp + 0xA0]
+    vmovups ymm5,  [rsp + 0xC0]
+    vmovups ymm6,  [rsp + 0xE0]
+    vmovups ymm7,  [rsp + 0x100]
+    vmovups ymm8,  [rsp + 0x120]
+    vmovups ymm9,  [rsp + 0x140]
+    vmovups ymm10, [rsp + 0x160]
+    vmovups ymm11, [rsp + 0x180]
+    vmovups ymm12, [rsp + 0x1A0]
+    vmovups ymm13, [rsp + 0x1C0]
+    vmovups ymm14, [rsp + 0x1E0]
+    vmovups ymm15, [rsp + 0x200]
+    jmp 6f
+5:
+    movups xmm0,  [rsp + 0x20]
+    movups xmm1,  [rsp + 0x30]
+    movups xmm2,  [rsp + 0x40]
+    movups xmm3,  [rsp + 0x50]
+    movups xmm4,  [rsp + 0x60]
+    movups xmm5,  [rsp + 0x70]
+    movups xmm6,  [rsp + 0x80]
+    movups xmm7,  [rsp + 0x90]
+    movups xmm8,  [rsp + 0xA0]
+    movups xmm9,  [rsp + 0xB0]
+    movups xmm10, [rsp + 0xC0]
+    movups xmm11, [rsp + 0xD0]
+    movups xmm12, [rsp + 0xE0]
+    movups xmm13, [rsp + 0xF0]
+    movups xmm14, [rsp + 0x100]
+    movups xmm15, [rsp + 0x110]
+6:
+    mov r11, [rbp - 48]
+    mov r10, [rbp - 40]
+    mov r9,  [rbp - 32]
+    mov r8,  [rbp - 24]
+    mov rdx, [rbp - 16]
+    mov rcx, [rbp - 8]
+    mov rsp, rbp
+    pop rbp
+    popfq
+    ret
+    .seh_endproc
+"
+        )
+    };
+}
+
+macro_rules! shadow_view_wrapper {
+    ($name:literal, $slow:literal, $dst:literal) => {
+        concat!(
+            "
+    .globl ", $name, "
+    .def ", $name, "; .scl 2; .type 32; .endef
+    .seh_proc ", $name, "
+", $name, ":
+    pushfq
+    .seh_stackalloc 8
+    .seh_endprologue
+    cmp eax, 80
+    jae 1f
+    mov rax, [rax + rdx]
+    mov ", $dst, ", [rax + rcx*8]
+    popfq
+    ret
+1:
+    popfq
+    jmp ", $slow, "
+    .seh_endproc
+
+    .def ", $slow, "; .scl 3; .type 32; .endef
+    .seh_proc ", $slow, "
+", $slow, ":
+    pushfq
+    .seh_stackalloc 8
+    sub rsp, 24
+    .seh_stackalloc 24
+    .seh_endprologue
+    mov [rsp + 16], rdx
+    mov [rsp + 8],  rax
+    mov [rsp],      rcx
+    call larp_shadow_view
+    mov ", $dst, ", rax
+    add rsp, 24
+    popfq
+    ret
+    .seh_endproc
+"
+        )
+    };
+}
+
+macro_rules! track_wrapper {
+    ($name:literal, $slow:literal, $slot32:literal, $entry:literal, $slot64:literal, $kind:literal, $fast_op:literal, $slow_op:literal) => {
+        concat!(
+            "
+    .globl ", $name, "
+    .def ", $name, "; .scl 2; .type 32; .endef
+    .seh_proc ", $name, "
+", $name, ":
+    pushfq
+    .seh_stackalloc 8
+    .seh_endprologue
+    cmp ", $slot32, ", 5
+    jae 1f
+    ", $fast_op, "
+    popfq
+    ret
+1:
+    popfq
+    jmp ", $slow, "
+    .seh_endproc
+
+    .def ", $slow, "; .scl 3; .type 32; .endef
+    .seh_proc ", $slow, "
+", $slow, ":
+    pushfq
+    .seh_stackalloc 8
+    sub rsp, 32
+    .seh_stackalloc 32
+    .seh_endprologue
+    mov [rsp + 24], rax
+    mov [rsp + 16], ", $entry, "
+    mov [rsp + 8],  ", $slot64, "
+    mov qword ptr [rsp], ", $kind, "
+    call larp_track_cell
+    ", $slow_op, "
+    mov rax, [rsp + 24]
+    add rsp, 32
+    popfq
+    ret
+    .seh_endproc
+"
+        )
+    };
+}
+
 std::arch::global_asm!(
-    "
-    .globl larp_track_cell
-larp_track_cell:
-    pushfq
-    push rbp
-    mov rbp, rsp
-    push rcx
-    push rdx
-    push r8
-    push r9
-    push r10
-    push r11
-    lea rsp, [rsp - 0x80]
-    and rsp, -16
-    movups [rsp + 0x20], xmm0
-    movups [rsp + 0x30], xmm1
-    movups [rsp + 0x40], xmm2
-    movups [rsp + 0x50], xmm3
-    movups [rsp + 0x60], xmm4
-    movups [rsp + 0x70], xmm5
-    mov rcx, [rbp + 40]
-    mov rdx, [rbp + 32]
-    mov r8, [rbp + 24]
-    call {cell}
-    movups xmm0, [rsp + 0x20]
-    movups xmm1, [rsp + 0x30]
-    movups xmm2, [rsp + 0x40]
-    movups xmm3, [rsp + 0x50]
-    movups xmm4, [rsp + 0x60]
-    movups xmm5, [rsp + 0x70]
-    lea rsp, [rbp - 48]
-    pop r11
-    pop r10
-    pop r9
-    pop r8
-    pop rdx
-    pop rcx
-    pop rbp
-    popfq
-    ret
-
-    .globl larp_shadow_view
-larp_shadow_view:
-    pushfq
-    push rbp
-    mov rbp, rsp
-    push rcx
-    push rdx
-    push r8
-    push r9
-    push r10
-    push r11
-    lea rsp, [rsp - 0x80]
-    and rsp, -16
-    movups [rsp + 0x20], xmm0
-    movups [rsp + 0x30], xmm1
-    movups [rsp + 0x40], xmm2
-    movups [rsp + 0x50], xmm3
-    movups [rsp + 0x60], xmm4
-    movups [rsp + 0x70], xmm5
-    mov rcx, [rbp + 40]
-    mov rdx, [rbp + 32]
-    mov r8, [rbp + 24]
-    call {view}
-    movups xmm0, [rsp + 0x20]
-    movups xmm1, [rsp + 0x30]
-    movups xmm2, [rsp + 0x40]
-    movups xmm3, [rsp + 0x50]
-    movups xmm4, [rsp + 0x60]
-    movups xmm5, [rsp + 0x70]
-    lea rsp, [rbp - 48]
-    pop r11
-    pop r10
-    pop r9
-    pop r8
-    pop rdx
-    pop rcx
-    pop rbp
-    popfq
-    ret
-
-    .globl larp_shadow_view_r12
-larp_shadow_view_r12:
-    pushfq
-    cmp eax, 80
-    jae 1f
-    mov rax, [rax + rdx]
-    mov r12, [rax + rcx*8]
-    popfq
-    ret
-1:  push rdx
-    push rax
-    push rcx
-    call larp_shadow_view
-    lea rsp, [rsp + 24]
-    mov r12, rax
-    popfq
-    ret
-
-    .globl larp_shadow_view_r15
-larp_shadow_view_r15:
-    pushfq
-    cmp eax, 80
-    jae 1f
-    mov rax, [rax + rdx]
-    mov r15, [rax + rcx*8]
-    popfq
-    ret
-1:  push rdx
-    push rax
-    push rcx
-    call larp_shadow_view
-    lea rsp, [rsp + 24]
-    mov r15, rax
-    popfq
-    ret
-
-    .globl larp_track_load_first
-larp_track_load_first:
-    cmp edi, 5
-    jae 1f
-    mov r12, [r13 + rdi*8]
-    ret
-1:  push rax
-    push r13
-    push rdi
-    push 0
-    call larp_track_cell
-    lea rsp, [rsp + 24]
-    mov r12, [rax]
-    pop rax
-    ret
-
-    .globl larp_track_store_first
-larp_track_store_first:
-    cmp edi, 5
-    jae 1f
-    mov [r13 + rdi*8], r12
-    ret
-1:  push rax
-    push r13
-    push rdi
-    push 0
-    call larp_track_cell
-    lea rsp, [rsp + 24]
-    mov [rax], r12
-    pop rax
-    ret
-
-    .globl larp_track_clear_second
-larp_track_clear_second:
-    pushfq
-    cmp edi, 5
-    jae 1f
-    mov qword ptr [r13 + rdi*8 + 0x28], 0
-    popfq
-    ret
-1:  push rax
-    push r13
-    push rdi
-    push 1
-    call larp_track_cell
-    lea rsp, [rsp + 24]
-    mov qword ptr [rax], 0
-    pop rax
-    popfq
-    ret
-
-    .globl larp_track_load_second
-larp_track_load_second:
-    cmp r12d, 5
-    jae 1f
-    mov rbx, [r14 + r12*8 + 0x28]
-    ret
-1:  push rax
-    push r14
-    push r12
-    push 1
-    call larp_track_cell
-    lea rsp, [rsp + 24]
-    mov rbx, [rax]
-    pop rax
-    ret
-
-    .globl larp_track_store_second
-larp_track_store_second:
-    cmp r12d, 5
-    jae 1f
-    mov [r14 + r12*8 + 0x28], rbx
-    ret
-1:  push rax
-    push r14
-    push r12
-    push 1
-    call larp_track_cell
-    lea rsp, [rsp + 24]
-    mov [rax], rbx
-    pop rax
-    ret
-
-    .globl larp_track_clear_first
-larp_track_clear_first:
-    pushfq
-    cmp r12d, 5
-    jae 1f
-    mov qword ptr [r14 + r12*8], 0
-    popfq
-    ret
-1:  push rax
-    push r14
-    push r12
-    push 0
-    call larp_track_cell
-    lea rsp, [rsp + 24]
-    mov qword ptr [rax], 0
-    pop rax
-    popfq
-    ret
-    ",
+    concat!(
+        save_all_trampoline!("larp_track_cell", "{cell}"),
+        save_all_trampoline!("larp_shadow_view", "{view}"),
+        shadow_view_wrapper!("larp_shadow_view_r12", "larp_shadow_view_r12_slow", "r12"),
+        shadow_view_wrapper!("larp_shadow_view_r15", "larp_shadow_view_r15_slow", "r15"),
+        track_wrapper!(
+            "larp_track_load_first",
+            "larp_track_load_first_slow",
+            "edi",
+            "r13",
+            "rdi",
+            "0",
+            "mov r12, [r13 + rdi*8]",
+            "mov r12, [rax]"
+        ),
+        track_wrapper!(
+            "larp_track_store_first",
+            "larp_track_store_first_slow",
+            "edi",
+            "r13",
+            "rdi",
+            "0",
+            "mov [r13 + rdi*8], r12",
+            "mov [rax], r12"
+        ),
+        track_wrapper!(
+            "larp_track_clear_second",
+            "larp_track_clear_second_slow",
+            "edi",
+            "r13",
+            "rdi",
+            "1",
+            "mov qword ptr [r13 + rdi*8 + 0x28], 0",
+            "mov qword ptr [rax], 0"
+        ),
+        track_wrapper!(
+            "larp_track_load_second",
+            "larp_track_load_second_slow",
+            "r12d",
+            "r14",
+            "r12",
+            "1",
+            "mov rbx, [r14 + r12*8 + 0x28]",
+            "mov rbx, [rax]"
+        ),
+        track_wrapper!(
+            "larp_track_store_second",
+            "larp_track_store_second_slow",
+            "r12d",
+            "r14",
+            "r12",
+            "1",
+            "mov [r14 + r12*8 + 0x28], rbx",
+            "mov [rax], rbx"
+        ),
+        track_wrapper!(
+            "larp_track_clear_first",
+            "larp_track_clear_first_slow",
+            "r12d",
+            "r14",
+            "r12",
+            "0",
+            "mov qword ptr [r14 + r12*8], 0",
+            "mov qword ptr [rax], 0"
+        ),
+    ),
     cell = sym track_cell,
     view = sym shadow_view,
+    avx_state = sym AVX_STATE,
 );
 
 /// `frame_run_render_phases` as it was.
@@ -679,6 +838,9 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
         }
     }
 
+    // Cache CPU + OS XSAVE AVX support before patching in any trampoline.
+    init_avx_state();
+
     match place(s, base, tls, threads) {
         Ok(replayed) => tracing::info!(
             "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off"
@@ -794,4 +956,737 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
     patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
     patch("the count", s.count.rva, s.count.old, &with_last(&s.count, &(threads as u32).to_le_bytes()))?;
     Ok(s.replay.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    /// Arithmetic status flags mask: CF (0) | PF (2) | AF (4) | ZF (6) | SF (7) | OF (11).
+    const STATUS_FLAGS_MASK: u64 = 0x08D5;
+
+    static TRAMPOLINE_LOCK: Mutex<()> = Mutex::new(());
+
+    struct TrampolineTestGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        prev_avx: u8,
+    }
+
+    impl TrampolineTestGuard {
+        fn enter(avx_state: u8, clobber_simd: bool) -> Self {
+            let lock = TRAMPOLINE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let prev_avx = AVX_STATE.swap(avx_state, Ordering::SeqCst);
+            TEST_CLOBBER_SIMD.store(clobber_simd, Ordering::SeqCst);
+            Self { _lock: lock, prev_avx }
+        }
+    }
+
+    impl Drop for TrampolineTestGuard {
+        fn drop(&mut self) {
+            TEST_CLOBBER_SIMD.store(false, Ordering::SeqCst);
+            AVX_STATE.store(self.prev_avx, Ordering::SeqCst);
+        }
+    }
+
+    #[repr(C, align(32))]
+    #[derive(Clone)]
+    struct RegsSnapshot {
+        ymm: [[u8; 32]; 16], // +0x000..0x200
+        rax: u64,            // +0x200
+        rbx: u64,            // +0x208
+        rcx: u64,            // +0x210
+        rdx: u64,            // +0x218
+        rsi: u64,            // +0x220
+        rdi: u64,            // +0x228
+        r8: u64,             // +0x230
+        r9: u64,             // +0x238
+        r10: u64,            // +0x240
+        r11: u64,            // +0x248
+        r12: u64,            // +0x250
+        r13: u64,            // +0x258
+        r14: u64,            // +0x260
+        r15: u64,            // +0x268
+        rflags: u64,         // +0x270
+    }
+
+    #[repr(C)]
+    struct CallSpec {
+        target: usize,
+        arg1: usize,
+        arg2: usize,
+        arg3: usize,
+        push_args: u64,
+        use_avx: u64,
+    }
+
+    unsafe extern "C" {
+        fn larp_track_cell();
+        fn larp_shadow_view();
+        fn larp_test_invoke_with_canaries(
+            spec: *const CallSpec,
+            in_regs: *const RegsSnapshot,
+            out_regs: *mut RegsSnapshot,
+        );
+    }
+
+    std::arch::global_asm!(
+        "
+        .globl larp_test_invoke_with_canaries
+        .def larp_test_invoke_with_canaries; .scl 2; .type 32; .endef
+        .seh_proc larp_test_invoke_with_canaries
+    larp_test_invoke_with_canaries:
+        push rbp
+        .seh_pushreg rbp
+        push rbx
+        .seh_pushreg rbx
+        push rsi
+        .seh_pushreg rsi
+        push rdi
+        .seh_pushreg rdi
+        push r12
+        .seh_pushreg r12
+        push r13
+        .seh_pushreg r13
+        push r14
+        .seh_pushreg r14
+        push r15
+        .seh_pushreg r15
+        sub rsp, 0xE0
+        .seh_stackalloc 0xE0
+        lea rbp, [rsp + 0xE0]
+        .seh_setframe rbp, 0xE0
+        .seh_endprologue
+        // Save caller Win64 non-volatile XMM6..15 at [rbp - 0xA0 .. rbp - 0x10]
+        movups [rbp - 0x10], xmm6
+        movups [rbp - 0x20], xmm7
+        movups [rbp - 0x30], xmm8
+        movups [rbp - 0x40], xmm9
+        movups [rbp - 0x50], xmm10
+        movups [rbp - 0x60], xmm11
+        movups [rbp - 0x70], xmm12
+        movups [rbp - 0x80], xmm13
+        movups [rbp - 0x90], xmm14
+        movups [rbp - 0xA0], xmm15
+        // Save call metadata in fixed rbp slots
+        mov [rbp - 0xA8], r8
+        mov rax, [rcx + 0]
+        mov [rbp - 0xB0], rax
+        mov rax, [rcx + 32]
+        mov [rbp - 0xB8], rax
+        mov rax, [rcx + 40]
+        mov [rbp - 0xC0], rax
+        // Push 3 stack args if invoking inner trampoline directly
+        cmp qword ptr [rbp - 0xB8], 0
+        je 1f
+        push qword ptr [rcx + 8]
+        push qword ptr [rcx + 16]
+        push qword ptr [rcx + 24]
+    1:
+        // Load SIMD canaries from in_regs (rdx)
+        cmp qword ptr [rbp - 0xC0], 0
+        je 2f
+        vmovups ymm0,  [rdx + 0x00]
+        vmovups ymm1,  [rdx + 0x20]
+        vmovups ymm2,  [rdx + 0x40]
+        vmovups ymm3,  [rdx + 0x60]
+        vmovups ymm4,  [rdx + 0x80]
+        vmovups ymm5,  [rdx + 0xA0]
+        vmovups ymm6,  [rdx + 0xC0]
+        vmovups ymm7,  [rdx + 0xE0]
+        vmovups ymm8,  [rdx + 0x100]
+        vmovups ymm9,  [rdx + 0x120]
+        vmovups ymm10, [rdx + 0x140]
+        vmovups ymm11, [rdx + 0x160]
+        vmovups ymm12, [rdx + 0x180]
+        vmovups ymm13, [rdx + 0x1A0]
+        vmovups ymm14, [rdx + 0x1C0]
+        vmovups ymm15, [rdx + 0x1E0]
+        jmp 3f
+    2:
+        movups xmm0,  [rdx + 0x00]
+        movups xmm1,  [rdx + 0x20]
+        movups xmm2,  [rdx + 0x40]
+        movups xmm3,  [rdx + 0x60]
+        movups xmm4,  [rdx + 0x80]
+        movups xmm5,  [rdx + 0xA0]
+        movups xmm6,  [rdx + 0xC0]
+        movups xmm7,  [rdx + 0xE0]
+        movups xmm8,  [rdx + 0x100]
+        movups xmm9,  [rdx + 0x120]
+        movups xmm10, [rdx + 0x140]
+        movups xmm11, [rdx + 0x160]
+        movups xmm12, [rdx + 0x180]
+        movups xmm13, [rdx + 0x1A0]
+        movups xmm14, [rdx + 0x1C0]
+        movups xmm15, [rdx + 0x1E0]
+    3:
+        // Load desired status flags into RFLAGS
+        pushfq
+        pop rax
+        and rax, -0x8D6
+        mov r9, [rdx + 0x270]
+        and r9, 0x8D5
+        or rax, r9
+        push rax
+        popfq
+        // Load all GPRs from in_regs (mov does not modify RFLAGS)
+        mov rax, [rdx + 0x200]
+        mov rbx, [rdx + 0x208]
+        mov rcx, [rdx + 0x210]
+        mov rsi, [rdx + 0x220]
+        mov rdi, [rdx + 0x228]
+        mov r8,  [rdx + 0x230]
+        mov r9,  [rdx + 0x238]
+        mov r10, [rdx + 0x240]
+        mov r11, [rdx + 0x248]
+        mov r12, [rdx + 0x250]
+        mov r13, [rdx + 0x258]
+        mov r14, [rdx + 0x260]
+        mov r15, [rdx + 0x268]
+        mov rdx, [rdx + 0x218]
+        // Call the trampoline or wrapper under test
+        call qword ptr [rbp - 0xB0]
+        // Capture returned RFLAGS and GPRs before clobbering anything
+        pushfq
+        push rdx
+        mov rdx, [rbp - 0xA8]
+        mov [rdx + 0x200], rax
+        mov [rdx + 0x208], rbx
+        mov [rdx + 0x210], rcx
+        mov [rdx + 0x220], rsi
+        mov [rdx + 0x228], rdi
+        mov [rdx + 0x230], r8
+        mov [rdx + 0x238], r9
+        mov [rdx + 0x240], r10
+        mov [rdx + 0x248], r11
+        mov [rdx + 0x250], r12
+        mov [rdx + 0x258], r13
+        mov [rdx + 0x260], r14
+        mov [rdx + 0x268], r15
+        pop qword ptr [rdx + 0x218]
+        pop qword ptr [rdx + 0x270]
+        // Capture returned SIMD registers
+        cmp qword ptr [rbp - 0xC0], 0
+        je 4f
+        vmovups [rdx + 0x00],  ymm0
+        vmovups [rdx + 0x20],  ymm1
+        vmovups [rdx + 0x40],  ymm2
+        vmovups [rdx + 0x60],  ymm3
+        vmovups [rdx + 0x80],  ymm4
+        vmovups [rdx + 0xA0],  ymm5
+        vmovups [rdx + 0xC0],  ymm6
+        vmovups [rdx + 0xE0],  ymm7
+        vmovups [rdx + 0x100], ymm8
+        vmovups [rdx + 0x120], ymm9
+        vmovups [rdx + 0x140], ymm10
+        vmovups [rdx + 0x160], ymm11
+        vmovups [rdx + 0x180], ymm12
+        vmovups [rdx + 0x1A0], ymm13
+        vmovups [rdx + 0x1C0], ymm14
+        vmovups [rdx + 0x1E0], ymm15
+        vzeroupper
+        jmp 5f
+    4:
+        movups [rdx + 0x00],  xmm0
+        movups [rdx + 0x20],  xmm1
+        movups [rdx + 0x40],  xmm2
+        movups [rdx + 0x60],  xmm3
+        movups [rdx + 0x80],  xmm4
+        movups [rdx + 0xA0],  xmm5
+        movups [rdx + 0xC0],  xmm6
+        movups [rdx + 0xE0],  xmm7
+        movups [rdx + 0x100], xmm8
+        movups [rdx + 0x120], xmm9
+        movups [rdx + 0x140], xmm10
+        movups [rdx + 0x160], xmm11
+        movups [rdx + 0x180], xmm12
+        movups [rdx + 0x1A0], xmm13
+        movups [rdx + 0x1C0], xmm14
+        movups [rdx + 0x1E0], xmm15
+    5:
+        // Restore caller XMM6..15 and callee-saved GPRs
+        movups xmm6,  [rbp - 0x10]
+        movups xmm7,  [rbp - 0x20]
+        movups xmm8,  [rbp - 0x30]
+        movups xmm9,  [rbp - 0x40]
+        movups xmm10, [rbp - 0x50]
+        movups xmm11, [rbp - 0x60]
+        movups xmm12, [rbp - 0x70]
+        movups xmm13, [rbp - 0x80]
+        movups xmm14, [rbp - 0x90]
+        movups xmm15, [rbp - 0xA0]
+        mov rsp, rbp
+        pop r15
+        pop r14
+        pop r13
+        pop r12
+        pop rdi
+        pop rsi
+        pop rbx
+        pop rbp
+        ret
+        .seh_endproc
+        "
+    );
+
+    fn canary_regs(rflags: u64) -> RegsSnapshot {
+        let mut ymm = [[0u8; 32]; 16];
+        for (reg, slot) in ymm.iter_mut().enumerate() {
+            for (byte, out) in slot.iter_mut().enumerate() {
+                // Distinct non-zero pattern across every register and both 128-bit halves.
+                let v = (((reg as u8 + 1) << 4) ^ (byte as u8).wrapping_mul(7).wrapping_add(0x13)) | 1;
+                *out = v;
+            }
+        }
+        RegsSnapshot {
+            ymm,
+            rax: 0x1111_2222_3333_4444,
+            rbx: 0x2222_3333_4444_5555,
+            rcx: 0x3333_4444_5555_6666,
+            rdx: 0x4444_5555_6666_7777,
+            rsi: 0x5555_6666_7777_8888,
+            rdi: 0x6666_7777_8888_9999,
+            r8: 0x7777_8888_9999_AAAA,
+            r9: 0x8888_9999_AAAA_BBBB,
+            r10: 0x9999_AAAA_BBBB_CCCC,
+            r11: 0xAAAA_BBBB_CCCC_DDDD,
+            r12: 0xBBBB_CCCC_DDDD_EEEE,
+            r13: 0xCCCC_DDDD_EEEE_FFFF,
+            r14: 0xDDDD_EEEE_FFFF_0123,
+            r15: 0xEEEE_FFFF_0123_4567,
+            rflags,
+        }
+    }
+
+    fn zeroed_regs() -> RegsSnapshot {
+        RegsSnapshot {
+            ymm: [[0; 32]; 16],
+            rax: 0,
+            rbx: 0,
+            rcx: 0,
+            rdx: 0,
+            rsi: 0,
+            rdi: 0,
+            r8: 0,
+            r9: 0,
+            r10: 0,
+            r11: 0,
+            r12: 0,
+            r13: 0,
+            r14: 0,
+            r15: 0,
+            rflags: 0,
+        }
+    }
+
+    fn assert_simd_eq(expected: &RegsSnapshot, actual: &RegsSnapshot, full_ymm: bool, label: &str) {
+        let len = if full_ymm { 32 } else { 16 };
+        for i in 0..16 {
+            assert_eq!(
+                &actual.ymm[i][..len],
+                &expected.ymm[i][..len],
+                "{label}: ymm{i} (first {len} bytes) clobbered"
+            );
+        }
+    }
+
+    fn assert_non_rax_gprs_eq(expected: &RegsSnapshot, actual: &RegsSnapshot, label: &str) {
+        assert_eq!(actual.rbx, expected.rbx, "{label}: rbx");
+        assert_eq!(actual.rcx, expected.rcx, "{label}: rcx");
+        assert_eq!(actual.rdx, expected.rdx, "{label}: rdx");
+        assert_eq!(actual.rsi, expected.rsi, "{label}: rsi");
+        assert_eq!(actual.rdi, expected.rdi, "{label}: rdi");
+        assert_eq!(actual.r8, expected.r8, "{label}: r8");
+        assert_eq!(actual.r9, expected.r9, "{label}: r9");
+        assert_eq!(actual.r10, expected.r10, "{label}: r10");
+        assert_eq!(actual.r11, expected.r11, "{label}: r11");
+        assert_eq!(actual.r12, expected.r12, "{label}: r12");
+        assert_eq!(actual.r13, expected.r13, "{label}: r13");
+        assert_eq!(actual.r14, expected.r14, "{label}: r14");
+        assert_eq!(actual.r15, expected.r15, "{label}: r15");
+    }
+
+    #[test]
+    fn subrender_trampolines_preserve_full_ymm_gprs_flags_and_rax() {
+        let has_avx = std::arch::is_x86_feature_detected!("avx");
+        // Test both AVX path (when CPU/OS supports it, including lazy 0->2 init)
+        // and the forced SSE fallback path (state = 1).
+        let modes: &[(&str, u8, bool)] = if has_avx {
+            &[("avx-lazy", 0, true), ("avx-cached", 2, true), ("sse-fallback", 1, false)]
+        } else {
+            &[("sse-lazy", 0, false), ("sse-fallback", 1, false)]
+        };
+
+        for &(mode_name, init_state, full_ymm) in modes {
+            let _guard = TrampolineTestGuard::enter(init_state, true);
+            let flags_pattern = STATUS_FLAGS_MASK; // CF|PF|AF|ZF|SF|OF all set
+
+            // 1. Direct `larp_track_cell`
+            let entry_key = 0x55AA_1000usize + init_state as usize;
+            let expected_cell = track_cell(entry_key, 6, 1) as usize as u64;
+            let in_regs = canary_regs(flags_pattern);
+            let mut out_regs = zeroed_regs();
+            let spec = CallSpec {
+                target: larp_track_cell as *const () as usize,
+                arg1: entry_key,
+                arg2: 6,
+                arg3: 1,
+                push_args: 1,
+                use_avx: u64::from(full_ymm),
+            };
+            unsafe { larp_test_invoke_with_canaries(&spec, &in_regs, &mut out_regs) };
+            assert_eq!(out_regs.rax, expected_cell, "{mode_name} larp_track_cell: rax must return cell ptr");
+            assert_eq!(out_regs.rflags & STATUS_FLAGS_MASK, flags_pattern, "{mode_name} larp_track_cell: flags");
+            assert_non_rax_gprs_eq(&in_regs, &out_regs, mode_name);
+            assert_simd_eq(&in_regs, &out_regs, full_ymm, &format!("{mode_name} larp_track_cell"));
+
+            // 2. Direct `larp_shadow_view`
+            let mut src_view = [0u8; 32];
+            for (i, b) in src_view.iter_mut().enumerate() {
+                *b = 0xA0u8.wrapping_add(i as u8);
+            }
+            let view_table: [usize; 4] = [0, 0, src_view.as_ptr() as usize, 0];
+            let row_storage: [usize; 1] = [view_table.as_ptr() as usize];
+            let row_addr = row_storage.as_ptr() as usize;
+            let expected_view = shadow_view(row_addr, 96, 2) as u64;
+
+            let in_regs = canary_regs(0x0041); // CF | ZF
+            let mut out_regs = zeroed_regs();
+            let spec = CallSpec {
+                target: larp_shadow_view as *const () as usize,
+                arg1: row_addr,
+                arg2: 96,
+                arg3: 2,
+                push_args: 1,
+                use_avx: u64::from(full_ymm),
+            };
+            unsafe { larp_test_invoke_with_canaries(&spec, &in_regs, &mut out_regs) };
+            assert_eq!(out_regs.rax, expected_view, "{mode_name} larp_shadow_view: rax must return view ptr");
+            assert_eq!(out_regs.rflags & STATUS_FLAGS_MASK, 0x0041, "{mode_name} larp_shadow_view: flags");
+            assert_non_rax_gprs_eq(&in_regs, &out_regs, mode_name);
+            assert_simd_eq(&in_regs, &out_regs, full_ymm, &format!("{mode_name} larp_shadow_view"));
+            let copied = unsafe { std::slice::from_raw_parts(out_regs.rax as *const u8, 32) };
+            assert_eq!(copied, &src_view);
+        }
+    }
+
+    #[test]
+    fn subrender_wrappers_preserve_ymm_rax_and_flags() {
+        let full_ymm = std::arch::is_x86_feature_detected!("avx");
+        let _guard = TrampolineTestGuard::enter(if full_ymm { 2 } else { 1 }, true);
+
+        // Backing record with 10 qwords (5 first_use + 5 worker_xrec) for fast-path tests
+        // and distinct key address for slow-path tests.
+        let mut record = [0u64; 10];
+        let rec_addr = record.as_mut_ptr() as usize as u64;
+
+        for &slot in &[2u64, 6u64] {
+            let tag = if slot < 5 { "fast" } else { "slow" };
+            let sentinel_first = 0xCAFE_BABE_0000_0001u64 ^ slot;
+            let sentinel_second = 0xDEAD_BEEF_0000_0002u64 ^ slot;
+
+            // store_first: [record, slot, 0] = r12
+            let mut in_regs = canary_regs(STATUS_FLAGS_MASK);
+            in_regs.r13 = rec_addr;
+            in_regs.rdi = slot;
+            in_regs.r12 = sentinel_first;
+            let mut out_regs = zeroed_regs();
+            let spec = CallSpec {
+                target: larp_track_store_first as *const () as usize,
+                arg1: 0,
+                arg2: 0,
+                arg3: 0,
+                push_args: 0,
+                use_avx: u64::from(full_ymm),
+            };
+            unsafe { larp_test_invoke_with_canaries(&spec, &in_regs, &mut out_regs) };
+            assert_eq!(out_regs.rax, in_regs.rax, "store_first ({tag}): rax");
+            assert_eq!(out_regs.rflags & STATUS_FLAGS_MASK, STATUS_FLAGS_MASK, "store_first ({tag}): flags");
+            assert_non_rax_gprs_eq(&in_regs, &out_regs, &format!("store_first ({tag})"));
+            assert_simd_eq(&in_regs, &out_regs, full_ymm, &format!("store_first ({tag})"));
+
+            // load_first: r12 = [record, slot, 0]
+            let mut in_regs = canary_regs(0x0881); // OF | SF | CF
+            in_regs.r13 = rec_addr;
+            in_regs.rdi = slot;
+            in_regs.r12 = 0;
+            let mut out_regs = zeroed_regs();
+            let spec = CallSpec {
+                target: larp_track_load_first as *const () as usize,
+                arg1: 0,
+                arg2: 0,
+                arg3: 0,
+                push_args: 0,
+                use_avx: u64::from(full_ymm),
+            };
+            unsafe { larp_test_invoke_with_canaries(&spec, &in_regs, &mut out_regs) };
+            assert_eq!(out_regs.rax, in_regs.rax, "load_first ({tag}): rax");
+            assert_eq!(out_regs.r12, sentinel_first, "load_first ({tag}): r12");
+            assert_eq!(out_regs.rflags & STATUS_FLAGS_MASK, 0x0881, "load_first ({tag}): flags");
+            let mut expected = in_regs.clone();
+            expected.r12 = sentinel_first;
+            assert_non_rax_gprs_eq(&expected, &out_regs, &format!("load_first ({tag})"));
+            assert_simd_eq(&in_regs, &out_regs, full_ymm, &format!("load_first ({tag})"));
+
+            // store_second: [record, slot, 1] = rbx
+            let mut in_regs = canary_regs(STATUS_FLAGS_MASK);
+            in_regs.r14 = rec_addr;
+            in_regs.r12 = slot;
+            in_regs.rbx = sentinel_second;
+            let mut out_regs = zeroed_regs();
+            let spec = CallSpec {
+                target: larp_track_store_second as *const () as usize,
+                arg1: 0,
+                arg2: 0,
+                arg3: 0,
+                push_args: 0,
+                use_avx: u64::from(full_ymm),
+            };
+            unsafe { larp_test_invoke_with_canaries(&spec, &in_regs, &mut out_regs) };
+            assert_eq!(out_regs.rax, in_regs.rax, "store_second ({tag}): rax");
+            assert_eq!(out_regs.rflags & STATUS_FLAGS_MASK, STATUS_FLAGS_MASK, "store_second ({tag}): flags");
+            assert_non_rax_gprs_eq(&in_regs, &out_regs, &format!("store_second ({tag})"));
+            assert_simd_eq(&in_regs, &out_regs, full_ymm, &format!("store_second ({tag})"));
+
+            // load_second: rbx = [record, slot, 1]
+            let mut in_regs = canary_regs(0x0054); // ZF | AF | PF
+            in_regs.r14 = rec_addr;
+            in_regs.r12 = slot;
+            in_regs.rbx = 0;
+            let mut out_regs = zeroed_regs();
+            let spec = CallSpec {
+                target: larp_track_load_second as *const () as usize,
+                arg1: 0,
+                arg2: 0,
+                arg3: 0,
+                push_args: 0,
+                use_avx: u64::from(full_ymm),
+            };
+            unsafe { larp_test_invoke_with_canaries(&spec, &in_regs, &mut out_regs) };
+            assert_eq!(out_regs.rax, in_regs.rax, "load_second ({tag}): rax");
+            assert_eq!(out_regs.rbx, sentinel_second, "load_second ({tag}): rbx");
+            assert_eq!(out_regs.rflags & STATUS_FLAGS_MASK, 0x0054, "load_second ({tag}): flags");
+            let mut expected = in_regs.clone();
+            expected.rbx = sentinel_second;
+            assert_non_rax_gprs_eq(&expected, &out_regs, &format!("load_second ({tag})"));
+            assert_simd_eq(&in_regs, &out_regs, full_ymm, &format!("load_second ({tag})"));
+
+            // clear_second: [record, slot, 1] = 0
+            let mut in_regs = canary_regs(STATUS_FLAGS_MASK);
+            in_regs.r13 = rec_addr;
+            in_regs.rdi = slot;
+            let mut out_regs = zeroed_regs();
+            let spec = CallSpec {
+                target: larp_track_clear_second as *const () as usize,
+                arg1: 0,
+                arg2: 0,
+                arg3: 0,
+                push_args: 0,
+                use_avx: u64::from(full_ymm),
+            };
+            unsafe { larp_test_invoke_with_canaries(&spec, &in_regs, &mut out_regs) };
+            assert_eq!(out_regs.rax, in_regs.rax, "clear_second ({tag}): rax");
+            assert_eq!(out_regs.rflags & STATUS_FLAGS_MASK, STATUS_FLAGS_MASK, "clear_second ({tag}): flags");
+            assert_non_rax_gprs_eq(&in_regs, &out_regs, &format!("clear_second ({tag})"));
+            assert_simd_eq(&in_regs, &out_regs, full_ymm, &format!("clear_second ({tag})"));
+
+            // clear_first: [record, slot, 0] = 0
+            let mut in_regs = canary_regs(0x0805); // OF | PF | CF
+            in_regs.r14 = rec_addr;
+            in_regs.r12 = slot;
+            let mut out_regs = zeroed_regs();
+            let spec = CallSpec {
+                target: larp_track_clear_first as *const () as usize,
+                arg1: 0,
+                arg2: 0,
+                arg3: 0,
+                push_args: 0,
+                use_avx: u64::from(full_ymm),
+            };
+            unsafe { larp_test_invoke_with_canaries(&spec, &in_regs, &mut out_regs) };
+            assert_eq!(out_regs.rax, in_regs.rax, "clear_first ({tag}): rax");
+            assert_eq!(out_regs.rflags & STATUS_FLAGS_MASK, 0x0805, "clear_first ({tag}): flags");
+            assert_non_rax_gprs_eq(&in_regs, &out_regs, &format!("clear_first ({tag})"));
+            assert_simd_eq(&in_regs, &out_regs, full_ymm, &format!("clear_first ({tag})"));
+
+            // Verify both slots were cleared to 0
+            if slot < 5 {
+                assert_eq!(record[slot as usize], 0);
+                assert_eq!(record[5 + slot as usize], 0);
+            } else {
+                unsafe {
+                    assert_eq!((*track_cell(rec_addr as usize, slot as usize, 0)).load(Ordering::Relaxed), 0);
+                    assert_eq!((*track_cell(rec_addr as usize, slot as usize, 1)).load(Ordering::Relaxed), 0);
+                }
+            }
+        }
+
+        // Shadow view wrappers (fast path eax=16 < 80, slow path eax=96 >= 80)
+        let mut src_view = [0x5Au8; 32];
+        src_view[0] = 0x11;
+        src_view[31] = 0x99;
+        let views_arr: [usize; 3] = [0, src_view.as_ptr() as usize, 0];
+        // Row with 5 slots of 16 bytes each ({views_ptr, count})
+        let row_slots: [[usize; 2]; 5] = [
+            [views_arr.as_ptr() as usize, 3],
+            [views_arr.as_ptr() as usize, 3],
+            [0, 0],
+            [0, 0],
+            [0, 0],
+        ];
+        let row_addr = row_slots.as_ptr() as usize as u64;
+
+        for &(wrapper, name, is_r12) in &[
+            (larp_shadow_view_r12 as *const () as usize, "shadow_view_r12", true),
+            (larp_shadow_view_r15 as *const () as usize, "shadow_view_r15", false),
+        ] {
+            for &scaled in &[16u64, 96u64] {
+                let mut in_regs = canary_regs(STATUS_FLAGS_MASK);
+                in_regs.rax = scaled;
+                in_regs.rdx = row_addr;
+                in_regs.rcx = 1;
+                let mut out_regs = zeroed_regs();
+                let spec = CallSpec {
+                    target: wrapper,
+                    arg1: 0,
+                    arg2: 0,
+                    arg3: 0,
+                    push_args: 0,
+                    use_avx: u64::from(full_ymm),
+                };
+                unsafe { larp_test_invoke_with_canaries(&spec, &in_regs, &mut out_regs) };
+                assert_eq!(out_regs.rflags & STATUS_FLAGS_MASK, STATUS_FLAGS_MASK, "{name} scaled={scaled}: flags");
+                assert_simd_eq(&in_regs, &out_regs, full_ymm, &format!("{name} scaled={scaled}"));
+                let got_ptr = if is_r12 { out_regs.r12 } else { out_regs.r15 };
+                if scaled < 80 {
+                    assert_eq!(got_ptr, src_view.as_ptr() as usize as u64, "{name} fast ptr");
+                } else {
+                    let copied = unsafe { std::slice::from_raw_parts(got_ptr as *const u8, 32) };
+                    assert_eq!(copied, &src_view, "{name} slow view bytes");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn subrender_trampolines_have_valid_seh_pdata_entries() {
+        #[repr(C)]
+        struct RuntimeFunction {
+            begin_address: u32,
+            end_address: u32,
+            unwind_data: u32,
+        }
+        #[repr(C, align(16))]
+        struct Win64Context {
+            raw: [u8; 0x4D0],
+        }
+        impl Win64Context {
+            fn new() -> Self {
+                Self { raw: [0; 0x4D0] }
+            }
+            fn set_u64(&mut self, offset: usize, val: u64) {
+                self.raw[offset..offset + 8].copy_from_slice(&val.to_le_bytes());
+            }
+            fn get_u64(&self, offset: usize) -> u64 {
+                u64::from_le_bytes(self.raw[offset..offset + 8].try_into().unwrap())
+            }
+        }
+        const CTX_RSP: usize = 0x98;
+        const CTX_RBP: usize = 0xA0;
+        const CTX_RIP: usize = 0xF8;
+
+        unsafe extern "system" {
+            fn RtlLookupFunctionEntry(
+                control_pc: u64,
+                image_base: *mut u64,
+                history_table: *mut std::ffi::c_void,
+            ) -> *const RuntimeFunction;
+            fn RtlVirtualUnwind(
+                handler_type: u32,
+                image_base: u64,
+                control_pc: u64,
+                function_entry: *const RuntimeFunction,
+                context_record: *mut Win64Context,
+                handler_data: *mut *mut std::ffi::c_void,
+                establisher_frame: *mut u64,
+                context_pointers: *mut std::ffi::c_void,
+            ) -> *mut std::ffi::c_void;
+        }
+
+        let symbols: &[(&str, usize)] = &[
+            ("larp_track_cell", larp_track_cell as *const () as usize),
+            ("larp_shadow_view", larp_shadow_view as *const () as usize),
+            ("larp_shadow_view_r12", larp_shadow_view_r12 as *const () as usize),
+            ("larp_shadow_view_r15", larp_shadow_view_r15 as *const () as usize),
+            ("larp_track_load_first", larp_track_load_first as *const () as usize),
+            ("larp_track_store_first", larp_track_store_first as *const () as usize),
+            ("larp_track_clear_second", larp_track_clear_second as *const () as usize),
+            ("larp_track_load_second", larp_track_load_second as *const () as usize),
+            ("larp_track_store_second", larp_track_store_second as *const () as usize),
+            ("larp_track_clear_first", larp_track_clear_first as *const () as usize),
+        ];
+
+        for &(name, addr) in symbols {
+            let mut image_base = 0u64;
+            let entry = unsafe { RtlLookupFunctionEntry(addr as u64, &mut image_base, std::ptr::null_mut()) };
+            assert!(!entry.is_null(), "{name} missing Win64 SEH RUNTIME_FUNCTION entry");
+            let rf = unsafe { &*entry };
+            assert!(
+                rf.end_address > rf.begin_address,
+                "{name} invalid RUNTIME_FUNCTION range: {:#x}..{:#x}",
+                rf.begin_address,
+                rf.end_address
+            );
+            assert!(image_base != 0, "{name} returned zero image_base");
+        }
+
+        // Verify RtlVirtualUnwind actually unwinds across dynamic `and rsp, -32`
+        // inside both `larp_track_cell` and `larp_shadow_view` using `.seh_setframe rbp, 48`.
+        for &(name, addr) in &[
+            ("larp_track_cell", larp_track_cell as *const () as usize),
+            ("larp_shadow_view", larp_shadow_view as *const () as usize),
+        ] {
+            let mut image_base = 0u64;
+            let control_pc = (addr + 64) as u64; // past `.seh_endprologue`
+            let entry = unsafe { RtlLookupFunctionEntry(control_pc, &mut image_base, std::ptr::null_mut()) };
+            assert!(!entry.is_null(), "{name}+64 missing RUNTIME_FUNCTION");
+
+            let mut fake_stack = [0u64; 128];
+            let caller_ret = 0x0000_7FF6_1234_5678u64;
+            let caller_rbp = 0x0000_00AA_BBCC_DDEEu64;
+            fake_stack[102] = caller_ret; // [rbp + 16]
+            fake_stack[101] = 0x202;      // [rbp + 8] saved RFLAGS
+            fake_stack[100] = caller_rbp; // [rbp + 0] saved RBP
+            let rbp = (&fake_stack[100] as *const u64) as u64;
+            let dynamic_rsp = (rbp - 48 - 0x240) & !31u64;
+
+            let mut ctx = Win64Context::new();
+            ctx.set_u64(CTX_RIP, control_pc);
+            ctx.set_u64(CTX_RBP, rbp);
+            ctx.set_u64(CTX_RSP, dynamic_rsp);
+
+            let mut handler_data = std::ptr::null_mut();
+            let mut establisher = 0u64;
+            unsafe {
+                RtlVirtualUnwind(
+                    0,
+                    image_base,
+                    control_pc,
+                    entry,
+                    &mut ctx,
+                    &mut handler_data,
+                    &mut establisher,
+                    std::ptr::null_mut(),
+                );
+            }
+            assert_eq!(ctx.get_u64(CTX_RIP), caller_ret, "{name}: RtlVirtualUnwind recovered wrong RIP");
+            assert_eq!(ctx.get_u64(CTX_RBP), caller_rbp, "{name}: RtlVirtualUnwind recovered wrong RBP");
+            assert_eq!(
+                ctx.get_u64(CTX_RSP),
+                (&fake_stack[103] as *const u64) as u64,
+                "{name}: RtlVirtualUnwind recovered wrong RSP"
+            );
+        }
+    }
 }
