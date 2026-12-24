@@ -590,8 +590,6 @@ impl Module {
             }
         }
         self.drop_dead_insts(&self.effects());
-        // The removed abort path may have held the only discard call.
-        self.drop_unused_functions();
         true
     }
 }
@@ -921,5 +919,69 @@ mod tests {
             m.terminate(abort, Term::Ret);
             assert!(!m.strip_bounded_loop_guards(), "side-effecting report exit must be rejected");
         }
+    }
+
+    #[test]
+    fn optimise_all_preserves_side_effecting_stores_after_bounded_loop_strip() {
+        let mut m = Module::default();
+        let [entry, pre, head, latch, done, abort] = std::array::from_fn(|_| m.new_block());
+        let (ty, void) = (m.int(32), m.void());
+        let unused_ty = m.func_ty(ty, vec![ty]);
+        let store_ty = m.func_ty(void, vec![ty]);
+        let atomic_ty = m.func_ty(ty, vec![ty]);
+
+        // An unused pure function before the side-effecting DXIL intrinsics:
+        // compacting `self.funcs` early used to shift these call indices down
+        // against a stale `effects` table and delete the stores.
+        let _unused_pure = m.function("dx.op.unary.f32", unused_ty, Some(Attr::ReadNone), false);
+        let tex_store = m.function("dx.op.textureStore.f32", store_ty, Some(Attr::NoUnwind), false);
+        let buf_store = m.function("dx.op.bufferStore.f32", store_ty, Some(Attr::NoUnwind), false);
+        let atomic = m.function("dx.op.atomicBinOp.i32", atomic_ty, Some(Attr::NoUnwind), false);
+
+        let (z, one, mask, cap) = (m.i32(0), m.i32(1), m.i32(7), m.i32(16));
+        let n = m.bin(entry, Bin::And, mask, mask);
+        let enter = m.cmp(entry, pred::NE, n, z);
+        m.terminate(entry, Term::CondBr(enter, pre, done));
+        m.terminate(pre, Term::Br(head));
+        let watchdog = m.phi(head, ty);
+        let count = m.phi(head, ty);
+        let next = m.bin(head, Bin::Add, count, one);
+        let more = m.cmp(head, pred::IULT, next, n);
+        m.terminate(head, Term::CondBr(more, latch, done));
+        let tick = m.bin(latch, Bin::Add, watchdog, one);
+        let safe = m.cmp(latch, pred::IULT, tick, cap);
+        m.terminate(latch, Term::CondBr(safe, head, abort));
+        m.set_phi(count, vec![(z, pre), (next, latch)]);
+        m.set_phi(watchdog, vec![(z, pre), (tick, latch)]);
+        m.terminate(abort, Term::Ret);
+
+        m.call(done, tex_store, vec![one]);
+        m.call(done, buf_store, vec![one]);
+        m.call(done, atomic, vec![one]);
+        m.terminate(done, Term::Ret);
+
+        m.optimise(super::super::ALL);
+
+        let called: Vec<&str> = m
+            .blocks
+            .iter()
+            .flat_map(|b| b.body.iter())
+            .filter_map(|&id| match m.insts[id as usize].op {
+                Op::Call(f, _) => Some(m.funcs[f as usize].name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(called.contains(&"dx.op.textureStore.f32"), "textureStore dropped: {called:?}");
+        assert!(called.contains(&"dx.op.bufferStore.f32"), "bufferStore dropped: {called:?}");
+        assert!(called.contains(&"dx.op.atomicBinOp.i32"), "atomicBinOp dropped: {called:?}");
+        assert!(
+            !m.funcs.iter().any(|f| f.name == "dx.op.unary.f32"),
+            "unused pure function should still be dropped at end of optimise(ALL)"
+        );
+        // The bounded loop's watchdog guard must have been stripped.
+        assert!(
+            !m.blocks.iter().any(|b| matches!(b.term, Some(Term::CondBr(_, t, f)) if t == abort || f == abort)),
+            "expected strip_bounded_loop_guards() to fire"
+        );
     }
 }

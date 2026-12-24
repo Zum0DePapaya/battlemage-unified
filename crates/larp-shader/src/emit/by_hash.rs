@@ -87,6 +87,22 @@ pub fn code_key(bytes: &[u8]) -> u64 {
     })
 }
 
+/// Shared memory required by replacement code on every host, keyed by the same
+/// (length, FNV-1a) as [`CODE`]. The last field is the allocation in bytes.
+const LDS_BYTES: &[(usize, u64, u32)] = include!("by_hash/lds_bytes.rs");
+
+fn lds_rule(len: usize, fnv: u64) -> Option<u32> {
+    LDS_BYTES.iter().find(|e| e.0 == len && e.1 == fnv).map(|e| e.2)
+}
+
+/// Only hash candidates. This runs once per lowering attempt, on the original code.
+pub(super) fn lds_bytes(code: &[u8], cs: &crate::native::ComputeIo) -> u32 {
+    if !LDS_BYTES.iter().any(|e| e.0 == code.len()) {
+        return cs.lds_bytes();
+    }
+    lds_rule(code.len(), code_key(code)).unwrap_or_else(|| cs.lds_bytes())
+}
+
 /// What is overridden for one program. The default overrides nothing.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Rules {
@@ -350,6 +366,12 @@ const EXCHANGED_ADDS: &[u64] = include!("by_hash/exchanged_adds.rs");
 /// start but not its end. What the program reads past its view: with the entries.
 const BOUNDED_SCALAR_READS: &[u64] = include!("by_hash/bounded_scalar_reads.rs");
 
+/// Programs whose samples of the console's 2D array dimension read a cube array: the code works
+/// out a face (`v_cubeid`) and adds 8 times the slice, and the title binds a cube array view
+/// (`lower`, `array_kind`). As a 2D array such a read gets nothing: the host gives a program
+/// an empty view where the bound one has another shape. What each reads: with the entries.
+const CUBE_ARRAYS: &[(u64, usize)] = include!("by_hash/cube_arrays.rs");
+
 /// Track B (`!is_intel()`): NVIDIA-only point-sample texel-center nudge (`+1 / (512 * dim)`)
 /// for normalized non-cube `op == 62` samples through constant rounding point samplers.
 const ROUNDED_POINT_SAMPLES: &[u64] = include!("by_hash/rounded_point_samples.rs");
@@ -381,6 +403,8 @@ pub(super) struct Lowering {
     pub exchanged_adds: bool,
     /// [`BOUNDED_SCALAR_READS`].
     pub bounded_scalar_reads: bool,
+    /// [`CUBE_ARRAYS`].
+    pub cube_array_sample: Option<usize>,
     /// [`ROUNDED_POINT_SAMPLES`].
     pub rounded_points: bool,
     /// Table view containing a scalar unsigned UAV: user-data index and table dword.
@@ -403,6 +427,7 @@ fn lowering_of(h: u64) -> Lowering {
         ordered_views: ORDERED_VIEWS.contains(&h),
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
         bounded_scalar_reads: BOUNDED_SCALAR_READS.contains(&h),
+        cube_array_sample: CUBE_ARRAYS.iter().find(|e| e.0 == h).map(|e| e.1),
         rounded_points: rounded_points_for(
             h,
             super::host_nvidia(),
@@ -428,6 +453,7 @@ thread_local! {
             ordered_views: false,
             exchanged_adds: false,
             bounded_scalar_reads: false,
+            cube_array_sample: None,
             rounded_points: false,
             uint_buffer: None,
         }) };
@@ -555,6 +581,60 @@ pub(super) fn intel_pairs_first(
         && stage == crate::native::HwStage::Cs
         && wave64
         && intel_pairs_digest_match(digest)
+}
+
+// CS_TemporalResolve2_Water. Adapted from TibixDev, iceboerg00/larp-amd #720
+// (d13781ef). The two five-tap fallback searches omit the depth-guided
+// taps' ray-ID check. These are byte offsets in this exact program.
+const WATER_RESOLVE: u64 = 0x9a33_a94e_2820_9a2f;
+const WATER_FALLBACK_LOADS: &[usize] = &[
+    0x12244, 0x12294, 0x122d0, 0x12314, 0x1236c,
+    0x1246c, 0x124bc, 0x124f8, 0x1253c, 0x12594,
+];
+// (root table slot, dword in the table), as returned by Lower::table_place.
+const WATER_RADIANCE: (u8, u32) = (1, 13 * 8);
+const WATER_RAY_ID: (u8, u32) = (1, 6 * 8);
+// The center and all 85 guided neighbors mask bit 29 before accepting
+// radiance (first v_and_b32 at 0x5f8). The no-ray sentinel also sets it.
+pub(super) const WATER_REJECT_BIT: u32 = 1 << 29;
+
+pub(super) fn water_ray_load(hash: u64, place: Option<(u8, u32)>) -> bool {
+    hash == WATER_RESOLVE && place == Some(WATER_RAY_ID)
+}
+
+pub(super) fn water_fallback_load(hash: u64, offset: usize) -> bool {
+    hash == WATER_RESOLVE && WATER_FALLBACK_LOADS.contains(&offset)
+}
+
+/// Reuse the ray ID only if the same table already supplies its texture SRV.
+pub(super) fn water_ray_view(
+    radiance: Option<(u8, u32)>,
+    user_data: u8,
+    used: &[crate::UsedResource],
+) -> Option<(u8, u32)> {
+    (radiance == Some(WATER_RADIANCE)
+        && used.iter().any(|u| {
+            u.root == crate::RootType::Table
+                && u.kind == crate::ResourceType::Srv
+                && u.user_data == user_data
+                && (u.slot, u.table_offset_dwords) == WATER_RAY_ID
+                && u.dwords == 8
+        }))
+    .then_some(WATER_RAY_ID)
+}
+
+fn feed_water_fallback(f: &mut Feed, hash: u64) -> bool {
+    if hash != WATER_RESOLVE {
+        return false;
+    }
+    f.u64(18);
+    f.u32(WATER_REJECT_BIT);
+    for (slot, dword) in [WATER_RADIANCE, WATER_RAY_ID] {
+        f.u8(slot);
+        f.u32(dword);
+    }
+    f.list(WATER_FALLBACK_LOADS, |f, &offset| f.usize(offset));
+    true
 }
 
 /// [`rules_for`] of a program no table names.
@@ -793,6 +873,12 @@ fn rules_digest_with_scoped_and_digest(
         f.bool(*every_host);
         any = true;
     }
+    // [`LDS_BYTES`], by the same stored code key
+    if let Some(bytes) = program.and_then(|p| lds_rule(p.code.len(), code_key(&p.code))) {
+        push_tag!(10);
+        f.u32(bytes);
+        any = true;
+    }
     // [`TABLE`], by the code's key
     if r != Rules::default() {
         let Rules { swizzle_exec, unread } = r;
@@ -824,7 +910,7 @@ fn rules_digest_with_scoped_and_digest(
     if l != Lowering::default() {
         let Lowering {
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
-            bounded_scalar_reads, rounded_points, uint_buffer,
+            bounded_scalar_reads, cube_array_sample, rounded_points, uint_buffer,
         } = l;
         push_tag!(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -849,6 +935,10 @@ fn rules_digest_with_scoped_and_digest(
         if bounded_scalar_reads {
             f.u64(9);
         }
+        if let Some(offset) = cube_array_sample {
+            f.u64(13);
+            f.usize(offset);
+        }
         // Only when active (native Windows NVIDIA + listed hash), so Intel/AMD/Wine
         // program keys suffer zero drift.
         if rounded_points {
@@ -862,6 +952,13 @@ fn rules_digest_with_scoped_and_digest(
     }
     if stripped_gone_of(h) {
         push_tag!(6);
+        any = true;
+    }
+    if feed_water_fallback(&mut f, h) {
+        #[cfg(test)]
+        if let Some(log) = tags.as_deref_mut() {
+            log.push(18);
+        }
         any = true;
     }
     // (tag 7 + tag 11 for scoped `emit/rayquery.rs` and `emit/sites/plan.rs`)
@@ -993,7 +1090,8 @@ mod tests {
     /// depend on the order.
     #[test]
     fn tables_name_each_program_once() {
-        let tables: [(&str, Vec<u64>); 13] = [
+        let tables: [(&str, Vec<u64>); 14] = [
+            ("CUBE_ARRAYS", CUBE_ARRAYS.iter().map(|e| e.0).collect()),
             ("TABLE", TABLE.iter().map(|e| e.0).collect()),
             ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
             ("OWN_BARRIERS", OWN_BARRIERS.iter().map(|e| e.0).collect()),
@@ -1341,6 +1439,7 @@ mod tests {
             .iter()
             .map(|e| e.0)
             .chain(OWN_BARRIERS.iter().map(|e| e.0))
+            .chain(CUBE_ARRAYS.iter().map(|e| e.0))
             .chain(IDLE_LDS_READS.iter().copied())
             .chain(ALIKE.iter().copied())
             .chain(HALF_WAVE_LDS.iter().copied())
@@ -1350,7 +1449,7 @@ mod tests {
             .chain(ORDERED_VIEWS.iter().copied())
             .chain(EXCHANGED_ADDS.iter().copied())
             .chain(STRIPPED_GONE.iter().copied())
-            .chain([0x9991e29feaa26e3e, 0x67353810417f6c19, 0x4e9b58cc637d9272])
+            .chain([0x9991e29feaa26e3e, 0x67353810417f6c19, 0x4e9b58cc637d9272, WATER_RESOLVE])
             .chain(super::super::sites::table_hashes())
             .collect();
         all_hashes.sort_unstable();
@@ -1372,6 +1471,7 @@ mod tests {
                     && lowering_of(h1) == lowering_of(h2)
                     && idle_lds_reads_of(h1) == idle_lds_reads_of(h2)
                     && stripped_gone_of(h1) == stripped_gone_of(h2)
+                    && (h1 == WATER_RESOLVE) == (h2 == WATER_RESOLVE)
                     && site_digest(h1) == site_digest(h2);
                 assert_eq!(d1 == d2, eq_vals, "digest equality mismatch for {h1:#018x} vs {h2:#018x}");
             }
@@ -1740,5 +1840,95 @@ mod w3a_tests {
             assert!(tags.contains(&4), "NVIDIA must emit tag 4 for H: {tags:?}");
             assert_ne!(d_nv, NO_RULES);
         }
+    }
+
+    #[test]
+    fn cube_array_programs_reach_the_lowering() {
+        assert_eq!(CUBE_ARRAYS.len(), 6);
+        for &(h, offset) in CUBE_ARRAYS {
+            assert_eq!(lowering_of(h).cube_array_sample, Some(offset));
+        }
+        assert_eq!(lowering_of(0).cube_array_sample, None);
+    }
+
+    #[test]
+    fn reflection_lds_and_code_rules_are_well_formed_and_keyed() {
+        const OPAQUE: u64 = 0x425f_4f8e_ab8c_7578; // 71883e40620a567a
+        const ALPHA: u64 = 0x4a91_3b36_d8c4_f41d;  // 34992f2b65a789a5
+        const STD: u64 = 0x5760_82ff_a6c8_171c;    // 63381c3250b287fa
+        const FULL: u64 = 0x0af3_8db4_05c5_9ec3;   // ff6fdf23ce0b9048
+        const WATER: u64 = 0x50dd_1599_dd20_8467;  // 9a33a94e28209a2f
+
+        let header = crate::native::ComputeIo {
+            rsrc2: 3 << 15,
+            threads: [8, 8, 1],
+        };
+        assert_eq!(header.lds_bytes(), 1536);
+
+        for &(len, fnv, bytes) in LDS_BYTES {
+            assert!(CODE.iter().any(|r| r.len == len && r.fnv == fnv && r.every_host));
+            assert!(bytes != 0 && bytes % 512 == 0 && bytes <= 32 * 1024);
+            assert_eq!(LDS_BYTES.iter().filter(|e| (e.0, e.1) == (len, fnv)).count(), 1);
+        }
+
+        for (len, fnv, count, allocation) in [
+            (8512usize, OPAQUE, 10usize, Some(4608u32)),
+            (9728, ALPHA, 15, Some(4608)),
+            (5504, STD, 10, None),
+            (14336, FULL, 10, None),
+            (78528, WATER, 5, None),
+        ] {
+            assert_eq!(lds_rule(len, fnv), allocation);
+            let matching: Vec<&Code> = CODE.iter().filter(|r| r.len == len && r.fnv == fnv).collect();
+            assert_eq!(matching.len(), count);
+            let mut occupied = vec![false; len];
+            for r in matching {
+                assert!(r.every_host);
+                assert_eq!((r.from % 4, r.to % 4), (0, 0));
+                assert!(r.from < r.to && r.to <= len);
+                assert!(r.words.len() * 4 <= r.to - r.from);
+                assert!(!occupied[r.from..r.to].contains(&true));
+                occupied[r.from..r.to].fill(true);
+            }
+            let unrelated = vec![0u8; len];
+            assert_eq!(lds_bytes(&unrelated, &header), 1536);
+        }
+    }
+
+    #[test]
+    fn water_fallback_only_guards_two_five_tap_searches_and_keys_tag18() {
+        for base in [0x12244usize, 0x1246c] {
+            for delta in [0, 0x50, 0x8c, 0xd0, 0x128] {
+                let offset = base + delta;
+                assert!(water_fallback_load(0x9a33_a94e_2820_9a2f, offset));
+                assert!(!water_fallback_load(WATER_RESOLVE ^ 1, offset));
+            }
+        }
+        assert!(!water_fallback_load(WATER_RESOLVE, 0x112bc));
+        assert!(!water_fallback_load(WATER_RESOLVE, 0x127b8));
+
+        let mut tags = Vec::new();
+        let mut cs = cs_program(false, [64, 1, 1]);
+        cs.code = 0xBF81_0000u32.to_le_bytes().to_vec();
+        let d = rules_digest(WATER_RESOLVE, Some(&cs), Rules::default(), false, Some(&mut tags));
+        assert!(tags.contains(&18), "WATER_RESOLVE must emit tag 18: {tags:?}");
+        assert_ne!(d, NO_RULES);
+
+        let id = crate::UsedResource {
+            kind: crate::ResourceType::Srv,
+            root: crate::RootType::Table,
+            table_offset_dwords: 48,
+            lower_bound: 6,
+            stride: 0,
+            dwords: 8,
+            user_data: 4,
+            slot: 1,
+        };
+        let color = Some((1, 104));
+        assert!(water_ray_load(WATER_RESOLVE, Some((1, 48))));
+        assert!(!water_ray_load(WATER_RESOLVE ^ 1, Some((1, 48))));
+        assert_eq!(water_ray_view(color, 4, &[id]), Some((1, 48)));
+        assert_eq!(water_ray_view(color, 4, &[]), None);
+        assert_eq!(water_ray_view(Some((2, 104)), 4, &[id]), None);
     }
 }

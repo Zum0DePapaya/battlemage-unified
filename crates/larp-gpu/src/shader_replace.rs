@@ -2119,57 +2119,56 @@ mod shadow_ray_tile_sync_tests {
         assert!(ordered(&code, "_67[0u] = _5529;", "_67[0u]", 1));
     }
 
+    fn assert_tile_handoff(source: &str, value: &str, leader: &str, old: &str) {
+        assert!(source.contains("[WaveSize(32)]") && source.contains("[numthreads(32, 1, 1)]"));
+        let (_, tail) = source
+            .split_once(&format!("tile_entry = {value};"))
+            .expect("tile_entry assignment");
+        let call = format!("uint atlas_entry = shadow_rays_tile_entry(tile_entry, {leader});");
+        let (_, stores) = tail.split_once(&call).expect("shadow_rays_tile_entry handoff");
+        assert!(stores.contains("255u < atlas_entry") && stores.contains("4294967040u + atlas_entry"));
+        assert!(!source.contains(old), "stale groupshared tile entry read `{old}` must be removed");
+    }
+
     #[test]
     fn half() {
-        let code = body(include_str!(
-            "../../../shaders/replace/002e93a6cc2aa355.compute.hlsl"
-        ));
-        assert!(ordered(&code, "_79[512u] = _17861;", "_79[512u]", 2));
+        let source = include_str!("../../../shaders/replace/002e93a6cc2aa355.compute.hlsl");
+        assert_tile_handoff(source, "_17861", "0u", "_79[512u]");
+        assert!(!source.contains("groupshared uint _79[640];"));
+        let helper = include_str!("../../../shaders/replace/trace_shadow_rays.hlsli");
+        assert!(helper.contains("WaveActiveBallot(true).x & (1u << leader)"));
+        assert!(helper.contains("WaveReadLaneAt(entry, live ? leader : WaveGetLaneIndex())"));
+        assert!(helper.contains("return live ? value : 0u;"));
+        assert!(helper.contains("static RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> intel_rq;"));
     }
 
     #[test]
     fn quarter() {
-        let code = body(include_str!(
-            "../../../shaders/replace/0e64f14fae060d04.compute.hlsl"
-        ));
-        assert!(code.contains("uint _19578 = (_19174 + 2080u) >> 2u;"));
-        assert!(ordered(
-            &code,
-            "_91[(_19174 + 2080u) >> 2u] = _19544;",
-            "_91[_19578]",
-            2
-        ));
+        let source = include_str!("../../../shaders/replace/0e64f14fae060d04.compute.hlsl");
+        assert_tile_handoff(source, "_19544", "_261 << 3u", "_91[_19578]");
     }
 
     #[test]
     fn eighth() {
-        let code = body(include_str!(
-            "../../../shaders/replace/96ccb14ef981fd85.compute.hlsl"
-        ));
-        assert!(code.contains("uint _22651 = (_22213 + 2112u) >> 2u;"));
-        assert!(ordered(
-            &code,
-            "_92[(_22213 + 2112u) >> 2u] = _22614;",
-            "_92[_22651]",
-            2
-        ));
+        let source = include_str!("../../../shaders/replace/96ccb14ef981fd85.compute.hlsl");
+        assert_tile_handoff(source, "_22614", "_237 << 3u", "_92[_22651]");
     }
 
     #[test]
     fn full_adaptive() {
-        let code = body(include_str!(
-            "../../../shaders/replace/dbdbf36298727135.compute.hlsl"
-        ));
-        assert!(ordered(&code, "_77[512u] = _33649;", "_77[512u]", 2));
-        let (before, after) = code.split_once(SYNC).expect("tile barrier");
-        let (outer, lanes) = before.split_once("if (_35269)").expect("outer lane branch");
+        let source = include_str!("../../../shaders/replace/dbdbf36298727135.compute.hlsl");
+        assert_tile_handoff(source, "_33649", "0u", "_77[512u]");
+        assert!(!source.contains("groupshared uint _77[640];"));
+        let code = body(source);
+        let (outer, rest) = code.split_once("if (_35269)").expect("outer lane branch");
         assert!(outer.contains("bool runTail = false;"));
+        assert!(outer.contains("uint tile_entry = 0u;"));
         assert_eq!(code.matches("runTail").count(), 3);
+        let (lanes, tail) = rest.split_once("if (runTail){").expect("guarded tail");
         let (_, producer) = lanes.split_once("if (_35315){").expect("inner lane branch");
         assert!(producer.contains("runTail = true;}_35267 = _36554;}else{_35267 = _36543;}"));
-        let tail = after.strip_prefix("if (runTail){").expect("guarded tail");
-        let (inputs, _) = tail.split_once("_77[512u]").expect("tile read");
-        assert!(!inputs.contains('}'), "read escaped runTail");
+        let (inputs, _) = tail.split_once("shadow_rays_tile_entry(tile_entry, 0u)").expect("tile handoff");
+        assert!(!inputs.contains('}'), "handoff escaped runTail");
         for (operand, usage) in [
             ("_33227", "_33777 = 0.5f + float(_33227);"),
             ("_33228", "_33660 = float(_33228);"),
@@ -2195,10 +2194,13 @@ mod shadow_ray_tile_sync_tests {
         assert!(source.contains("groupshared uint larc_tile_part[2][7];"));
         let code = body(source);
         assert!(code.contains("uint larc_wave = _108 >> 5u;"));
-        // _315 must be snapshotted before either wave32 clears the tile record texture.
-        let (_, after_snap) = code.split_once("uint _315 = WaveReadLaneFirst(asuint(_276.x));").expect("_315 snapshot");
-        let (before_clear, _) = after_snap.split_once("= 0.0f.xxxx;").expect("tile record clear");
-        assert!(before_clear.contains(SYNC), "_315 snapshot must sync before tile record clear");
+        // Tile flags UAV must not be cleared early or written from both waves;
+        // single writer lane 0 writes the final combined tileFlags once.
+        assert!(!code.contains("= 0.0f.xxxx;"), "early tile flags clear races the other wave");
+        assert_eq!(source.matches("heap_rwtex2d_float(_13697)").count(), 1);
+        assert!(source.contains("uint tileFlags = (_315 & 16u) | (_13684 ? 2u : 0u);"));
+        assert!(source.contains("tileFlags |= 1u;"));
+        assert!(source.contains("heap_rwtex2d_float(_13697)[uint2(_274, _275)] = asfloat(tileFlags);"));
         // Simple-path vote _13684 must combine both wave32s via larc_tile_vote.
         assert!(code.contains(&format!("larc_tile_vote[larc_wave] = (_13675 != 0u) ? 1u : 0u;}}{SYNC}bool _13684 = (larc_tile_vote[0u] | larc_tile_vote[1u]) != 0u;")));
         // Tile agreement votes, min, sums, near-distance min, and count vote must reduce across both wave32s.

@@ -3681,18 +3681,29 @@ fn amd_host() -> bool {
 }
 
 /// What a warm-bad entry depends on besides the title: the translator with
-/// its settings, the crate build, the host vendor and its driver's version.
-/// A translator or driver update retries guarded pipelines automatically;
-/// bare-key lines apply regardless.
+/// its settings, the crate build, the host vendor, its driver's version, and
+/// the active replacement shaders' identity. A translator, replacement, or
+/// driver update retries guarded pipelines automatically; bare-key lines
+/// apply regardless.
 fn warm_fingerprint() -> String {
+    warm_fingerprint_for(
+        amd_host(),
+        crate::host::is_intel(),
+        driver_version(),
+        &crate::shader_replace::identity(),
+    )
+}
+
+fn warm_fingerprint_for(amd: bool, intel: bool, driver: i64, replacements: &[u8; 32]) -> String {
     let mut h = blake3::Hasher::new();
     for source in larp_shader::sources() {
         h.update(&(source.len() as u64).to_le_bytes());
         h.update(source.as_bytes());
     }
     h.update(env!("CARGO_PKG_VERSION").as_bytes());
-    h.update(&[u8::from(amd_host())]);
-    h.update(&driver_version().to_le_bytes());
+    h.update(&[u8::from(amd), u8::from(intel)]);
+    h.update(&driver.to_le_bytes());
+    h.update(replacements);
     h.finalize().to_hex()[..16].to_owned()
 }
 
@@ -4912,6 +4923,21 @@ mod tests {
         assert_eq!(a.len(), 16);
         assert!(is_hex(&a, 16));
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn warm_fingerprint_changes_with_intel_flag_and_shader_replace_identity() {
+        let rep0 = [0x11u8; 32];
+        let mut rep1 = rep0;
+        rep1[0] ^= 0x80;
+        let base = warm_fingerprint_for(false, false, 12345, &rep0);
+        let intel = warm_fingerprint_for(false, true, 12345, &rep0);
+        let replaced = warm_fingerprint_for(false, false, 12345, &rep1);
+        assert_eq!(base.len(), 16);
+        assert!(is_hex(&base, 16));
+        assert_ne!(base, intel, "flipping Intel host flag must change warm-bad fingerprint");
+        assert_ne!(base, replaced, "changing shader-replace identity must change warm-bad fingerprint");
+        assert_ne!(intel, replaced);
     }
 
     #[test]

@@ -8290,6 +8290,13 @@ impl State {
         if let Some(role) = shadow_role {
             crate::shadow_atlas::restore_before_trace(list, self, role);
         }
+        if crate::host::is_intel_xe_lpg_uma() {
+            let counter_buf = counter
+                .as_ref()
+                .map(|(s, _)| &s.buffer)
+                .filter(|&c| c != &bounded);
+            emit_xe_lpg_indirect_args_barrier(list, &bounded, counter_buf);
+        }
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {
@@ -10531,6 +10538,109 @@ fn clamp_direct_dispatch(groups: [u32; 3], has_group_base: bool) -> ([u32; 3], b
     let [x, y, z] = groups;
     let out = [if has_group_base { x } else { x.min(limit) }, y.min(limit), z.min(limit)];
     (out, out != groups)
+}
+
+/// Pure gate predicate for the Intel Xe-LPG UMA (`0x7dxx`) indirect arguments
+/// buffer barrier: strictly native Windows Intel Meteor Lake / Arrow Lake UMA.
+#[cfg_attr(not(test), allow(dead_code))]
+fn xe_lpg_indirect_args_barrier_enabled_for(is_intel: bool, vendor: u32, device_id: u32) -> bool {
+    is_intel && crate::host::is_xe_lpg_uma_device(vendor, device_id)
+}
+
+/// Emits a per-buffer barrier exposing GPU-written indirect argument (and
+/// optional counter) buffers to `ExecuteIndirect` on Intel Xe-LPG UMA (`0x7dxx`)
+/// iGPUs. Strictly gated by `crate::host::is_intel_xe_lpg_uma()` at the call site.
+fn emit_xe_lpg_indirect_args_barrier(
+    list: &HostList,
+    args_buf: &ID3D12Resource,
+    counter_buf: Option<&ID3D12Resource>,
+) {
+    list.noted_barrier();
+    if crate::host::enhanced_barriers_supported() {
+        let make = |res: &ID3D12Resource| D3D12_BUFFER_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_ALL_SHADING,
+            SyncAfter: D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
+            AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            AccessAfter: D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
+            pResource: std::mem::ManuallyDrop::new(Some(res.clone())),
+            Offset: 0,
+            Size: u64::MAX,
+        };
+        let mut barriers = [make(args_buf), D3D12_BUFFER_BARRIER::default()];
+        let mut count = 1u32;
+        if let Some(cnt) = counter_buf {
+            barriers[1] = make(cnt);
+            count = 2;
+        }
+        let group = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_BUFFER,
+            NumBarriers: count,
+            Anonymous: D3D12_BARRIER_GROUP_0 {
+                pBufferBarriers: barriers.as_ptr(),
+            },
+        };
+        // SAFETY: `list.list7()` is open and `barriers` stay alive through the call.
+        unsafe { list.list7().Barrier(&[group]) };
+        for b in barriers.iter_mut().take(count as usize) {
+            // SAFETY: each populated slot owns a cloned COM reference created above.
+            unsafe { std::mem::ManuallyDrop::drop(&mut b.pResource) };
+        }
+    } else {
+        let make_uav = |res: &ID3D12Resource| D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                    pResource: std::mem::ManuallyDrop::new(Some(res.clone())),
+                }),
+            },
+        };
+        let mut barriers = [make_uav(args_buf), D3D12_RESOURCE_BARRIER::default()];
+        let mut count = 1usize;
+        if let Some(cnt) = counter_buf {
+            barriers[1] = make_uav(cnt);
+            count = 2;
+        }
+        // SAFETY: `list.list()` is open and `barriers` stay alive through the call.
+        unsafe { list.list().ResourceBarrier(&barriers[..count]) };
+        for b in barriers.iter_mut().take(count) {
+            // SAFETY: each populated slot owns a cloned COM UAV barrier created above.
+            unsafe {
+                std::mem::ManuallyDrop::drop(&mut (*b.Anonymous.UAV).pResource);
+                std::mem::ManuallyDrop::drop(&mut b.Anonymous.UAV);
+            }
+        }
+    }
+}
+
+#[test]
+fn xe_lpg_indirect_args_barrier_gates_strictly_to_intel_0x7dxx() {
+    use crate::host::{AMD, INTEL};
+    const NVIDIA: u32 = 0x10de;
+    for dev in [0x7d40u32, 0x7d51, 0x7d55, 0x7dd5] {
+        assert!(
+            xe_lpg_indirect_args_barrier_enabled_for(true, INTEL, dev),
+            "native Windows Intel Xe-LPG {dev:#06x} must enable indirect args barrier"
+        );
+        assert!(
+            !xe_lpg_indirect_args_barrier_enabled_for(false, INTEL, dev),
+            "non-native/Wine Intel {dev:#06x} must not enable indirect args barrier"
+        );
+    }
+    for (label, is_intel, vendor, dev) in [
+        ("B580 Xe2", true, INTEL, 0xe20b),
+        ("Alchemist A770", true, INTEL, 0x56a0),
+        ("B390 Xe3 UMA", true, INTEL, 0xb080),
+        ("130V Lunar Lake UMA", true, INTEL, 0x64a0),
+        ("NVIDIA RTX 5060", false, NVIDIA, 0x2d04),
+        ("AMD RDNA 3", false, AMD, 0x744c),
+        ("non-Intel 0x7d55", true, NVIDIA, 0x7d55),
+    ] {
+        assert!(
+            !xe_lpg_indirect_args_barrier_enabled_for(is_intel, vendor, dev),
+            "{label} must NOT enable Xe-LPG indirect args barrier"
+        );
+    }
 }
 
 #[test]

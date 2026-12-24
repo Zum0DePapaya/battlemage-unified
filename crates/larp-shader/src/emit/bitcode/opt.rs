@@ -651,8 +651,8 @@ impl Module {
         }
         if passes & DEAD != 0 {
             if !dead_clean {
-                let effects = effects.as_deref().expect("effects computed");
-                self.drop_dead_insts(effects);
+                let effects = self.effects();
+                self.drop_dead_insts(&effects);
             }
             if self.shrink_raw_buffer_loads() {
                 let effects = self.effects();
@@ -1282,6 +1282,7 @@ impl Module {
     /// [`FOLD`], [`REUSE`], [`FACTS`], [`LOADS`] and [`FIXED`]: one walk over the
     /// dominator tree. Returns whether anything changed.
     fn merge(&mut self, passes: u32, effects: &[Effect]) -> bool {
+        debug_assert_eq!(effects.len(), self.funcs.len(), "stale effects table");
         if self.blocks.is_empty() {
             return false;
         }
@@ -2072,6 +2073,7 @@ impl Module {
     /// they read, transitively; empties unreachable blocks and returns
     /// reachability (leaving function/table cleanup to [`Self::optimise`]).
     fn drop_dead_insts(&mut self, effects: &[Effect]) -> Vec<bool> {
+        debug_assert_eq!(effects.len(), self.funcs.len(), "stale effects table");
         let reached = self.reached();
         let mut live = vec![false; self.insts.len()];
         let mut work: Vec<u32> = Vec::new();
@@ -3343,6 +3345,7 @@ impl Module {
     /// contiguous, proven non-wrapping in `u32`, free of intervening `Effect::Writes`,
     /// within [`RAW_FUSE_MAX_WINDOW`] instructions, and without residency status reads.
     fn fuse_raw_loads(&mut self, effects: &[Effect], limits: Option<HeapLimits>) -> bool {
+        debug_assert_eq!(effects.len(), self.funcs.len(), "stale effects table");
         if self.blocks.is_empty() {
             return false;
         }
