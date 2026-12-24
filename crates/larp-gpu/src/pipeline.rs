@@ -123,7 +123,11 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
 
 /// A translated shader and the console resources its code reads.
 pub(crate) struct Translated {
+    /// Persistent translation metadata. Its `dxil` is always empty: the host
+    /// bytecode lives in [`Translated::code`] and is read via [`Shader::dxil`].
     pub(crate) host: larp_shader::emit::HostShader,
+    /// Evictable (or pinned) DXIL bytecode behind an independent leaf lock.
+    pub(crate) code: Code,
     pub(crate) used: Vec<larp_shader::UsedResource>,
     /// Whether the shader's code can store to buffer memory ([`stores`]);
     /// true when its code is not known.
@@ -139,6 +143,178 @@ pub(crate) struct Translated {
     pub(crate) threads: Option<[u32; 3]>,
     /// Its code is a replacement's (`crate::shader_replace`), not the translation's.
     pub(crate) replaced: bool,
+}
+
+/// Host DXIL bytecode separated from persistent [`Translated`] metadata so
+/// reconstructible translations can be evicted from memory and reloaded on
+/// demand while callers hold owned `Arc<[u8]>` leases.
+pub(crate) struct Code {
+    /// BLAKE3 of the original bytecode, recorded before eviction so any reload
+    /// must match original bytecode identity.
+    digest: OnceLock<[u8; 32]>,
+    len: usize,
+    /// Pinned bytecode is never evicted (replacements, synthetic quad-mask
+    /// pixel stages, or any entry with an empty/unavailable source container).
+    pinned: bool,
+    /// Independent leaf lock: no cache access, disk I/O, retranslation,
+    /// allocation, or driver call runs while held.
+    bytes: Mutex<Option<Arc<[u8]>>>,
+    /// Weak handle to an active reload flight so concurrent readers coalesce
+    /// and transient failures are dropped once the flight completes.
+    reload: Mutex<std::sync::Weak<OnceLock<Result<Arc<[u8]>, String>>>>,
+}
+
+impl Code {
+    /// Moves `host`'s DXIL out, leaving `host.dxil` empty.
+    pub(crate) fn take(host: &mut larp_shader::emit::HostShader, pinned: bool) -> Self {
+        Self::from_bytes(std::mem::take(&mut host.dxil), pinned)
+    }
+
+    fn from_bytes(bytes: Vec<u8>, pinned: bool) -> Self {
+        let bytes: Arc<[u8]> = Arc::from(bytes);
+        Self {
+            digest: OnceLock::new(),
+            len: bytes.len(),
+            pinned,
+            bytes: Mutex::new(Some(bytes)),
+            reload: Mutex::default(),
+        }
+    }
+
+    /// Original DXIL length in bytes, resident or evicted.
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether this entry is pinned against eviction.
+    pub(crate) fn is_pinned(&self) -> bool {
+        self.pinned
+    }
+
+    /// Clones an owned lease to the DXIL bytes if currently resident.
+    pub(crate) fn resident(&self) -> Option<Arc<[u8]>> {
+        self.bytes.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Evicts non-pinned bytecode after recording its BLAKE3 digest outside the
+    /// leaf lock; returns the taken `Arc` so the caller drops it unlocked.
+    fn evict(&self) -> Option<Arc<[u8]>> {
+        if self.pinned {
+            return None;
+        }
+        if self.digest.get().is_none() {
+            let bytes = self.resident()?;
+            let _ = self.digest.get_or_init(|| *blake3::hash(&bytes).as_bytes());
+        }
+        self.bytes.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    /// Returns a cloned lease to resident bytecode, or reloads unlocked via
+    /// `again`, verifying bytecode length and BLAKE3 identity before publishing
+    /// only if the slot is still empty.
+    fn get_or_reload(&self, again: impl FnOnce() -> Result<Arc<[u8]>, String>) -> Result<Arc<[u8]>, String> {
+        if let Some(bytes) = self.resident() {
+            return Ok(bytes);
+        }
+        let flight = {
+            let mut reload = self.reload.lock().unwrap_or_else(|e| e.into_inner());
+            reload.upgrade().unwrap_or_else(|| {
+                let flight = Arc::new(OnceLock::new());
+                *reload = Arc::downgrade(&flight);
+                flight
+            })
+        };
+        // Both `self.bytes` and `self.reload` are released before running `again`.
+        flight.get_or_init(|| self.reload_once(again)).clone()
+    }
+
+    fn reload_once(&self, again: impl FnOnce() -> Result<Arc<[u8]>, String>) -> Result<Arc<[u8]>, String> {
+        if let Some(bytes) = self.resident() {
+            return Ok(bytes);
+        }
+        let bytes = again()?;
+        let expected = self
+            .digest
+            .get()
+            .ok_or_else(|| "evicted shader code missing recorded digest".to_owned())?;
+        if bytes.len() != self.len || blake3::hash(&bytes).as_bytes() != expected {
+            return Err(format!(
+                "reloaded shader code differs from original translation ({} bytes then, {} bytes now)",
+                self.len,
+                bytes.len()
+            ));
+        }
+        let published = {
+            let mut kept = self.bytes.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = kept.as_ref() {
+                return Ok(Arc::clone(existing));
+            }
+            *kept = Some(Arc::clone(&bytes));
+            bytes.len() as u64
+        };
+        KEPT[3].fetch_add(published, std::sync::atomic::Ordering::Relaxed);
+        Ok(bytes)
+    }
+}
+
+/// Reload successes and transient reload failures since process start.
+static RELOADS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Evicts non-pinned DXIL bytecode from all shaders in the global table.
+/// Called post-warmup and on `< 4 GiB` commit pressure.
+///
+/// Lock order: `SHADERS` is locked only to snapshot `Arc<Shader>` handles,
+/// each `Code` leaf lock only to take its `Arc<[u8]>`, and memory is freed
+/// with no lock held.
+pub(crate) fn evict_dxil() -> (usize, usize) {
+    let shaders: Vec<Arc<Shader>> = SHADERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map_or_else(Vec::new, |shaders| shaders.values().cloned().collect());
+    let (slots, bytes) = evict_from(&shaders);
+    if slots > 0 {
+        use std::sync::atomic::Ordering::Relaxed;
+        tracing::info!(
+            translations = slots,
+            freed_mib = format_args!("{:.1}", bytes as f64 / f64::from(1u32 << 20)),
+            reloaded_since_start = RELOADS[0].load(Relaxed),
+            reload_failures_since_start = RELOADS[1].load(Relaxed),
+            "shaders: evicted reconstructible DXIL bytecode from memory; future PSO builds reload from shader cache"
+        );
+    }
+    (slots, bytes)
+}
+
+/// Evicts reconstructible DXIL from `shaders`, skipping pinned entries
+/// (replacements, synthetic stages, and empty containers).
+fn evict_from(shaders: &[Arc<Shader>]) -> (usize, usize) {
+    let (mut slots, mut bytes) = (0, 0);
+    for shader in shaders {
+        if shader.container.is_empty() {
+            continue;
+        }
+        for cell in [&shader.translated, &shader.quad] {
+            let Some(Some(t)) = cell.get() else { continue };
+            if t.replaced || t.code.is_pinned() {
+                continue;
+            }
+            if let Some(code) = t.code.evict() {
+                slots += 1;
+                bytes += code.len();
+                // Dropped with no lock held.
+                drop(code);
+            }
+        }
+    }
+    if bytes > 0 {
+        let _ = KEPT[3].fetch_update(
+            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed,
+            |kept| Some(kept.saturating_sub(bytes as u64)),
+        );
+    }
+    (slots, bytes)
 }
 
 impl Shader {
@@ -173,8 +349,10 @@ impl Shader {
                     let _ = std::fs::create_dir_all(&dir);
                     let stem = format!("{}.{}", self.hash, self.stage);
                     let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
-                    if let Ok(t) = &done {
-                        let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
+                    if let Ok(t) = &done
+                        && let Some(code) = t.code.resident()
+                    {
+                        let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &code[..]);
                     }
                 }
                 // Our own code for the program in place of the translation's, its bindings the
@@ -184,6 +362,10 @@ impl Shader {
                     Ok(t) => {
                         let applied = crate::shader_replace::apply(&self.hash, self.stage, &mut t.host);
                         t.replaced = applied.is_some();
+                        if t.replaced {
+                            // Replacement DXIL is pinned and never evicted.
+                            t.code = Code::take(&mut t.host, true);
+                        }
                         if without && applied.is_none() {
                             done = Err("it does not translate, and its replacement was refused".to_owned());
                         }
@@ -209,7 +391,7 @@ impl Shader {
                         );
                     }
                     KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    KEPT[3].fetch_add(t.code.len() as u64, std::sync::atomic::Ordering::Relaxed);
                 }
                 match &done {
                     Ok(t) => tracing::trace!(
@@ -295,6 +477,8 @@ impl Shader {
                 drop(zone);
                 match done {
                     Ok(t) => {
+                        KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        KEPT[3].fetch_add(t.code.len() as u64, std::sync::atomic::Ordering::Relaxed);
                         let first = depth_first(&self.container);
                         let stores = t.stores || t.stores_images;
                         tracing::trace!(
@@ -318,6 +502,57 @@ impl Shader {
                 }
             },
         )
+    }
+
+    /// Acquires an owned lease to the DXIL bytecode of `t`, reloading from the
+    /// shader cache unlocked if [`evict_dxil`] evicted it. Revalidates both
+    /// host-interface compatibility and original bytecode identity before
+    /// publishing back into resident memory.
+    pub(crate) fn dxil(&self, t: &Translated, quad: bool) -> Result<Arc<[u8]>, String> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut reloaded = false;
+        let done = t.code.get_or_reload(|| {
+            reloaded = true;
+            self.reload_dxil(t, quad)
+        });
+        match &done {
+            Ok(_) if reloaded => {
+                RELOADS[0].fetch_add(1, Relaxed);
+            }
+            Err(error) if reloaded => {
+                let failed = RELOADS[1].fetch_add(1, Relaxed) + 1;
+                tracing::warn!(
+                    stage = self.stage,
+                    hash = %self.hash,
+                    quad,
+                    failed_since_start = failed,
+                    %error,
+                    "shaders: evicted DXIL reload failed transiently; pipeline remains retryable"
+                );
+            }
+            _ => {}
+        }
+        done
+    }
+
+    fn reload_dxil(&self, expected: &Translated, quad: bool) -> Result<Arc<[u8]>, String> {
+        if self.container.is_empty() {
+            return Err("shader has no source container for reload".to_owned());
+        }
+        let zone = larp_tracy::zone!("shader reload (evicted DXIL)", "{} {}", self.stage, self.hash);
+        crate::descriptor::host::probe_view_limit();
+        let mut host = if quad {
+            crate::shader_cache::host_shader_quad_masked(&self.container)
+        } else {
+            crate::shader_cache::host_shader(&self.container)
+        }?;
+        drop(zone);
+        let _ = larp_shader::emit::live_quads_fell_back();
+        let bytes: Arc<[u8]> = Arc::from(std::mem::take(&mut host.dxil));
+        if host != expected.host {
+            return Err("reloaded shader metadata differs from original translation".to_owned());
+        }
+        Ok(bytes)
     }
 }
 
@@ -368,20 +603,36 @@ fn depth_first(container: &[u8]) -> bool {
     })
 }
 
+/// Outcome of synthesizing a pixel stage for a pixel-less quad-mask pipeline.
+pub(crate) enum QuadMaskStage {
+    Made(Arc<Shader>),
+    Unavailable,
+    TransientReload(String),
+}
+
 /// The pixel stage of the quad mask variant of a pipeline that has none, for
 /// its first stage `first` (`larp_shader::emit::quad_mask_ps`): it reads
-/// nothing of the title's and stores nothing.
-pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
-    let host = match larp_shader::emit::quad_mask_ps(&first.translated()?.host.dxil) {
+/// nothing of the title's and stores nothing. Always pinned against eviction.
+pub(crate) fn quad_mask_stage(first: &Shader) -> QuadMaskStage {
+    let Some(first_translated) = first.translated() else {
+        return QuadMaskStage::Unavailable;
+    };
+    let first_dxil = match first.dxil(first_translated, false) {
+        Ok(bytes) => bytes,
+        Err(e) => return QuadMaskStage::TransientReload(e),
+    };
+    let mut host = match larp_shader::emit::quad_mask_ps(&first_dxil) {
         Ok(host) => host,
         Err(e) => {
             tracing::warn!(first = %first.hash, error = %e, "quad mask variant: no pixel stage made");
-            return None;
+            return QuadMaskStage::Unavailable;
         }
     };
+    let code = Code::take(&mut host, true);
     let translated = OnceLock::new();
     let _ = translated.set(Some(Translated {
         host,
+        code,
         used: Vec::new(),
         stores: false,
         stores_by_address: false,
@@ -389,7 +640,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         threads: None,
         replaced: false,
     }));
-    Some(Arc::new(Shader {
+    QuadMaskStage::Made(Arc::new(Shader {
         stage: "pixel",
         // (not a program's hash: nothing is found by it)
         hash: format!("{}-quad-mask", first.hash),
@@ -410,7 +661,7 @@ fn untranslated(container: &[u8], hash: &str, stage: &str) -> Option<Translated>
     use larp_shader::HwStage;
     let native = programs.iter().find(|p| matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs))?;
     let host = crate::shader_replace::without_translation(hash, stage, native)?;
-    Some(native_half(host, programs))
+    Some(native_half(host, programs, true))
 }
 
 /// The translation of `container`, or with `quad_masked` its quad mask variant
@@ -429,7 +680,7 @@ fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> 
     } else {
         crate::shader_cache::host_shader(container)?
     };
-    Ok(native_half(host, programs))
+    Ok(native_half(host, programs, container.is_empty()))
 }
 
 /// Translates `s` with software-barycentric triangle mode (`mode`: 1 mesh
@@ -444,8 +695,13 @@ pub(crate) fn translated_with_triangles(
 }
 
 /// [`Translated`] of `host` and the console programs of its container.
-fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::NativeProgram>) -> Translated {
+fn native_half(
+    mut host: larp_shader::emit::HostShader,
+    programs: Vec<larp_shader::NativeProgram>,
+    pinned: bool,
+) -> Translated {
     use larp_shader::HwStage;
+    let code = Code::take(&mut host, pinned);
     let stores = programs.is_empty() || programs.iter().any(stores);
     let stores_by_address = programs.is_empty() || programs.iter().any(stores_by_address);
     let stores_images = programs.is_empty() || programs.iter().any(stores_images);
@@ -463,7 +719,7 @@ fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::N
         })
         .map(|p| p.used)
         .unwrap_or_default();
-    Translated { host, used, stores, stores_by_address, stores_images, threads, replaced: false }
+    Translated { host, code, used, stores, stores_by_address, stores_images, threads, replaced: false }
 }
 
 /// The console's ray-tracing structure builder (`XboxBvhBuilder.dll`; its programs are the
@@ -1192,5 +1448,152 @@ mod stream_tests {
         // Checked arithmetic still rejects wrapped offsets and ends.
         assert_eq!(subobject_end(usize::MAX, 8, 4, usize::MAX), None);
         assert_eq!(subobject_end(usize::MAX - 3, 8, 4, usize::MAX), None);
+    }
+}
+
+#[cfg(test)]
+mod dxil_eviction_tests {
+    use std::sync::{Arc, OnceLock};
+    use std::sync::atomic::Ordering;
+
+    use super::{Code, KEPT, Shader, Translated, evict_from};
+
+    fn empty_host() -> larp_shader::emit::HostShader {
+        larp_shader::emit::HostShader {
+            stage: larp_shader::HwStage::Ps,
+            dxil: Vec::new(),
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0, 0],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+        }
+    }
+
+    fn make_shader(
+        stage: &'static str,
+        hash: &str,
+        container: &[u8],
+        dxil: Vec<u8>,
+        replaced: bool,
+        pinned: bool,
+    ) -> Arc<Shader> {
+        let translated = OnceLock::new();
+        let _ = translated.set(Some(Translated {
+            host: empty_host(),
+            code: Code::from_bytes(dxil, pinned),
+            used: Vec::new(),
+            stores: false,
+            stores_by_address: false,
+            stores_images: false,
+            threads: None,
+            replaced,
+        }));
+        Arc::new(Shader {
+            stage,
+            hash: hash.to_owned(),
+            ambient: None,
+            container: Arc::from(container),
+            translated,
+            quad: OnceLock::new(),
+        })
+    }
+
+    #[test]
+    fn pinned_synthetic_quad_mask_and_replacement_shaders_survive_eviction() {
+        // Synthetic quad-mask pixel stage: replaced=false AND empty container AND pinned=true.
+        let quad_mask = make_shader("pixel", "abcd1234-quad-mask", &[], vec![1, 2, 3, 4], false, true);
+        // Empty container even if pinned=false must still never be evicted.
+        let empty_container = make_shader("pixel", "empty-src", &[], vec![5, 6, 7], false, false);
+        // Applied replacement shader: replaced=true, non-empty container, pinned=true.
+        let replaced = make_shader("compute", "deadbeef00000001", &[9, 9], vec![10, 20, 30], true, true);
+        // Replacement without original translation: pinned=true.
+        let without_translation = make_shader("compute", "deadbeef00000002", &[8, 8], vec![40, 50], true, true);
+
+        let all = vec![
+            Arc::clone(&quad_mask),
+            Arc::clone(&empty_container),
+            Arc::clone(&replaced),
+            Arc::clone(&without_translation),
+        ];
+        let (slots, bytes) = evict_from(&all);
+        assert_eq!((slots, bytes), (0, 0), "pinned/replacement/empty-container shaders must never evict");
+
+        for s in &all {
+            let t = s.translated.get().unwrap().as_ref().unwrap();
+            assert!(t.code.resident().is_some(), "{} must remain resident after eviction", s.hash);
+        }
+    }
+
+    #[test]
+    fn reconstructible_shader_evicts_updates_resident_bytes_and_reloads_while_lease_stays_valid() {
+        let payload = vec![0x44, 0x58, 0x42, 0x43, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let payload_len = payload.len();
+        let shader = make_shader("pixel", "reconstruct00001", &[0xAA, 0xBB], payload.clone(), false, false);
+        let t = shader.translated.get().unwrap().as_ref().unwrap();
+
+        // Seed KEPT[3] as initial translation would.
+        KEPT[3].fetch_add(payload_len as u64, Ordering::Relaxed);
+        let before_evict = KEPT[3].load(Ordering::Relaxed);
+
+        // Hold an in-flight Arc lease across eviction.
+        let lease = t.code.resident().expect("initially resident");
+        let (slots, bytes) = evict_from(std::slice::from_ref(&shader));
+        assert_eq!((slots, bytes), (1, payload_len));
+        assert!(t.code.resident().is_none(), "slot must be evicted");
+        assert_eq!(&lease[..], &payload[..], "in-flight Arc lease must stay valid after eviction");
+        assert!(KEPT[3].load(Ordering::Relaxed) <= before_evict - payload_len as u64);
+
+        // Reload must run with both `bytes` and `reload` locks released.
+        let before_reload = KEPT[3].load(Ordering::Relaxed);
+        let reloaded = t
+            .code
+            .get_or_reload(|| {
+                assert!(t.code.bytes.try_lock().is_ok(), "DXIL bytes lock must be released during reload");
+                assert!(t.code.reload.try_lock().is_ok(), "DXIL reload lock must be released during reload");
+                Ok(Arc::from(payload.clone()))
+            })
+            .expect("matching reload should succeed");
+        assert_eq!(&reloaded[..], &payload[..]);
+        assert!(t.code.resident().is_some());
+        assert!(KEPT[3].load(Ordering::Relaxed) >= before_reload + payload_len as u64);
+
+        // Second eviction + mismatched reload rejected without publishing, then valid reload succeeds.
+        let (slots2, bytes2) = evict_from(std::slice::from_ref(&shader));
+        assert_eq!((slots2, bytes2), (1, payload_len));
+        let bad = t.code.get_or_reload(|| Ok(Arc::from(vec![0u8; payload_len])));
+        assert!(bad.is_err(), "digest mismatch must be rejected");
+        assert!(t.code.resident().is_none(), "failed reload must leave slot empty");
+        let good = t.code.get_or_reload(|| Ok(Arc::from(payload.clone()))).expect("retry after mismatch must succeed");
+        assert_eq!(&good[..], &payload[..]);
+        assert!(t.code.resident().is_some());
+        // Clean up global KEPT[3] accounting added by this test.
+        let _ = evict_from(std::slice::from_ref(&shader));
+    }
+
+    #[test]
+    fn transient_reload_failure_stays_retryable_and_does_not_cache_error() {
+        let payload = vec![0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02];
+        let shader = make_shader("compute", "retry00000000001", &[0x01], payload.clone(), false, false);
+        let t = shader.translated.get().unwrap().as_ref().unwrap();
+        let (slots, _) = evict_from(std::slice::from_ref(&shader));
+        assert_eq!(slots, 1);
+
+        let first = t.code.get_or_reload(|| Err("transient I/O error".to_owned()));
+        assert!(first.is_err());
+        assert!(t.code.resident().is_none(), "transient failure must leave slot empty");
+
+        // Subsequent attempt must NOT reuse the cached Err; it must invoke `again` and succeed.
+        let second = t.code.get_or_reload(|| Ok(Arc::from(payload.clone()))).expect("retry must succeed");
+        assert_eq!(&second[..], &payload[..]);
+        assert!(t.code.resident().is_some());
+        let _ = evict_from(std::slice::from_ref(&shader));
     }
 }

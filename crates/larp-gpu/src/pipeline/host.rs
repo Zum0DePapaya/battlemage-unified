@@ -799,11 +799,13 @@ pub(crate) struct HostPipeline {
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
 }
 
-/// Typed outcome of building a [`HostPipeline`], preserving `DeviceRemoved` and
-/// `OutOfMemory` instead of collapsing them to generic refusal.
+/// Typed outcome of building a [`HostPipeline`], preserving `DeviceRemoved`,
+/// `OutOfMemory`, and transient evicted-DXIL reload failures instead of
+/// collapsing them to generic refusal.
 pub(crate) enum HostCreateOutcome {
     Made(HostPipeline),
     PassedOver,
+    TransientReload(String),
     DeviceRemoved(windows::core::Error),
     OutOfMemory(windows::core::Error),
     OtherError,
@@ -980,12 +982,13 @@ impl HostPipeline {
         }
         // The variant's pixel stage where the pipeline has none.
         let quad_stage = match (quad, find("pixel"), mesh.or(find("vertex"))) {
-            (true, None, Some(first)) => {
-                let Some(stage) = super::quad_mask_stage(first) else {
-                    return HostCreateOutcome::OtherError;
-                };
-                Some(stage)
-            }
+            (true, None, Some(first)) => match super::quad_mask_stage(first) {
+                super::QuadMaskStage::Made(stage) => Some(stage),
+                super::QuadMaskStage::Unavailable => return HostCreateOutcome::OtherError,
+                super::QuadMaskStage::TransientReload(err) => {
+                    return HostCreateOutcome::TransientReload(err);
+                }
+            },
             _ => None,
         };
         // Each stage, and whether it runs its program's quad mask variant.
@@ -1011,9 +1014,17 @@ impl HostPipeline {
         fn translation(s: &Shader, quad: bool) -> Option<&Translated> {
             if quad { s.quad_translated() } else { s.translated() }
         }
+        // Acquire owned Arc<[u8]> DXIL leases for every stage up front so
+        // concurrent eviction cannot invalidate pointers or hashes during
+        // creation/fallback, and transient reload errors stay retryable.
+        let mut stage_dxil: Vec<Arc<[u8]>> = Vec::with_capacity(stages.len());
         for &(s, _, quad) in &stages {
-            if translation(s, quad).is_none() {
+            let Some(t) = translation(s, quad) else {
                 return HostCreateOutcome::OtherError;
+            };
+            match s.dxil(t, quad) {
+                Ok(bytes) => stage_dxil.push(bytes),
+                Err(err) => return HostCreateOutcome::TransientReload(err),
             }
         }
         // The adapter does not change for the process: ask DXGI once, not
@@ -1207,17 +1218,17 @@ impl HostPipeline {
         // Shared across every creation call in this request (at most 1× reclaim+retry).
         let mut reclaimed = false;
         let code = |i: usize| {
-            stages.get(i).and_then(|&(s, _, quad)| translation(s, quad)).map_or(
+            stage_dxil.get(i).map_or(
                 D3D12_SHADER_BYTECODE::default(),
-                |t| D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: t.host.dxil.as_ptr().cast(),
-                    BytecodeLength: t.host.dxil.len(),
+                |bytes| D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: bytes.as_ptr().cast(),
+                    BytecodeLength: bytes.len(),
                 },
             )
         };
-        // The same code as bytes for the pipeline's name on disk, borrowed
-        // (a stage's DXIL runs to hundreds of kilobytes).
-        let dxil = |i: usize| code_slice(stages.get(i).and_then(|&(s, _, quad)| translation(s, quad)));
+        // The same leased code as bytes for the pipeline's name on disk,
+        // backed by the owned `stage_dxil` Arcs alive across this function.
+        let dxil = |i: usize| code_slice(stage_dxil.get(i).map(|bytes| &bytes[..]));
         if compute.is_some() {
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 // SAFETY: a borrowed pointer the description never releases.
@@ -1417,12 +1428,11 @@ impl HostPipeline {
         // fall back on what `draw` does for rectangles.
         let mut rect_gs = None;
         if g.topology.0 == RECTANGLES {
-            let ps = stages.get(1).and_then(|&(s, _, quad)| translation(s, quad));
-            let Some(vs_translated) = stages[0].0.translated() else {
+            let Some(vs) = stage_dxil.first().map(|bytes| &bytes[..]) else {
                 return HostCreateOutcome::OtherError;
             };
-            let vs = &vs_translated.host.dxil;
-            match larp_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
+            let ps = stage_dxil.get(1).map(|bytes| &bytes[..]);
+            match larp_shader::emit::rect_list_gs(vs, ps) {
                 Ok(gs) => rect_gs = Some(gs),
                 Err(e) => tracing::warn!(error = %e, ?shaders, "rectangle geometry stage: not made, the draws fall back"),
             }
@@ -1948,11 +1958,11 @@ fn mesh_pipeline(
     }
 }
 
-/// The bytes of a stage's shader code, borrowed from its translation (none
-/// for an absent stage): what [`HostPipeline::new`]'s `code` points the
+/// The bytes of a stage's shader code, borrowed from its leased bytecode (none
+/// for an absent stage): what [`HostPipeline::create`]'s `code` points the
 /// description at.
-fn code_slice(t: Option<&Translated>) -> &[u8] {
-    t.map_or(&[], |t| &t.host.dxil[..])
+fn code_slice(bytes: Option<&[u8]>) -> &[u8] {
+    bytes.unwrap_or(&[])
 }
 
 fn user_data_param(dwords: u32, visibility: D3D12_SHADER_VISIBILITY) -> D3D12_ROOT_PARAMETER1 {

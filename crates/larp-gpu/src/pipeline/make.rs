@@ -50,6 +50,14 @@ fn oom_cooldown_ms(failures: u32) -> u64 {
     OOM_COOLDOWN_BASE_MS.saturating_mul(1u64 << failures.saturating_sub(1).min(4))
 }
 
+/// Base cooldown before readmitting a pipeline after transient evicted-DXIL
+/// reload failure (doubles each attempt up to 4s, never latching terminal `None`).
+const RELOAD_COOLDOWN_BASE_MS: u64 = 250;
+
+fn reload_cooldown_ms(failures: u32) -> u64 {
+    RELOAD_COOLDOWN_BASE_MS.saturating_mul(1u64 << failures.saturating_sub(1).min(4))
+}
+
 /// Exclusive intervals on the maker thread. Nested stages (notably a quad
 /// translation initializing its base shader) suspend their parent.
 #[derive(Clone, Copy, PartialEq)]
@@ -296,6 +304,10 @@ pub(crate) struct Pending {
     oom_failures: AtomicU32,
     /// Earliest host timestamp (ms) at which a transient-OOM pipeline may be readmitted (0: none).
     oom_retry_after_ms: AtomicU64,
+    /// Number of transient DXIL reload failures recorded so far.
+    reload_failures: AtomicU32,
+    /// Earliest host timestamp (ms) at which a transient-reload pipeline may be readmitted (0: none).
+    reload_retry_after_ms: AtomicU64,
     /// Last draw timestamp in ms for `LARP_PIPELINE_TRIM` (opt-in on Alchemist).
     used_ms: AtomicU64,
     /// Serializes recreation and eviction, and counts draws still binding this PSO.
@@ -417,6 +429,32 @@ impl Pending {
         true
     }
 
+    /// Completes an attempt that failed transiently while reloading evicted
+    /// DXIL bytecode: never latches terminal `None`, restores queue eligibility
+    /// with bounded cooldown under `QUEUE`, advances `completed_epoch`, and
+    /// wakes every concurrent waiter.
+    fn finish_transient_reload(&self, now_ms: u64, error: &str) {
+        let failures = self.reload_failures.fetch_add(1, Ordering::AcqRel) + 1;
+        let cooldown_ms = reload_cooldown_ms(failures);
+        let retry_after = now_ms.saturating_add(cooldown_ms).max(1);
+        self.finish_attempt_trace();
+        {
+            let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            self.reload_retry_after_ms.store(retry_after, Ordering::Release);
+            self.queue_state.store(NOT_QUEUED, Ordering::Release);
+            self.completed_epoch.fetch_add(1, Ordering::Release);
+        }
+        self.notify_done();
+        tracing::warn!(
+            pipeline = %self.key,
+            attempt = failures,
+            cooldown_ms,
+            %error,
+            shaders = ?self.shaders,
+            "pipeline: transient DXIL reload failure; deferring readmission until cooldown expires"
+        );
+    }
+
     /// Whether a previously transient-OOM pipeline is eligible for readmission at `now_ms`.
     fn can_readmit_oom(&self, now_ms: u64) -> bool {
         if self.made.get().is_some() {
@@ -424,6 +462,20 @@ impl Pending {
         }
         let retry_after = self.oom_retry_after_ms.load(Ordering::Acquire);
         retry_after == 0 || now_ms >= retry_after
+    }
+
+    /// Whether a pipeline with a transient DXIL reload failure is eligible for readmission at `now_ms`.
+    fn can_readmit_reload(&self, now_ms: u64) -> bool {
+        if self.made.get().is_some() {
+            return false;
+        }
+        let retry_after = self.reload_retry_after_ms.load(Ordering::Acquire);
+        retry_after == 0 || now_ms >= retry_after
+    }
+
+    /// Whether a deferred pipeline (OOM or transient DXIL reload) is eligible for readmission at `now_ms`.
+    fn can_readmit(&self, now_ms: u64) -> bool {
+        self.can_readmit_oom(now_ms) && self.can_readmit_reload(now_ms)
     }
 
     /// Whether the attempt snapshotted at `start_epoch` has finished (either
@@ -461,6 +513,8 @@ impl Pending {
             completed_epoch: AtomicU64::new(0),
             oom_failures: AtomicU32::new(0),
             oom_retry_after_ms: AtomicU64::new(0),
+            reload_failures: AtomicU32::new(0),
+            reload_retry_after_ms: AtomicU64::new(0),
             used_ms: AtomicU64::new(0),
             trim_lock: Mutex::new(0),
             trim_listed: AtomicBool::new(false),
@@ -489,6 +543,8 @@ impl Pending {
             completed_epoch: AtomicU64::new(0),
             oom_failures: AtomicU32::new(0),
             oom_retry_after_ms: AtomicU64::new(0),
+            reload_failures: AtomicU32::new(0),
+            reload_retry_after_ms: AtomicU64::new(0),
             used_ms: AtomicU64::new(0),
             trim_lock: Mutex::new(0),
             trim_listed: AtomicBool::new(false),
@@ -651,6 +707,10 @@ impl Pending {
         };
         let made = match outcome {
             Some(HostCreateOutcome::Made(pso)) => Some(pso),
+            Some(HostCreateOutcome::TransientReload(e)) => {
+                self.finish_transient_reload(crate::host::now_ms(), &e);
+                return;
+            }
             Some(HostCreateOutcome::OutOfMemory(e)) => {
                 // Transient OOM: never permanently latch `None` on first failure;
                 // always wake concurrent waiters and bound later readmission.
@@ -924,16 +984,22 @@ fn drawn_commit_paused(paused: bool, headroom_bytes: u64) -> bool {
 }
 
 /// Reads the system commit and pauses or resumes the drawn-pipeline and
-/// quad mask variant retention ([`drawn_commit_paused`]).
+/// quad mask variant retention ([`drawn_commit_paused`]). Evicts reconstructible
+/// DXIL bytecode outside [`GUARD_REFRESH`] when retention pauses under `< 4 GiB`.
 fn refresh_drawn_commit_guard() {
     // One refresh at a time, the sample taken under the lock: two callers
     // (workers, the progress thread) could otherwise store readings of
     // different moments out of order, and an older one clear a newer pause.
-    let _one = GUARD_REFRESH.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(commit) = SystemCommit::sample() else {
-        return;
+    let evict = {
+        let _one = GUARD_REFRESH.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(commit) = SystemCommit::sample() else {
+            return;
+        };
+        apply_drawn_commit_guard(&commit)
     };
-    apply_drawn_commit_guard(&commit);
+    if evict {
+        super::evict_dxil();
+    }
 }
 
 /// Serializes [`refresh_drawn_commit_guard`].
@@ -941,11 +1007,13 @@ static GUARD_REFRESH: Mutex<()> = Mutex::new(());
 
 /// The pause or resume [`drawn_commit_paused`] gives for `commit`, said in
 /// the log when it changes. Called with [`GUARD_REFRESH`] held.
-fn apply_drawn_commit_guard(commit: &SystemCommit) {
+/// Returns `true` when retention just transitioned into paused (`< 4 GiB`) so
+/// the caller can evict reconstructible DXIL after releasing [`GUARD_REFRESH`].
+fn apply_drawn_commit_guard(commit: &SystemCommit) -> bool {
     let was = DRAWN_COMMIT_LOW.load(Ordering::Relaxed);
     let paused = drawn_commit_paused(was, commit.headroom());
     if paused == was {
-        return;
+        return false;
     }
     DRAWN_COMMIT_LOW.store(paused, Ordering::Relaxed);
     if paused && !DRAWN_COMMIT_WARNED.swap(true, Ordering::Relaxed) {
@@ -971,6 +1039,7 @@ fn apply_drawn_commit_guard(commit: &SystemCommit) {
             }
         );
     }
+    paused
 }
 
 fn drawn_before(key: &str) -> bool {
@@ -1357,18 +1426,61 @@ fn ensure_trimmed_pso<'a>(p: &'a Arc<Pending>, made: &HostPipeline) -> Option<Tr
     if !p.trim_listed.swap(true, Ordering::Relaxed) {
         TRIMMABLE.lock().unwrap_or_else(|e| e.into_inner()).push(p.clone());
     }
-    pin_for_bind(p, || {
-        if !made.pso.is_present() {
-            let HostCreateOutcome::Made(again) = p.host() else {
-                return None;
-            };
-            made.pso.put(again.pso.into_pso());
+    pin_or_recreate_for_bind(
+        p,
+        || made.pso.is_present(),
+        || match p.host() {
+            HostCreateOutcome::Made(again) => Some(again.pso.into_pso()),
+            _ => None,
+        },
+        |pso| {
+            made.pso.put(pso);
             MADE_AGAIN.fetch_add(1, Ordering::Relaxed);
-        }
-        Some(())
-    })
+        },
+        crate::host::retire,
+    )
 }
 
+/// Pins `p` for a bind, recreating a trimmed PSO with `p.trim_lock` RELEASED
+/// so DXIL cache reloads, disk I/O, retranslation, and driver compiles never
+/// run while holding `trim_lock`. Publishes the recreated value only if still
+/// missing; retires any concurrent duplicate unlocked.
+fn pin_or_recreate_for_bind<'a, T>(
+    p: &'a Pending,
+    is_present: impl Fn() -> bool,
+    recreate: impl FnOnce() -> Option<T>,
+    publish: impl FnOnce(T),
+    retire_duplicate: impl FnOnce(T),
+) -> Option<TrimPin<'a>> {
+    {
+        let mut pins = p.trim_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if is_present() {
+            p.used_ms.store(crate::host::now_ms().max(1), Ordering::Release);
+            *pins += 1;
+            return Some(TrimPin(p));
+        }
+    }
+    // `trim_lock` is NOT held during reload, disk I/O, retranslation, or driver PSO build.
+    let rebuilt = recreate()?;
+    let duplicate = {
+        let mut pins = p.trim_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let duplicate = if is_present() {
+            Some(rebuilt)
+        } else {
+            publish(rebuilt);
+            None
+        };
+        p.used_ms.store(crate::host::now_ms().max(1), Ordering::Release);
+        *pins += 1;
+        duplicate
+    };
+    if let Some(extra) = duplicate {
+        retire_duplicate(extra);
+    }
+    Some(TrimPin(p))
+}
+
+#[cfg(test)]
 fn pin_for_bind(p: &Pending, ensure: impl FnOnce() -> Option<()>) -> Option<TrimPin<'_>> {
     let mut pins = p.trim_lock.lock().unwrap_or_else(|e| e.into_inner());
     ensure()?;
@@ -1478,6 +1590,37 @@ mod trim_tests {
         drop(second);
         assert!(lock_for_trim(&p, used).is_none());
         assert!(pin_for_bind(&p, || None).is_none());
+        assert!(lock_for_trim(&p, used + 1).is_some());
+    }
+
+    #[test]
+    fn pin_or_recreate_releases_trim_lock_before_recreate_and_publishes_only_if_missing() {
+        let p = Pending::new(Vec::new(), None);
+        let slot: Mutex<Option<u64>> = Mutex::new(None);
+        let retired: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+        let pin = pin_or_recreate_for_bind(
+            &p,
+            || slot.lock().unwrap().is_some(),
+            || {
+                // Must NOT hold `trim_lock` during reload / cache / driver build.
+                assert!(p.trim_lock.try_lock().is_ok(), "trim_lock must be released before recreate");
+                // Simulate another thread publishing while recreate ran unlocked.
+                *slot.lock().unwrap() = Some(7);
+                Some(99)
+            },
+            |v| *slot.lock().unwrap() = Some(v),
+            |dup| {
+                // Must NOT hold `trim_lock` while retiring the duplicate.
+                assert!(p.trim_lock.try_lock().is_ok(), "trim_lock must be released before retire");
+                retired.lock().unwrap().push(dup);
+            },
+        )
+        .expect("recreate should yield a TrimPin");
+        assert_eq!(*slot.lock().unwrap(), Some(7));
+        assert_eq!(*retired.lock().unwrap(), vec![99]);
+        let used = p.used_ms.load(Ordering::Acquire);
+        assert!(lock_for_trim(&p, used + 1).is_none(), "active TrimPin must block trim");
+        drop(pin);
         assert!(lock_for_trim(&p, used + 1).is_some());
     }
 
@@ -2471,6 +2614,7 @@ pub fn wait_until_all_made() {
         );
     }
     PHASES_DONE.store(true, Ordering::Relaxed);
+    super::evict_dxil();
     tracing::info!(
         queued_at_its_start = waiting,
         ms = began.elapsed().as_millis() as u64,
@@ -2524,6 +2668,7 @@ fn progress() {
             let pressure_due = crate::commit_pressure::enabled()
                 && last_pressure_sample.elapsed() >= PRESSURE_SAMPLE_INTERVAL;
             if guard_due || pressure_due {
+                let mut evict_dxil = false;
                 let commit = {
                     let _one = guard_due.then(|| GUARD_REFRESH.lock().unwrap_or_else(|e| e.into_inner()));
                     let commit = SystemCommit::sample();
@@ -2542,22 +2687,29 @@ fn progress() {
                             // looked at whatever the settings: a quad mask variant's
                             // worker pauses it with drawn-pipeline retention off.
                             if keep_drawn_pipelines_enabled() || DRAWN_COMMIT_LOW.load(Ordering::Relaxed) {
-                                apply_drawn_commit_guard(commit);
+                                evict_dxil |= apply_drawn_commit_guard(commit);
                             }
                         }
                     }
                     commit
                 };
-                // `GUARD_REFRESH` is released: `commit_pressure::note` may shed caches.
+                // `GUARD_REFRESH` is released: `commit_pressure::note` and DXIL eviction may shed caches.
                 if pressure_due {
                     last_pressure_sample = Instant::now();
                     if let Some(commit) = commit {
+                        let before = crate::commit_pressure::current();
                         crate::commit_pressure::note(crate::commit_pressure::Reading {
                             used: commit.used,
                             limit: commit.limit,
                             ceiling: commit.ceiling,
                         });
+                        if crate::commit_pressure::current() > before {
+                            evict_dxil = true;
+                        }
                     }
+                }
+                if evict_dxil {
+                    super::evict_dxil();
                 }
             }
             let finished = FINISHED.load(Ordering::Relaxed);
@@ -2606,6 +2758,7 @@ fn progress() {
                 if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
                     note_hold_ended();
                     HOLD.store(false, Ordering::Relaxed);
+                    super::evict_dxil();
                     let (shader_cache_hits, shader_cache_misses) = crate::shader_cache::counts();
                     // The `_s` times are thread-seconds summed over every
                     // thread since the start, as in the "host pipelines: all
@@ -2925,7 +3078,7 @@ fn start_request(p: &Arc<Pending>, priority: u8, now_ms: u64) -> StartOutcome {
         return StartOutcome::Ready;
     }
     if !workers() {
-        if !p.can_readmit_oom(now_ms) {
+        if !p.can_readmit(now_ms) {
             return StartOutcome::Cooldown;
         }
         if p.queue_state
@@ -2942,7 +3095,7 @@ fn start_request(p: &Arc<Pending>, priority: u8, now_ms: u64) -> StartOutcome {
         return StartOutcome::Ready;
     }
     let prev = p.queue_state.load(Ordering::Acquire);
-    if prev == NOT_QUEUED && !p.can_readmit_oom(now_ms) {
+    if prev == NOT_QUEUED && !p.can_readmit(now_ms) {
         return StartOutcome::Cooldown;
     }
     if let Some(new) = queue.push(p, priority) {
@@ -5828,6 +5981,57 @@ mod oom_readmission_tests {
         assert!(matches!(p.made.get(), Some(None)));
         assert_eq!(p.oom_failures.load(Ordering::Acquire), 0);
         assert!(!p.can_readmit_oom(u64::MAX));
+    }
+
+    #[test]
+    fn transient_reload_failure_stays_retryable_wakes_waiters_and_never_becomes_terminal() {
+        let p = test_pending("transient-dxil-reload");
+        p.queue_state.store(MAKING, Ordering::Release);
+        let epoch0 = p.completed_epoch.load(Ordering::Acquire);
+
+        let ready = std::sync::Barrier::new(4);
+        let woken = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..3 {
+                let p = &p;
+                let ready = &ready;
+                let woken = &woken;
+                s.spawn(move || {
+                    ready.wait();
+                    until_made(p, Duration::from_secs(5), epoch0);
+                    assert!(p.attempt_completed(epoch0));
+                    woken.fetch_add(1, Ordering::Relaxed);
+                });
+            }
+            ready.wait();
+            std::thread::sleep(Duration::from_millis(20));
+            p.finish_transient_reload(10_000, "shader cache temporarily unavailable");
+        });
+
+        assert_eq!(woken.load(Ordering::Relaxed), 3);
+        assert!(p.made.get().is_none(), "transient reload must NEVER latch terminal None");
+        assert_eq!(p.queue_state.load(Ordering::Acquire), NOT_QUEUED);
+        assert_eq!(p.oom_failures.load(Ordering::Acquire), 0, "must not consume OOM budget");
+        assert_eq!(p.reload_failures.load(Ordering::Acquire), 1);
+        assert_ne!(p.completed_epoch.load(Ordering::Acquire), epoch0);
+        assert!(!p.can_readmit(10_000));
+        assert!(!p.can_readmit(10_249));
+        assert!(p.can_readmit(10_250));
+
+        // Even past MAX_OOM_READMISSIONS repeated transient reload failures, the slot stays empty and retryable.
+        let mut now = 20_000u64;
+        for attempt in 2..=(MAX_OOM_READMISSIONS + 3) {
+            p.queue_state.store(MAKING, Ordering::Release);
+            let epoch = p.completed_epoch.load(Ordering::Acquire);
+            p.finish_transient_reload(now, "disk busy");
+            assert!(p.made.get().is_none(), "attempt {attempt} must remain retryable");
+            assert!(p.attempt_completed(epoch));
+            let cd = reload_cooldown_ms(attempt);
+            assert!(!p.can_readmit(now + cd - 1));
+            assert!(p.can_readmit(now + cd));
+            now += cd;
+        }
+        assert_eq!(p.oom_failures.load(Ordering::Acquire), 0);
     }
 }
 
