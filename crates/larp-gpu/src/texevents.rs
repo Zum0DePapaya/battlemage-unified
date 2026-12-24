@@ -1061,6 +1061,10 @@ struct Registry {
     /// texture, until the slot is made again or made null ([`linger`]). The
     /// console's slot names the released memory until the title writes it.
     lingering: Counted<(Shown, Arc<Hosted>)>,
+    /// Highest live command-list order serial that observed a lingering slot
+    /// (at release or via [`hold`] returning [`Hold::Keep`]), so linger
+    /// retirement never outruns an unsubmitted or in-flight recording list.
+    linger_keep_serial: BTreeMap<u64, u64>,
     /// By mip handle, in the order exchanged: the entries that wait behind
     /// the handle's entry until a drain has sent their texture's copies
     /// ([`handle_shows`], [`handle_sent`]).
@@ -1095,6 +1099,7 @@ impl Registry {
 
     fn forget_slot(&mut self, handle: u64) {
         self.lingering.remove(&handle);
+        self.linger_keep_serial.remove(&handle);
         let Some(Shown { address: at, .. }) = self.by_handle.remove(&handle) else { return };
         if let Some(slots) = self.by_address.get_mut(&at) {
             slots.retain(|(h, _)| *h != handle);
@@ -1108,26 +1113,25 @@ impl Registry {
     /// them from here on; those slots, each with its texture.
     fn release_slots(&mut self, start: u64, end: u64) -> Vec<(u64, Arc<Hosted>)> {
         let addresses: Vec<u64> = self.by_address.range(start..end).map(|(a, _)| *a).collect();
+        let (serial, _) = crate::descriptor::stage::live_window();
         let mut unbind = Vec::new();
         for a in addresses {
             for (handle, hosted) in self.by_address.remove(&a).unwrap_or_default() {
                 self.by_handle.hand_over(handle, &mut self.lingering, |shown| (shown, hosted.clone()));
+                self.linger_keep_serial.insert(handle, serial);
                 unbind.push((handle, hosted));
             }
         }
         unbind
     }
 
-    /// The lingers of `over` ([`lingered`]) end; the slots made again since
-    /// leave `over`.
+    #[cfg(test)]
     fn end_lingers(&mut self, over: &mut Vec<(u64, Arc<Hosted>)>) {
         over.retain(|(handle, hosted)| {
             if self.lingering.get(handle).is_some_and(|(_, h)| Arc::ptr_eq(h, hosted)) {
                 self.lingering.remove(handle);
+                self.linger_keep_serial.remove(handle);
             }
-            // One made again since shows what the registry records for it:
-            // another texture, or this one again (a slot freed and given to
-            // another view of a texture still loaded, [`slot_freed`]).
             !self.by_handle.contains_key(handle)
         });
     }
@@ -2483,7 +2487,15 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
         let Some(new) = r.entries.get(&address).filter(|e| e.key == new_key).map(|e| e.hosted.clone()) else {
             let released = released && showing.is_some();
             // (Kept on the released texture; else made null.)
-            if !released {
+            if released {
+                // Record the current live command-list serial atomically under
+                // `REGISTRY` so a recording list keeping this lingering slot
+                // via `Hold::Keep` blocks linger retirement until the list
+                // submits+completes, resets, or is abandoned.
+                let (serial, _) = crate::descriptor::stage::live_window();
+                let keep = r.linger_keep_serial.entry(handle).or_insert(0);
+                *keep = (*keep).max(serial);
+            } else {
                 r.show(&claim, view, &texture);
             }
             return (texture, Err(released));
@@ -2689,10 +2701,21 @@ pub(crate) fn due() -> Vec<u64> {
     due
 }
 
-/// Slots that show a texture whose memory the title released: the
-/// submission whose lists were the last sent when the drain heard of it,
-/// the frame then, the slot and the texture.
-static LINGER: Mutex<Vec<(u64, u64, u64, Arc<Hosted>)>> = Mutex::new(Vec::new());
+/// One lingering slot whose texture's memory was released: kept alive until
+/// `number <= finished`, `since + LINGER_FRAMES <= frame`, no hold/freed guard
+/// applies, AND every active recording or in-flight command list with serial
+/// `<= retire_serial` has ended (`retire_serial < oldest_live_serial`).
+struct LingerEntry {
+    number: u64,
+    since: u64,
+    handle: u64,
+    hosted: Arc<Hosted>,
+    retire_serial: Option<u64>,
+}
+
+/// Slots that show a texture whose memory the title released.
+/// Lock order: `REGISTRY` -> `HELD` -> `LINGER` -> `FREED`.
+static LINGER: Mutex<Vec<LingerEntry>> = Mutex::new(Vec::new());
 static LINGERING: AtomicU64 = AtomicU64::new(0);
 
 /// Frames a slot keeps a released texture: the title's own wait between a
@@ -2707,69 +2730,120 @@ const LINGER_FRAMES: u64 = 2;
 /// copy): until it is made from a record ([`hold`] takes the released
 /// texture for what the slot shows, and a record of the same texture is
 /// held on it until its copy runs before every reader), or else until
-/// submission `number` and every one before it have finished and
-/// [`LINGER_FRAMES`] frames have gone by ([`lingered`]).
+/// submission `number` and every one before it have finished,
+/// [`LINGER_FRAMES`] frames have gone by, AND every recording or in-flight
+/// command list that may still reference it has ended ([`lingered`]).
 pub(crate) fn linger(handle: u64, hosted: Arc<Hosted>, number: u64) {
+    linger_at(handle, hosted, number, crate::frame::current());
+}
+
+fn linger_at(handle: u64, hosted: Arc<Hosted>, number: u64, since: u64) {
     add(LINGER_BEGUN, 1);
-    LINGER.lock().unwrap_or_else(|e| e.into_inner()).push((number, crate::frame::current(), handle, hosted));
+    LINGER.lock().unwrap_or_else(|e| e.into_inner()).push(LingerEntry {
+        number,
+        since,
+        handle,
+        hosted,
+        retire_serial: None,
+    });
     LINGERING.fetch_add(1, Relaxed);
 }
 
 /// The slots of [`linger`] whose time is over (`finished`: the last
-/// submission finished), with the texture each showed: the drain makes
-/// each null if it still shows it and its linger is still over then
-/// ([`linger_over`]). One held on its released texture stays
-/// until its hold ends (the flip makes it), and so does one the title freed
-/// until `crate::slotfree` gives it back ([`slot_returning`] makes it); one
-/// made from a record since is not among them.
+/// submission finished) and for which no active recording or in-flight command
+/// list (`crate::descriptor::stage::live_window`) can still reference them,
+/// with the texture each showed: the drain makes each null only after
+/// revalidating slot identity and [`linger_over`].
 pub(crate) fn lingered(finished: u64) -> Vec<(u64, Arc<Hosted>)> {
     if LINGERING.load(Relaxed) == 0 {
         return Vec::new();
     }
     let frame = crate::frame::current();
-    let holding = (HOLDING.load(Relaxed) > 0).then(held);
+    let (now_serial, oldest_live) = crate::descriptor::stage::live_window();
+    lingered_at(finished, frame, now_serial, oldest_live)
+}
+
+fn lingered_at(finished: u64, frame: u64, now_serial: u64, oldest_live: u64) -> Vec<(u64, Arc<Hosted>)> {
+    if LINGERING.load(Relaxed) == 0 {
+        return Vec::new();
+    }
     let mut over = Vec::new();
-    {
+    let mut removed = 0u64;
+    with_registry(|r| {
+        let holding = (HOLDING.load(Relaxed) > 0).then(held);
         let mut all = LINGER.lock().unwrap_or_else(|e| e.into_inner());
         // A freed slot held on it stays until its hold ends ([`freed_held`]).
+        // Lock order: REGISTRY -> HELD -> LINGER -> FREED.
         let freed_holding = (FREED_COUNT.load(Relaxed) > 0).then(freed);
         let freed_held = |handle: &u64| freed_holding.as_ref().is_some_and(|f| f.contains_key(handle));
         let mut i = 0;
         while i < all.len() {
-            let (number, since, handle, _) = &all[i];
-            if *number <= finished
-                && since + LINGER_FRAMES <= frame
-                && !holding.as_ref().is_some_and(|h| h.contains_key(handle))
-                && !freed_held(handle)
-            {
-                let (_, _, handle, hosted) = all.swap_remove(i);
-                over.push((handle, hosted));
-            } else {
+            let entry = &mut all[i];
+            if holding.as_ref().is_some_and(|h| h.contains_key(&entry.handle)) || freed_held(&entry.handle) {
+                // Re-latch a fresh live-list serial once the hold/freed guard ends.
+                entry.retire_serial = None;
                 i += 1;
+                continue;
+            }
+            if entry.number > finished || entry.since.saturating_add(LINGER_FRAMES) > frame {
+                i += 1;
+                continue;
+            }
+            let same_linger = r
+                .lingering
+                .get(&entry.handle)
+                .is_some_and(|(_, h)| Arc::ptr_eq(h, &entry.hosted));
+            let target = if same_linger {
+                let keep_serial = r.linger_keep_serial.get(&entry.handle).copied().unwrap_or(0);
+                let target = entry.retire_serial.unwrap_or(now_serial).max(keep_serial);
+                entry.retire_serial = Some(target);
+                target
+            } else {
+                *entry.retire_serial.get_or_insert(now_serial)
+            };
+            if target >= oldest_live {
+                // An active recording or in-flight command list with serial <= target
+                // may still reference this texture handle: keep the linger alive.
+                i += 1;
+                continue;
+            }
+            let entry = all.swap_remove(i);
+            removed += 1;
+            if same_linger {
+                r.lingering.remove(&entry.handle);
+                r.linger_keep_serial.remove(&entry.handle);
+            }
+            // Only retire the host descriptor if the slot was not reassigned
+            // to a new registry texture or a newer linger.
+            if !r.by_handle.contains_key(&entry.handle) && !r.lingering.contains_key(&entry.handle) {
+                over.push((entry.handle, entry.hosted));
             }
         }
+    });
+    if removed > 0 {
+        LINGERING.fetch_sub(removed, Relaxed);
     }
-    drop(holding);
-    if over.is_empty() {
-        return over;
-    }
-    LINGERING.fetch_sub(over.len() as u64, Relaxed);
-    with_registry(|r| r.end_lingers(&mut over));
     over
 }
 
 /// Whether the linger of the slot at `handle`, over by [`lingered`], is
 /// still over: the slot is not held ([`hold`]), not held as freed
-/// ([`freed_held`]), and shows no texture of the registry. [`lingered`]
-/// decides with no making kept out, and the drain makes the slot null
-/// later; asked again by that null under the lock every making holds over
-/// its judgement (`crate::descriptor::host` `HostHeap::unmake_shown`), so a
-/// hold begun or a making of a registry texture between the two keeps the
-/// slot. Lock order: the registry's, then [`HELD`]'s, then [`FREED`]'s.
+/// ([`freed_held`]), has no active linger entry, and shows no texture of the
+/// registry. Asked under `HostHeap::unmake_shown`'s per-slot stripe lock (and
+/// before entering it) so a hold begun, a newer linger, or a making of a
+/// registry texture between [`lingered`] and nulling keeps the slot intact.
+/// Lock order: `REGISTRY` -> `HELD` -> `LINGER` -> `FREED`.
 pub(crate) fn linger_over(handle: u64) -> bool {
     with_registry(|r| {
         !r.by_handle.contains_key(&handle)
+            && !r.lingering.contains_key(&handle)
             && !(HOLDING.load(Relaxed) > 0 && held().contains_key(&handle))
+            && !(LINGERING.load(Relaxed) > 0
+                && LINGER
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter()
+                    .any(|e| e.handle == handle))
             && !(FREED_COUNT.load(Relaxed) > 0 && freed().contains_key(&handle))
     })
 }
@@ -5823,5 +5897,106 @@ mod shown_tests {
             FREED_COUNT.fetch_sub(1, Relaxed);
         }
         with_queue(|q| q.unbind.retain(|(h, _)| *h != slot));
+    }
+
+    #[test]
+    fn linger_does_not_expire_while_unsubmitted_recording_list_remains_live() {
+        use crate::descriptor::stage;
+
+        // Case 1: Recording list begins BEFORE linger, holds/references the
+        // lingering texture (including via `Hold::Keep`) while 5+ frames and
+        // other submissions complete, then submits+completes.
+        let slot1 = 0x7FFF_D00F_0040u64;
+        let addr1 = 0x7FFE_3000u32;
+        let tex1 = hosted();
+        let mut recording = stage::Live::default();
+        let rec_serial = recording.begin();
+        assert_ne!(rec_serial, 0);
+
+        set_up(slot1, addr1, Before::Released, &tex1);
+        linger_at(slot1, tex1.clone(), 100, 10);
+
+        // Simulate `Hold::Keep` on the lingering slot while recording.
+        let unmapped_view = View::Placed(false, [0; 14], {
+            let mut d = [0u32; 16];
+            d[0] = addr1 + 0x1000;
+            d[1] = 4;
+            d
+        });
+        assert!(matches!(hold(slot1, 1 << 32 | 9, &unmapped_view, true), Hold::Keep));
+
+        // Advance 6 frames and complete 5 other recording lists / submissions
+        // while `recording` stays unsubmitted.
+        for step in 1..=6u64 {
+            let mut other = stage::Live::default();
+            other.begin();
+            other.end();
+            let (now_serial, oldest_live) = stage::live_window();
+            assert!(oldest_live <= rec_serial);
+            let expired = lingered_at(100 + step * 10, 10 + step, now_serial, oldest_live);
+            assert!(
+                expired.iter().all(|(h, _)| *h != slot1),
+                "frame +{step}: unsubmitted recording list must block linger retirement"
+            );
+            assert!(
+                !linger_over(slot1),
+                "frame +{step}: slot must NOT be eligible for descriptor nulling while recording list is live"
+            );
+        }
+
+        // Simulate transferring recording-list ownership to an in-flight GPU submission.
+        let in_flight_submission = Some(recording);
+        {
+            let (now_serial, oldest_live) = stage::live_window();
+            let expired = lingered_at(200, 20, now_serial, oldest_live);
+            assert!(
+                expired.iter().all(|(h, _)| *h != slot1),
+                "in-flight submitted list must still protect linger until GPU completion"
+            );
+            assert!(!linger_over(slot1));
+        }
+
+        // Submission completes -> `Live::drop` / `end()` releases the serial.
+        drop(in_flight_submission);
+        let (now_serial, oldest_live) = stage::live_window();
+        let expired = lingered_at(200, 20, now_serial, oldest_live);
+        assert!(
+            expired.iter().any(|(h, hst)| *h == slot1 && Arc::ptr_eq(hst, &tex1)),
+            "linger must expire cleanly once the recording list submits and completes"
+        );
+        assert!(linger_over(slot1));
+
+        // Case 2: Recording list begins AFTER linger (during the 2-frame window),
+        // keeps the lingering slot, stays unsubmitted across 5+ frames, and is
+        // then RESET without submitting -> must stay protected until reset, then expire.
+        let slot2 = 0x7FFF_D00F_0080u64;
+        let addr2 = 0x7FFE_4000u32;
+        let tex2 = hosted();
+        set_up(slot2, addr2, Before::Released, &tex2);
+        linger_at(slot2, tex2.clone(), 300, 30);
+
+        let mut reset_list = stage::Live::default();
+        reset_list.begin();
+        for step in 1..=6u64 {
+            let (now_serial, oldest_live) = stage::live_window();
+            let expired = lingered_at(300 + step, 30 + step, now_serial, oldest_live);
+            assert!(expired.iter().all(|(h, _)| *h != slot2));
+            assert!(!linger_over(slot2));
+        }
+        // List reset calls `Live::end()`.
+        reset_list.end();
+        let (now_serial, oldest_live) = stage::live_window();
+        let expired = lingered_at(310, 40, now_serial, oldest_live);
+        assert!(expired.iter().any(|(h, hst)| *h == slot2 && Arc::ptr_eq(hst, &tex2)));
+        assert!(linger_over(slot2));
+
+        // Case 3: Slot revalidation blocks nulling if a newer linger or binding took the slot.
+        let slot3 = 0x7FFF_D00F_00C0u64;
+        let addr3 = 0x7FFE_5000u32;
+        let tex3 = hosted();
+        set_up(slot3, addr3, Before::Another, &tex3);
+        assert!(!linger_over(slot3), "re-bound slot must reject stale linger nulling");
+        with_registry(|r| r.forget_slot(slot3));
+        assert!(linger_over(slot3));
     }
 }

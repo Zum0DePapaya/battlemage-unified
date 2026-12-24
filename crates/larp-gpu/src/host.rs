@@ -12550,10 +12550,14 @@ impl Host {
             crate::texevents::flips_took(began.elapsed().as_micros() as u64);
         }
         // Last, so that a slot held on a released texture is flipped
-        // first: the slots whose released texture no list reads any more.
+        // first: the slots whose released texture no recording or in-flight
+        // list reads any more. Revalidate linger completion and slot identity
+        // (checked again atomically under `made_locks` inside `unmake_shown`)
+        // before nulling the descriptor.
         for (handle, hosted) in crate::texevents::lingered(finished()) {
             // (A slot shows only a texture that was made.)
             if let Some(texture) = hosted.made()
+                && crate::texevents::linger_over(handle)
                 && crate::descriptor::unmake_shown(handle, texture)
             {
                 crate::slotfree::nulled(

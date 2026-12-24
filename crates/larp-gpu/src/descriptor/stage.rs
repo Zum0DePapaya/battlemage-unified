@@ -423,6 +423,16 @@ struct Order {
 
 static ORDER: Mutex<Order> = Mutex::new(Order { serial: 0, live: BTreeSet::new(), ended: VecDeque::new() });
 
+/// Atomically snapshots `(current_serial, oldest_live_serial)` of the active
+/// command-list order (`u64::MAX` when no recording/in-flight list is live).
+/// Pure read-only observer used by texture linger retirement (`crate::texevents`)
+/// so lingering textures never retire while an active recording or in-flight
+/// command list may still reference them.
+pub(crate) fn live_window() -> (u64, u64) {
+    let order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
+    (order.serial, order.live.first().copied().unwrap_or(u64::MAX))
+}
+
 impl Order {
     /// Stamps and records `ended` under `ORDER`, returning any entries whose
     /// stamp is already below every live list's serial.
