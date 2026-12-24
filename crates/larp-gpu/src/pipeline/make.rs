@@ -2319,7 +2319,7 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
             PHASES_HOOKED.load(Ordering::Relaxed),
             HOLD.load(Ordering::Relaxed),
             PHASES_DONE.load(Ordering::Relaxed),
-            HOLD_ENDED_MS.load(Ordering::Relaxed),
+            HOLD_ENDED_MS.load(Ordering::Acquire),
             crate::host::now_ms(),
         )
         && world_load_admits(&p)
@@ -2355,42 +2355,157 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
 /// world's load ([`Pending::world`]).
 static WORLD_LOAD_KEPT: AtomicU64 = AtomicU64::new(0);
 
-/// The most creations the world's load marks to keep: the world's first
-/// second made 139 at their draws in one run, so this covers the entry burst
-/// while bounding what an 8-12 GB card or a 16-32 GB PC holds extra.
-const WORLD_LOAD_MAX: u64 = 256;
+/// Floor for world-load retention when commit headroom or physical RAM is low
+/// or unreadable: bounds extra memory on 16 GiB PCs and 8–12 GiB cards while
+/// still covering the world's entry draw burst.
+const WORLD_LOAD_FLOOR: usize = 256;
+
+/// Retention tier for [`WORLD_LOAD_TIERS`], gated on BOTH Windows commit
+/// headroom AND physical RAM (`total_phys` / `avail_phys`).
+struct WorldLoadTier {
+    min_commit_headroom: u64,
+    min_total_phys: u64,
+    min_avail_phys: u64,
+    cap: usize,
+}
+
+/// Higher retention tiers (highest first). Every tier above [`WORLD_LOAD_FLOOR`]
+/// requires both commit headroom and installed/available physical RAM so a large
+/// page file on a 16 GiB PC can never jump into high-retention 32/64 GiB tiers.
+const WORLD_LOAD_TIERS: [WorldLoadTier; 4] = [
+    WorldLoadTier {
+        min_commit_headroom: 48 << 30,
+        min_total_phys: 46 << 30,
+        min_avail_phys: 16 << 30,
+        cap: 4096,
+    },
+    WorldLoadTier {
+        min_commit_headroom: 32 << 30,
+        min_total_phys: 30 << 30,
+        min_avail_phys: 12 << 30,
+        cap: 2048,
+    },
+    WorldLoadTier {
+        min_commit_headroom: 16 << 30,
+        min_total_phys: 22 << 30,
+        min_avail_phys: 8 << 30,
+        cap: 1024,
+    },
+    WorldLoadTier {
+        min_commit_headroom: 8 << 30,
+        min_total_phys: 14 << 30,
+        min_avail_phys: 4 << 30,
+        cap: 512,
+    },
+];
+
+/// Installed and currently available physical RAM in bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PhysicalMemory {
+    total_bytes: u64,
+    available_bytes: u64,
+}
+
+fn physical_memory() -> Option<PhysicalMemory> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut mem = MEMORYSTATUSEX {
+        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+        ..unsafe { std::mem::zeroed() }
+    };
+    // SAFETY: `dwLength` is initialized to the struct's exact size.
+    if unsafe { GlobalMemoryStatusEx(&mut mem) } != 0 && mem.ullTotalPhys > 0 {
+        Some(PhysicalMemory {
+            total_bytes: mem.ullTotalPhys,
+            available_bytes: mem.ullAvailPhys,
+        })
+    } else {
+        None
+    }
+}
+
+/// Computes the world-load retention cap from Windows commit headroom and
+/// physical RAM: returns the first matching tier in [`WORLD_LOAD_TIERS`], or
+/// [`WORLD_LOAD_FLOOR`] when either commit headroom or physical RAM is below
+/// every tier or unreadable.
+fn world_load_cap(headroom_bytes: Option<u64>, phys: Option<PhysicalMemory>) -> usize {
+    let (Some(headroom), Some(phys)) = (headroom_bytes, phys) else {
+        return WORLD_LOAD_FLOOR;
+    };
+    WORLD_LOAD_TIERS
+        .iter()
+        .find(|tier| {
+            headroom >= tier.min_commit_headroom
+                && phys.total_bytes >= tier.min_total_phys
+                && phys.available_bytes >= tier.min_avail_phys
+        })
+        .map_or(WORLD_LOAD_FLOOR, |tier| tier.cap)
+}
+
+/// [`world_load_cap`] sampled once when the world-load window opens
+/// ([`note_hold_ended`]); [`WORLD_LOAD_FLOOR`] until then.
+static WORLD_LOAD_CAP: AtomicUsize = AtomicUsize::new(WORLD_LOAD_FLOOR);
 
 /// Creations the world's load has marked ([`world_load_admits`]).
 static WORLD_LOAD_MARKED: AtomicU64 = AtomicU64::new(0);
 
+/// While paused under commit hysteresis, `WORLD_LOAD_MARKED` does not advance;
+/// throttle re-samples to every [`DRAWN_COMMIT_CHECK_STRIDE`] attempts and
+/// resume normal stride checks immediately once the 6 GiB hysteresis clears.
+fn sample_commit_now(skipped: &mut u64, paused: bool) -> bool {
+    if paused && *skipped < DRAWN_COMMIT_CHECK_STRIDE - 1 {
+        *skipped += 1;
+        return false;
+    }
+    *skipped = 0;
+    true
+}
+
 /// Whether one more creation in the world's load may be marked to keep: not
-/// past [`WORLD_LOAD_MAX`], and not once Windows commit headroom is low (the
-/// same 4 GiB floor that pauses drawn-pipeline retention).
+/// past [`WORLD_LOAD_CAP`], and not while commit retention is paused (below
+/// 4 GiB until headroom recovers to the 6 GiB resume hysteresis).
 fn world_load_admits(p: &Pending) -> bool {
     if p.world.load(Ordering::Relaxed) {
         return true;
     }
+    static SKIPPED: Mutex<u64> = Mutex::new(0);
+    let cap = WORLD_LOAD_CAP.load(Ordering::Relaxed);
     let marked = WORLD_LOAD_MARKED.load(Ordering::Relaxed);
-    if world_load_reads_commit(marked) {
-        refresh_drawn_commit_guard();
+    let paused = DRAWN_COMMIT_LOW.load(Ordering::Relaxed);
+    if world_load_reads_commit(marked, cap) || (paused && under_world_load_cap(marked, cap)) {
+        let should_sample = {
+            let mut skipped = SKIPPED.lock().unwrap_or_else(|e| e.into_inner());
+            sample_commit_now(&mut skipped, paused)
+        };
+        if should_sample {
+            refresh_drawn_commit_guard();
+        }
     }
-    if !world_load_may_mark(marked, DRAWN_COMMIT_LOW.load(Ordering::Relaxed)) {
+    if !world_load_may_mark(marked, cap, DRAWN_COMMIT_LOW.load(Ordering::Relaxed)) {
         return false;
     }
-    WORLD_LOAD_MARKED.fetch_add(1, Ordering::Relaxed) < WORLD_LOAD_MAX
+    WORLD_LOAD_MARKED
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+            under_world_load_cap(cur, cap).then_some(cur + 1)
+        })
+        .is_ok()
+}
+
+/// Whether `marked` creations so far leave room for one more under `cap`.
+fn under_world_load_cap(marked: u64, cap: usize) -> bool {
+    usize::try_from(marked).is_ok_and(|marked| marked < cap)
 }
 
 /// Whether [`world_load_admits`] refreshes the commit guard first: every
-/// [`DRAWN_COMMIT_CHECK_STRIDE`]th creation, and never once [`WORLD_LOAD_MAX`]
-/// is reached (every cap is a multiple of the stride, so otherwise every later
+/// [`DRAWN_COMMIT_CHECK_STRIDE`]th creation, and never once `cap` is reached
+/// (every tier cap is a multiple of the stride, so otherwise every later
 /// creation re-reads system commit under the guard lock; 9B-6 / palmline 7ad8a13).
-fn world_load_reads_commit(marked: u64) -> bool {
-    marked < WORLD_LOAD_MAX && marked.is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE)
+fn world_load_reads_commit(marked: u64, cap: usize) -> bool {
+    under_world_load_cap(marked, cap) && marked.is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE)
 }
 
-/// [`world_load_admits`] for `marked` creations so far and the commit guard.
-fn world_load_may_mark(marked: u64, commit_low: bool) -> bool {
-    kept_under_commit_guard(marked < WORLD_LOAD_MAX, commit_low)
+/// [`world_load_admits`] for `marked` creations so far, `cap`, and the commit guard.
+fn world_load_may_mark(marked: u64, cap: usize, commit_low: bool) -> bool {
+    kept_under_commit_guard(under_world_load_cap(marked, cap), commit_low)
 }
 
 /// Whether `LARP_KEEP_WORLD_LOAD` keeps the pipelines made for the world's
@@ -2416,12 +2531,24 @@ static HOLD_ENDED_MS: AtomicU64 = AtomicU64::new(0);
 /// render phases are never built (a title left at its menu).
 const WORLD_LOAD_WINDOW_MS: u64 = 600_000;
 
-/// The menu's hold ended: opens the world-load window ([`in_world_load`]).
-/// The clock is read only with `LARP_KEEP_WORLD_LOAD=1`.
+/// The menu's hold ended: samples [`WORLD_LOAD_CAP`] once from commit headroom
+/// and physical RAM, then opens the world-load window ([`in_world_load`]).
+/// The clock and memory queries run only with `LARP_KEEP_WORLD_LOAD=1`.
 fn note_hold_ended() {
-    if keep_world_load() {
-        HOLD_ENDED_MS.store(crate::host::now_ms().max(1), Ordering::Relaxed);
+    if !keep_world_load() {
+        return;
     }
+    static OPEN: std::sync::Once = std::sync::Once::new();
+    OPEN.call_once(|| {
+        let cap = world_load_cap(
+            SystemCommit::sample().map(|c| c.headroom()),
+            physical_memory(),
+        );
+        WORLD_LOAD_CAP.store(cap, Ordering::Relaxed);
+        // Release pairs with Acquire load in `created()` so readers observe
+        // `WORLD_LOAD_CAP` before `in_world_load` returns true.
+        HOLD_ENDED_MS.store(crate::host::now_ms().max(1), Ordering::Release);
+    });
 }
 
 /// Called when the detour of the title's render-phase build is placed.
@@ -2705,6 +2832,12 @@ fn progress() {
                         });
                         if crate::commit_pressure::current() > before {
                             evict_dxil = true;
+                            // Engage 6 GiB resume hysteresis after pressure trimming whenever
+                            // headroom is still below the 6 GiB resume threshold.
+                            if commit.headroom() < DRAWN_RESUME_COMMIT_HEADROOM_BYTES {
+                                let _one = GUARD_REFRESH.lock().unwrap_or_else(|e| e.into_inner());
+                                DRAWN_COMMIT_LOW.store(true, Ordering::Relaxed);
+                            }
                         }
                     }
                 }
@@ -3185,17 +3318,7 @@ pub(crate) fn worker_count() -> (usize, usize) {
 
 /// Installed physical RAM in GiB (rounded down), or `None` if unavailable.
 fn total_ram_gib() -> Option<u64> {
-    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-    let mut mem = MEMORYSTATUSEX {
-        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
-        ..unsafe { std::mem::zeroed() }
-    };
-    // SAFETY: `dwLength` is initialized to the struct's exact size.
-    if unsafe { GlobalMemoryStatusEx(&mut mem) } != 0 && mem.ullTotalPhys > 0 {
-        Some(mem.ullTotalPhys >> 30)
-    } else {
-        None
-    }
+    physical_memory().map(|m| m.total_bytes >> 30)
 }
 
 /// Default pipeline compiler worker count: scaled to CPU threads AND capped by
@@ -4405,21 +4528,73 @@ mod tests {
 
     #[test]
     fn a_full_world_load_stops_reading_the_commit() {
-        assert!(world_load_reads_commit(0));
-        assert!(world_load_reads_commit(DRAWN_COMMIT_CHECK_STRIDE));
-        assert!(!world_load_reads_commit(DRAWN_COMMIT_CHECK_STRIDE + 1));
-        assert!(world_load_reads_commit(WORLD_LOAD_MAX - DRAWN_COMMIT_CHECK_STRIDE));
-        assert!(!world_load_reads_commit(WORLD_LOAD_MAX - 1));
-        assert!(!world_load_reads_commit(WORLD_LOAD_MAX));
-        assert!(!world_load_reads_commit(WORLD_LOAD_MAX + DRAWN_COMMIT_CHECK_STRIDE));
+        let cap = WORLD_LOAD_FLOOR;
+        assert!(world_load_reads_commit(0, cap));
+        assert!(world_load_reads_commit(DRAWN_COMMIT_CHECK_STRIDE, cap));
+        assert!(!world_load_reads_commit(DRAWN_COMMIT_CHECK_STRIDE + 1, cap));
+        assert!(world_load_reads_commit(cap as u64 - DRAWN_COMMIT_CHECK_STRIDE, cap));
+        assert!(!world_load_reads_commit(cap as u64 - 1, cap));
+        assert!(!world_load_reads_commit(cap as u64, cap));
+        assert!(!world_load_reads_commit(cap as u64 + DRAWN_COMMIT_CHECK_STRIDE, cap));
     }
 
     #[test]
     fn the_world_load_marks_at_most_its_cap_and_none_when_commit_is_low() {
-        assert!(world_load_may_mark(0, false));
-        assert!(world_load_may_mark(WORLD_LOAD_MAX - 1, false));
-        assert!(!world_load_may_mark(WORLD_LOAD_MAX, false));
-        assert!(!world_load_may_mark(0, true));
+        let cap = WORLD_LOAD_FLOOR;
+        assert!(world_load_may_mark(0, cap, false));
+        assert!(world_load_may_mark(cap as u64 - 1, cap, false));
+        assert!(!world_load_may_mark(cap as u64, cap, false));
+        assert!(!world_load_may_mark(0, cap, true));
+    }
+
+    #[test]
+    fn world_load_tiers_gate_16gb_vs_32gb_and_enforce_6gib_hysteresis() {
+        const GIB: u64 = 1 << 30;
+        let rig_16g_healthy = PhysicalMemory { total_bytes: 16 * GIB, available_bytes: 8 * GIB };
+        let rig_16g_tight = PhysicalMemory { total_bytes: 16 * GIB, available_bytes: 3 * GIB };
+        let rig_32g_healthy = PhysicalMemory { total_bytes: 32 * GIB, available_bytes: 14 * GIB };
+        let rig_32g_mid = PhysicalMemory { total_bytes: 32 * GIB, available_bytes: 9 * GIB };
+        let rig_64g = PhysicalMemory { total_bytes: 64 * GIB, available_bytes: 24 * GIB };
+
+        // Even with a huge 64 GiB pagefile commit ceiling, a 16 GiB rig NEVER jumps
+        // into the 1024/2048/4096 high-retention tiers.
+        assert_eq!(world_load_cap(Some(64 * GIB), Some(rig_16g_healthy)), 512);
+        assert_eq!(world_load_cap(Some(64 * GIB), Some(rig_16g_tight)), WORLD_LOAD_FLOOR);
+        assert_eq!(world_load_cap(Some(6 * GIB), Some(rig_16g_healthy)), WORLD_LOAD_FLOOR);
+
+        // A 32 GiB rig unlocks 2048 only with >= 32 GiB commit and >= 12 GiB available RAM,
+        // steps down to 1024 with >= 16 GiB commit and >= 8 GiB available RAM, and never
+        // jumps to the 4096 workstation tier.
+        assert_eq!(world_load_cap(Some(64 * GIB), Some(rig_32g_healthy)), 2048);
+        assert_eq!(world_load_cap(Some(32 * GIB), Some(rig_32g_healthy)), 2048);
+        assert_eq!(world_load_cap(Some(32 * GIB - 1), Some(rig_32g_healthy)), 1024);
+        assert_eq!(world_load_cap(Some(48 * GIB), Some(rig_32g_mid)), 1024);
+        assert_eq!(world_load_cap(Some(16 * GIB - 1), Some(rig_32g_healthy)), 512);
+
+        // 64 GiB workstation with ample commit and free RAM unlocks 4096.
+        assert_eq!(world_load_cap(Some(48 * GIB), Some(rig_64g)), 4096);
+        // Unreadable commit or physical RAM stays safely at floor.
+        assert_eq!(world_load_cap(None, Some(rig_64g)), WORLD_LOAD_FLOOR);
+        assert_eq!(world_load_cap(Some(64 * GIB), None), WORLD_LOAD_FLOOR);
+
+        // Hysteresis boundary transitions: pause below 4 GiB, stay paused across
+        // [4 GiB, 6 GiB), and resume only at >= 6 GiB.
+        assert!(!drawn_commit_paused(false, 4 * GIB));
+        assert!(drawn_commit_paused(false, 4 * GIB - 1));
+        assert!(drawn_commit_paused(true, 4 * GIB));
+        assert!(drawn_commit_paused(true, 5 * GIB));
+        assert!(drawn_commit_paused(true, 6 * GIB - 1));
+        assert!(!drawn_commit_paused(true, 6 * GIB));
+
+        // While paused under hysteresis, commit sampling throttles by stride and
+        // immediately resets once unpaused.
+        let mut skipped = 0u64;
+        for _ in 0..(DRAWN_COMMIT_CHECK_STRIDE - 1) {
+            assert!(!sample_commit_now(&mut skipped, true));
+        }
+        assert!(sample_commit_now(&mut skipped, true));
+        assert_eq!(skipped, 0);
+        assert!(sample_commit_now(&mut skipped, false));
     }
 
     #[test]
