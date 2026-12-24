@@ -835,18 +835,220 @@ struct Block {
 }
 
 /// A small page: whether it holds GPU chunks, which of its 16 slots are
-/// live (`used`), and which released slots still rest under an active storage
-/// read (`resting`).
+/// live (`used`), which released slots still rest under an active storage
+/// read (`resting`), which released slots are quarantined awaiting
+/// address-based reap outside locks (`quarantined`), and whether the page has
+/// emptied while other slot quarantines are still active (`emptying`).
 #[derive(Clone, Copy, Debug)]
 struct Small {
     gpu: bool,
     used: u16,
     resting: u16,
+    quarantined: u16,
+    emptying: bool,
 }
 
 impl Small {
     fn occupied(self) -> u16 {
-        self.used | self.resting
+        if self.emptying {
+            u16::MAX
+        } else {
+            self.used | self.resting | self.quarantined
+        }
+    }
+}
+
+/// A whole-block decommit quarantined outside both pager locks until
+/// `VirtualFree(MEM_DECOMMIT)` and all address-based reaps complete.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct QuarantinedBlock {
+    page: u32,
+    order: usize,
+    committed: u32,
+}
+
+/// Released small slots on a partially occupied (or emptying) small page,
+/// held in [`Small::quarantined`] until address-based reaps complete.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct QuarantinedSlots {
+    page: u32,
+    mask: u16,
+}
+
+/// Deferred release work collected under `(title lock, STATE)` and executed
+/// outside both locks while every released VA range remains quarantined.
+///
+/// Fail-closed invariant: dropping a `PendingRelease` before [`Self::publish_into`]
+/// completes never returns quarantined blocks or small slots to the allocator.
+#[derive(Default)]
+struct PendingRelease {
+    base: usize,
+    /// Whole blocks awaiting `VirtualFree(MEM_DECOMMIT)` outside locks;
+    /// moved to `ready_blocks` only when decommit succeeds.
+    decommits: Vec<QuarantinedBlock>,
+    /// Blocks that succeeded decommit and may be published to `buddy` once
+    /// address-based reap finishes.
+    ready_blocks: Vec<QuarantinedBlock>,
+    /// Blocks released while an in-flight storage read still wrote them:
+    /// withheld from `State::resting` until address-based reap finishes so
+    /// concurrent `State::settle` cannot publish them early.
+    rest_after_reap: Vec<QuarantinedBlock>,
+    /// Small-page slot masks held in `Small::quarantined` until reap finishes.
+    slots: Vec<QuarantinedSlots>,
+    /// `[at, at + len)` ranges for `pieces::released` and `rt::released`.
+    released: Vec<(usize, usize)>,
+    /// `[at, at + len)` ranges for `texevents::unmapped`.
+    unmaps: Vec<(usize, usize)>,
+    /// `[at, at + len)` GPU ranges for `PlacedEvicted::take_batch`.
+    placed_ranges: Vec<(u64, u64)>,
+}
+
+impl PendingRelease {
+    fn new(base: usize) -> Self {
+        Self { base, ..Self::default() }
+    }
+
+    fn with_placed_capacity(base: usize, placed_cap: usize) -> Self {
+        Self {
+            base,
+            placed_ranges: Vec::with_capacity(placed_cap),
+            ..Self::default()
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.decommits.is_empty()
+            && self.ready_blocks.is_empty()
+            && self.rest_after_reap.is_empty()
+            && self.slots.is_empty()
+            && self.released.is_empty()
+            && self.unmaps.is_empty()
+            && self.placed_ranges.is_empty()
+    }
+
+    /// Step 5: execute pending `VirtualFree(MEM_DECOMMIT)` calls outside both
+    /// pager locks. Failed decommits are never moved to `ready_blocks` so they
+    /// fail closed.
+    fn decommit_with(&mut self, mut decommit: impl FnMut(usize, u32, u32) -> bool) {
+        let base = self.base;
+        for b in std::mem::take(&mut self.decommits) {
+            if decommit(base, b.page, b.committed) {
+                self.ready_blocks.push(b);
+            }
+        }
+    }
+
+    /// Step 6: execute address-based reaps outside both pager locks while
+    /// quarantine remains active.
+    fn reap_with(
+        &mut self,
+        mut release_pieces_and_rt: impl FnMut(usize, usize),
+        mut unmap_texevents: impl FnMut(usize, usize),
+        mut take_placed: impl FnMut(&[(u64, u64)]),
+    ) {
+        for (at, len) in std::mem::take(&mut self.released) {
+            release_pieces_and_rt(at, len);
+        }
+        for (at, len) in std::mem::take(&mut self.unmaps) {
+            unmap_texevents(at, len);
+        }
+        let ranges = std::mem::take(&mut self.placed_ranges);
+        if !ranges.is_empty() {
+            take_placed(&ranges);
+        }
+    }
+
+    /// Step 7 (first phase): publish successfully decommitted and reaped ranges
+    /// back into `st`, returning any emptying small pages whose final slot
+    /// quarantine just cleared so they can be decommitted outside `STATE`.
+    fn publish_into_with(
+        mut self,
+        st: &mut State,
+        mut written: impl FnMut(u32, usize) -> bool,
+    ) -> Vec<QuarantinedBlock> {
+        if st.base != self.base {
+            return Vec::new();
+        }
+        for b in self.ready_blocks.drain(..) {
+            st.buddy.give(b.page, b.order);
+        }
+        for b in self.rest_after_reap.drain(..) {
+            st.resting.push((b.page, b.order, b.committed));
+        }
+        let mut follow_up_decommits = Vec::new();
+        for q in self.slots.drain(..) {
+            let Some(mut s) = st.small.get(&q.page).copied() else {
+                continue;
+            };
+            debug_assert_eq!(s.quarantined & q.mask, q.mask);
+            s.quarantined &= !q.mask;
+            if s.emptying && s.quarantined == 0 {
+                st.index(q.page, st.small[&q.page], false);
+                st.small.remove(&q.page);
+                if written(q.page, 0) {
+                    st.resting.push((q.page, 0, 1));
+                    add(RESTED, 1);
+                } else {
+                    follow_up_decommits.push(QuarantinedBlock { page: q.page, order: 0, committed: 1 });
+                }
+            } else {
+                st.set_small(q.page, s);
+            }
+        }
+        follow_up_decommits
+    }
+
+    fn publish_into(self, st: &mut State) -> Vec<QuarantinedBlock> {
+        let base = st.base;
+        self.publish_into_with(st, |page, order| State::written_at(base, page, order))
+    }
+
+    /// Steps 5–8: decommit, reap, publish, and finally drop deferred placed
+    /// resources outside all pager and placed-table locks.
+    fn finish(mut self) {
+        if self.is_empty() {
+            return;
+        }
+        let base = self.base;
+        // Declared first so `PlacedEvicted::drop` (Step 8) runs last, outside
+        // `STATE` and `PLACED_TEXTURES`, even if a step unwinds.
+        let mut placed = crate::resource::PlacedEvicted::new();
+        // Step 5: VirtualFree(MEM_DECOMMIT) outside both pager locks.
+        self.decommit_with(State::decommit_at);
+        // Step 6: address-based reap outside both pager locks while quarantine
+        // remains active.
+        self.reap_with(
+            |at, len| {
+                crate::pieces::released(at, len);
+                crate::rt::released(at, len);
+            },
+            crate::texevents::unmapped,
+            |ranges| placed.take_batch(ranges),
+        );
+        // Step 7: reacquire `STATE` and publish only successfully decommitted
+        // and reaped ranges.
+        let follow_up = {
+            let mut g = state();
+            g.as_mut().map_or_else(Vec::new, |st| self.publish_into(st))
+        };
+        if !follow_up.is_empty() {
+            let mut ready = Vec::with_capacity(follow_up.len());
+            for b in follow_up {
+                if State::decommit_at(base, b.page, b.committed) {
+                    ready.push(b);
+                }
+            }
+            if !ready.is_empty() {
+                let mut g = state();
+                if let Some(st) = g.as_mut().filter(|st| st.base == base) {
+                    for b in ready {
+                        st.buddy.give(b.page, b.order);
+                    }
+                }
+            }
+        }
+        // Step 8: release deferred host placed resources outside all locks.
+        drop(placed);
     }
 }
 
@@ -1008,10 +1210,6 @@ impl State {
     /// Whether a storage read still writes the block of 2^`order` pages at
     /// `page`. Asks the scheduler's destination index with the allocator's
     /// lock held: counted, with its time.
-    fn written(&self, page: u32, order: usize) -> bool {
-        Self::written_at(self.base, page, order)
-    }
-
     fn written_at(base: usize, page: u32, order: usize) -> bool {
         Self::written_range(base + page as usize * PAGE, PAGE << order)
     }
@@ -1026,30 +1224,48 @@ impl State {
     }
 
     /// A block nothing holds any more, its first `committed` pages
-    /// committed, goes back to the free ones and its pages to the system,
-    /// unless a storage read still writes it: then it rests as it is.
-    fn give(&mut self, page: u32, order: usize, committed: u32) {
-        if self.written(page, order) {
-            self.resting.push((page, order, committed));
+    /// committed, enters quarantine (`pending`): unless a storage read still
+    /// writes it (then it waits out reap before entering `resting`), it awaits
+    /// decommit and reap outside locks before returning to `buddy`.
+    fn give_with(
+        &mut self,
+        page: u32,
+        order: usize,
+        committed: u32,
+        pending: &mut PendingRelease,
+        mut written: impl FnMut(u32, usize) -> bool,
+    ) {
+        debug_assert_eq!(pending.base, self.base);
+        let block = QuarantinedBlock { page, order, committed };
+        if written(page, order) {
+            pending.rest_after_reap.push(block);
             add(RESTED, 1);
         } else {
-            self.decommit(page, committed);
-            self.buddy.give(page, order);
+            pending.decommits.push(block);
         }
     }
 
-    /// The resting blocks whose reads are done go back to the free ones.
-    fn settle(&mut self) {
+    fn give(&mut self, page: u32, order: usize, committed: u32, pending: &mut PendingRelease) {
         let base = self.base;
-        let (resting, buddy) = (&mut self.resting, &mut self.buddy);
+        self.give_with(page, order, committed, pending, |p, o| Self::written_at(base, p, o));
+    }
+
+    /// The resting blocks whose reads are done move into quarantine (`pending`)
+    /// to be decommitted outside locks before returning to `buddy`.
+    fn settle_with(&mut self, pending: &mut PendingRelease, mut written: impl FnMut(u32, usize) -> bool) {
+        debug_assert_eq!(pending.base, self.base);
         settle_resting(
-            resting,
-            |page, order| Self::written_at(base, page, order),
+            &mut self.resting,
+            &mut written,
             |page, order, committed| {
-                Self::decommit_at(base, page, committed);
-                buddy.give(page, order);
+                pending.decommits.push(QuarantinedBlock { page, order, committed });
             },
         );
+    }
+
+    fn settle(&mut self, pending: &mut PendingRelease) {
+        let base = self.base;
+        self.settle_with(pending, |page, order| Self::written_at(base, page, order));
     }
 
     /// Commits `pages` pages from `page`, which a hand-out takes from the
@@ -1076,21 +1292,19 @@ impl State {
         true
     }
 
-    /// The `pages` committed pages from `page`, of a block that goes back
-    /// to the free ones, go back to the system. Refused (said): they stay
-    /// committed and counted, a later hand-out's commit finds them so, and
-    /// the count of committed bytes runs high by them from then on.
-    fn decommit(&self, page: u32, pages: u32) {
-        Self::decommit_at(self.base, page, pages);
-    }
-
-    fn decommit_at(base: usize, page: u32, pages: u32) {
+    /// The `pages` committed pages from `page`, of a quarantined block, go
+    /// back to the system outside locks. Returns `false` if the host refused
+    /// so the caller fails closed and never publishes dirty pages to `buddy`.
+    fn decommit_at(base: usize, page: u32, pages: u32) -> bool {
         use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, VirtualFree};
+        if pages == 0 {
+            return true;
+        }
         let _zone = larp_tracy::zone_fine!("streamed: arena pages decommitted");
         let started = std::time::Instant::now();
         let (at, len) = (base + page as usize * PAGE, pages as usize * PAGE);
-        // SAFETY: pages of the arena's reservation that nothing is handed
-        // out in and no storage read writes (`give`, `settle`).
+        // SAFETY: pages of the arena's reservation that are quarantined
+        // (nothing is handed out in them and no storage read writes them).
         let done = unsafe { VirtualFree(at as *mut _, len, MEM_DECOMMIT) } != 0;
         add(SYSTEM_NS, started.elapsed().as_nanos() as u64);
         if !done {
@@ -1098,19 +1312,20 @@ impl State {
                 at = format_args!("{at:#x}"),
                 len = format_args!("{len:#x}"),
                 error = std::io::Error::last_os_error().to_string(),
-                "streamed memory: the host refused to decommit pages of the arena; they stay committed"
+                "streamed memory: the host refused to decommit pages of the arena; they stay quarantined"
             );
-            return;
+            return false;
         }
         add(DECOMMITS, 1);
         COMMITTED.fetch_sub(len as u64, Relaxed);
+        true
     }
 
     /// A block that holds `bytes`, handed out as `kind`: it counts `bytes`
     /// (a multiple of 64 KiB).
-    fn block(&mut self, bytes: u64, kind: Kind) -> Option<usize> {
+    fn block(&mut self, bytes: u64, kind: Kind, pending: &mut PendingRelease) -> Option<usize> {
         let order = order_for(bytes);
-        self.settle();
+        self.settle(pending);
         let Some(page) = self.buddy.take(order) else {
             refuse(REFUSED_ROOM, round64k(bytes));
             return None;
@@ -1128,7 +1343,14 @@ impl State {
 
     /// Gives back the block at `address` that was handed out as `kind` for
     /// `bytes`: its bytes counted, or None (said) if no such block is live.
-    fn unblock(&mut self, address: usize, bytes: u64, kind: Kind, what: &str) -> Option<Block> {
+    fn unblock(
+        &mut self,
+        address: usize,
+        bytes: u64,
+        kind: Kind,
+        what: &str,
+        pending: &mut PendingRelease,
+    ) -> Option<Block> {
         let page = self.page_of(address).filter(|&p| self.address(p) == address);
         let Some((page, b)) = page.and_then(|p| Some((p, *self.blocks.get(&p)?))) else {
             breach(format_args!("{what}: {address:#x}+{bytes:#x} is no block handed out; nothing is given back"));
@@ -1144,12 +1366,11 @@ impl State {
             return None;
         }
         self.blocks.remove(&page);
-        self.give(page, b.order as usize, b.committed);
+        self.give(page, b.order as usize, b.committed, pending);
         self.counted = self.counted.saturating_sub(round64k(bytes));
         // The buffers whose memory lies in it have their pieces released, and the
-        // ray-tracing structures named in it end.
-        crate::pieces::released(address, PAGE << b.order);
-        crate::rt::released(address, PAGE << b.order);
+        // ray-tracing structures named in it end (outside locks, while quarantined).
+        pending.released.push((address, PAGE << b.order));
         Some(b)
     }
 
@@ -1230,7 +1451,15 @@ impl State {
     /// `n` slots (1 to 16) in a small page of the class, from an existing
     /// page if one has them; a new page adds 64 KiB to the title's count,
     /// leaving room for the blocks charged when the map succeeds.
-    fn slots(&mut self, t: &Locked, n: u32, gpu: bool, blocks: u64, checked_slots: &mut [bool; 2]) -> Option<usize> {
+    fn slots(
+        &mut self,
+        t: &Locked,
+        n: u32,
+        gpu: bool,
+        blocks: u64,
+        checked_slots: &mut [bool; 2],
+        pending: &mut PendingRelease,
+    ) -> Option<usize> {
         if n <= 15 {
             let class = usize::from(gpu);
             let mut found = self.page_with_run(n, gpu);
@@ -1263,7 +1492,7 @@ impl State {
             refuse(REFUSED_BUDGET, asked);
             return None;
         }
-        self.settle();
+        self.settle(pending);
         let Some(page) = self.buddy.take(0) else {
             refuse(REFUSED_ROOM, asked);
             return None;
@@ -1275,7 +1504,10 @@ impl State {
         }
         t.set_used(t.used() + PAGE as u64);
         self.counted += PAGE as u64;
-        self.set_small(page, Small { gpu, used: ((1u32 << n) - 1) as u16, resting: 0 });
+        self.set_small(
+            page,
+            Small { gpu, used: ((1u32 << n) - 1) as u16, resting: 0, quarantined: 0, emptying: false },
+        );
         add(SMALL_PAGES, 1);
         Some(self.address(page))
     }
@@ -1284,9 +1516,22 @@ impl State {
     /// `xmem_pager_free_small`): a page handed out as a one-page block
     /// becomes a small page first, all of its slots handed out; a small page
     /// emptied goes back, and takes 64 KiB from the title's count.
+    /// Released slots and emptied pages stay quarantined in `pending` until
+    /// decommit and address-based reap finish outside both pager locks.
     /// A refused map's slots were never `published` to the title: skip the
     /// storage-read check for them.
-    fn unslot(&mut self, t: &Locked, address: usize, n: u32, what: &str, published: bool, ranges: Option<&mut Vec<(u64, u64)>>) {
+    #[allow(clippy::too_many_arguments)]
+    fn unslot(
+        &mut self,
+        t: &Locked,
+        address: usize,
+        n: u32,
+        what: &str,
+        published: bool,
+        collect_placed: bool,
+        pending: &mut PendingRelease,
+    ) {
+        debug_assert_eq!(pending.base, self.base);
         let Some(page) = self.page_of(address) else {
             breach(format_args!("{what}: {address:#x} is outside the arena; nothing is given back"));
             return;
@@ -1304,7 +1549,10 @@ impl State {
                     let gpu = b.kind == Kind::Gpu;
                     self.blocks.remove(&page);
                     // Its 64 KiB stay counted, as the small page's.
-                    self.set_small(page, Small { gpu, used: u16::MAX, resting: 0 });
+                    self.set_small(
+                        page,
+                        Small { gpu, used: u16::MAX, resting: 0, quarantined: 0, emptying: false },
+                    );
                     add(MADE_SMALL, 1);
                 }
                 _ => {
@@ -1325,19 +1573,18 @@ impl State {
             ));
             return;
         }
+        debug_assert_eq!(s.quarantined & mask, 0);
         s.used &= !mask;
         // A valid release can reuse these slots before the whole page goes
         // back: the placed textures there are evicted (`free_map`). Refused
         // allocations were never published to the title.
-        if s.gpu
-            && let Some(ranges) = ranges
-        {
-            ranges.push((address as u64, u64::from(n) * SLOT as u64));
+        if s.gpu && collect_placed {
+            pending.placed_ranges.push((address as u64, u64::from(n) * SLOT as u64));
         }
         // The buffers whose memory lies in the slots have their pieces
-        // released, and the ray-tracing structures named in them end.
-        crate::pieces::released(address, (n as usize) << 12);
-        crate::rt::released(address, (n as usize) << 12);
+        // released, and the ray-tracing structures named in them end
+        // (outside locks, while quarantined).
+        pending.released.push((address, (n as usize) << 12));
         if s.used != 0 {
             let written = if published { self.written_slots(page, mask) } else { 0 };
             if written != 0 {
@@ -1347,22 +1594,35 @@ impl State {
                 s.resting |= written;
                 add(RESTED_SLOTS, u64::from(written.count_ones()));
             }
+            s.quarantined |= mask;
             self.set_small(page, s);
+            pending.slots.push(QuarantinedSlots { page, mask });
             return;
         }
-        // The entire page now goes through give's whole-block check.
+        // The entire page is now empty of live slots.
         if s.resting != 0 {
             self.resting_small.retain(|&p| p != page);
+            s.resting = 0;
         }
-        self.index(page, self.small[&page], false);
-        self.small.remove(&page);
-        self.give(page, 0, 1);
         t.set_used(t.used().wrapping_sub(PAGE as u64));
         self.counted = self.counted.saturating_sub(PAGE as u64);
         add(SMALL_EMPTIED, 1);
         // The title's pager unmaps it for both processors.
         let at = self.address(page);
-        crate::texevents::unmapped(at, PAGE);
+        pending.unmaps.push((at, PAGE));
+        if s.quarantined != 0 {
+            // Another release (or an earlier chunk in this batch) still has
+            // quarantined slots on this page. Hold the page unavailable until
+            // every slot quarantine finishes reaping, then decommit/rest it.
+            s.emptying = true;
+            s.quarantined |= mask;
+            self.set_small(page, s);
+            pending.slots.push(QuarantinedSlots { page, mask });
+            return;
+        }
+        self.index(page, self.small[&page], false);
+        self.small.remove(&page);
+        self.give(page, 0, 1, pending);
     }
 }
 
@@ -1390,14 +1650,22 @@ unsafe fn chunk(map: *mut u8, i: usize) -> *mut u64 {
 /// `physical_count` at +1, the base at +8, the chunks from +16), alive and
 /// the caller's for the call.
 pub unsafe fn alloc_map(map: *mut u8) -> bool {
-    let t = Locked::take();
-    // SAFETY: by the contract.
-    let ok = unsafe { alloc_map_locked(&t, map) };
-    // However the hand-out ended, the title gets its lock back with the
-    // budget settled by the pause and the card's room as they are now: a
-    // look or a change of the pause that came while it ran, or loans taken
-    // back, are not left to the next hand-out or release (review on #2203).
-    t.settle();
+    let (ok, pending) = {
+        let t = Locked::take();
+        // SAFETY: by the contract.
+        let (ok, pending) = unsafe { alloc_map_locked(&t, map) };
+        // However the hand-out ended, the title gets its lock back with the
+        // budget settled by the pause and the card's room as they are now: a
+        // look or a change of the pause that came while it ran, or loans taken
+        // back, are not left to the next hand-out or release (review on #2203).
+        t.settle();
+        (ok, pending)
+    };
+    // Execute any settled resting-page decommits or rollback decommits/reaps
+    // outside both pager locks while quarantined.
+    if let Some(pending) = pending {
+        pending.finish();
+    }
     ok
 }
 
@@ -1405,7 +1673,7 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
 ///
 /// # Safety
 /// As [`alloc_map`].
-unsafe fn alloc_map_locked(t: &Locked, map: *mut u8) -> bool {
+unsafe fn alloc_map_locked(t: &Locked, map: *mut u8) -> (bool, Option<PendingRelease>) {
     // SAFETY: the map's header and chunks, by the contract.
     let (virtuals, physicals) = unsafe { (usize::from(map.read()), usize::from(map.add(1).read())) };
     let count = virtuals + physicals;
@@ -1433,14 +1701,15 @@ unsafe fn alloc_map_locked(t: &Locked, map: *mut u8) -> bool {
     if t.used().wrapping_add(total) > t.budget() && !t.lend(total) {
         t.starve();
         refuse(REFUSED_BUDGET, total);
-        return false;
+        return (false, None);
     }
     let mut g = state();
     let Some(st) = g.as_mut() else {
         t.unlend(before);
         breach(format_args!("a resource map's hand-out before the arena was opened; it is refused"));
-        return false;
+        return (false, None);
     };
+    let mut pending = PendingRelease::new(st.base);
     let mut checked_slots = [false; 2];
     let mut done = 0;
     for i in 0..count {
@@ -1449,9 +1718,9 @@ unsafe fn alloc_map_locked(t: &Locked, map: *mut u8) -> bool {
         let s = size(i);
         let gpu = i >= virtuals;
         let at = if s < BIG {
-            st.slots(t, slots_for(s), gpu, blocks, &mut checked_slots)
+            st.slots(t, slots_for(s), gpu, blocks, &mut checked_slots, &mut pending)
         } else {
-            st.block(round64k(s), if gpu { Kind::Gpu } else { Kind::Cpu })
+            st.block(round64k(s), if gpu { Kind::Gpu } else { Kind::Cpu }, &mut pending)
         };
         let Some(at) = at else { break };
         // SAFETY: as above.
@@ -1459,17 +1728,17 @@ unsafe fn alloc_map_locked(t: &Locked, map: *mut u8) -> bool {
         done += 1;
     }
     if done < count {
-        // What was handed out goes back, the last first; the title's count
-        // keeps only what its small pages did.
+        // What was handed out goes back into quarantine, the last first; the
+        // title's count keeps only what its small pages did.
         for i in (0..done).rev() {
             let s = size(i);
             // SAFETY: as above.
             let at = unsafe { chunk(map, i).add(1).read_unaligned() } as usize;
             if s < BIG {
-                st.unslot(t, at, slots_for(s), "a refused map's hand-out back", false, None);
+                st.unslot(t, at, slots_for(s), "a refused map's hand-out back", false, false, &mut pending);
             } else {
                 let kind = if i >= virtuals { Kind::Gpu } else { Kind::Cpu };
-                let _ = st.unblock(at, round64k(s), kind, "a refused map's hand-out back");
+                let _ = st.unblock(at, round64k(s), kind, "a refused map's hand-out back", &mut pending);
             }
         }
         // Nothing of the map stays handed out (the title's count is back
@@ -1477,7 +1746,7 @@ unsafe fn alloc_map_locked(t: &Locked, map: *mut u8) -> bool {
         // out of it (`settle` keeps a loan through the pause).
         t.unlend(before);
         add(REFUSED_MAPS, 1);
-        return false;
+        return (false, (!pending.is_empty()).then_some(pending));
     }
     for i in 0..count {
         let s = size(i);
@@ -1493,7 +1762,7 @@ unsafe fn alloc_map_locked(t: &Locked, map: *mut u8) -> bool {
     // SAFETY: as above; the title's map takes its first chunk's address as
     // its base (whatever +24 holds when the map is empty).
     unsafe { map.add(8).cast::<u64>().write_unaligned(map.add(24).cast::<u64>().read_unaligned()) };
-    true
+    (true, (!pending.is_empty()).then_some(pending))
 }
 
 /// The slots of a small chunk of `size` bytes; a chunk of no bytes takes
@@ -1510,67 +1779,73 @@ fn slots_for(size: u64) -> u32 {
 /// # Safety
 /// As [`alloc_map`].
 pub unsafe fn free_map(map: *mut u8) {
-    // Placed textures in the freed GPU memory (`crate::resource`): detached
-    // under the locks, told and retired only after both are let go
-    // (declared first, so it drops last even on an early return).
-    let mut placed = crate::resource::PlacedEvicted::new();
-    let t = Locked::take();
-    // SAFETY: the map's header, by the contract.
-    let (mut virtuals, physicals, kept) =
-        unsafe { (usize::from(map.read()), usize::from(map.add(1).read()), map.add(2).cast::<u16>().read_unaligned()) };
-    let mut ranges = Vec::with_capacity(physicals);
-    // SAFETY: the map's chunks.
-    let field = |i: usize, f: usize| unsafe { chunk(map, i).add(f).read_unaligned() };
-    let mut g = state();
-    let Some(st) = g.as_mut() else {
-        breach(format_args!("a resource map's release before the arena was opened; nothing is given back"));
-        return;
+    let pending = {
+        // Step 1: acquire title pager lock (`t`), then `STATE` (`g`), preserving
+        // lock order.
+        let t = Locked::take();
+        // SAFETY: the map's header, by the contract.
+        let (mut virtuals, physicals, kept) = unsafe {
+            (usize::from(map.read()), usize::from(map.add(1).read()), map.add(2).cast::<u16>().read_unaligned())
+        };
+        // SAFETY: the map's chunks.
+        let field = |i: usize, f: usize| unsafe { chunk(map, i).add(f).read_unaligned() };
+        let mut g = state();
+        let Some(st) = g.as_mut() else {
+            breach(format_args!("a resource map's release before the arena was opened; nothing is given back"));
+            return;
+        };
+        let mut pending = PendingRelease::with_placed_capacity(st.base, physicals);
+        // Steps 2 & 3: validate releases, quarantine blocks and small slots,
+        // retain in-flight/resting protection, and update accounting once.
+        let first_physical = virtuals;
+        if kept != 0 && virtuals != 0 {
+            let i = virtuals - 1;
+            let (at, size) = (field(i, 1) as usize, field(i, 2));
+            trim(st, &t, at, size, kept, &mut pending);
+            virtuals -= 1;
+        } else if kept != 0 {
+            breach(format_args!("a map with a page count and no virtual chunk; the count is not read"));
+        }
+        if kept != 0 && physicals != 0 {
+            breach(format_args!(
+                "a map with a page count and {physicals} physical chunks: the title's release walks its chunks from the \
+                 first to one before the last, as here"
+            ));
+        }
+        for i in 0..virtuals + physicals {
+            let (at, size) = (field(i, 1) as usize, field(i, 2));
+            let gpu = i >= first_physical;
+            if size < BIG {
+                st.unslot(&t, at, slots_for(size), "a map's small chunk", true, true, &mut pending);
+                add(if gpu { FREED_SLOTS_GPU } else { FREED_SLOTS_CPU }, 1);
+                continue;
+            }
+            let bytes = round64k(size);
+            if st.unblock(at, bytes, if gpu { Kind::Gpu } else { Kind::Cpu }, "a map's chunk", &mut pending).is_none() {
+                continue;
+            }
+            t.set_used(t.used().wrapping_sub(bytes));
+            add(if gpu { FREED_GPU } else { FREED_CPU }, 1);
+            if gpu {
+                pending.unmaps.push((at, bytes as usize));
+                pending.placed_ranges.push((at as u64, bytes));
+            }
+        }
+        // Step 4: drop `STATE`, settle title budget, then drop title lock.
+        drop(g);
+        t.settle();
+        pending
     };
-    // The first physical chunk, as the header says.
-    let first_physical = virtuals;
-    if kept != 0 && virtuals != 0 {
-        let i = virtuals - 1;
-        let (at, size) = (field(i, 1) as usize, field(i, 2));
-        trim(st, &t, at, size, kept, &mut ranges);
-        virtuals -= 1;
-    } else if kept != 0 {
-        breach(format_args!("a map with a page count and no virtual chunk; the count is not read"));
-    }
-    if kept != 0 && physicals != 0 {
-        breach(format_args!(
-            "a map with a page count and {physicals} physical chunks: the title's release walks its chunks from the \
-             first to one before the last, as here"
-        ));
-    }
-    for i in 0..virtuals + physicals {
-        let (at, size) = (field(i, 1) as usize, field(i, 2));
-        let gpu = i >= first_physical;
-        if size < BIG {
-            st.unslot(&t, at, slots_for(size), "a map's small chunk", true, Some(&mut ranges));
-            add(if gpu { FREED_SLOTS_GPU } else { FREED_SLOTS_CPU }, 1);
-            continue;
-        }
-        let bytes = round64k(size);
-        if st.unblock(at, bytes, if gpu { Kind::Gpu } else { Kind::Cpu }, "a map's chunk").is_none() {
-            continue;
-        }
-        t.set_used(t.used().wrapping_sub(bytes));
-        add(if gpu { FREED_GPU } else { FREED_CPU }, 1);
-        if gpu {
-            crate::texevents::unmapped(at, bytes as usize);
-            ranges.push((at as u64, bytes));
-        }
-    }
-    placed.take_batch(&ranges);
-    drop(g);
-    t.settle();
+    // Steps 5–8: decommit, reap, publish, and release deferred placed
+    // resources outside both pager locks.
+    pending.finish();
 }
 
 /// The trim of the chunk at `at`, `size` bytes, to its first `kept` slots
 /// (the title's release of a map with a page count): the 64 KiB pages past
 /// the kept slots' go back (and leave the title's count), and the kept
 /// slots' last page becomes a small page whose slots past them go back.
-fn trim(st: &mut State, t: &Locked, at: usize, size: u64, kept: u16, ranges: &mut Vec<(u64, u64)>) {
+fn trim(st: &mut State, t: &Locked, at: usize, size: u64, kept: u16, pending: &mut PendingRelease) {
     add(TRIMS, 1);
     let keep = (u64::from(kept) << 12).wrapping_add(0xFFFF) & 0x1FFF_0000;
     let gone = (size.wrapping_add(4095) & !0xFFFF).wrapping_sub(keep);
@@ -1594,7 +1869,7 @@ fn trim(st: &mut State, t: &Locked, at: usize, size: u64, kept: u16, ranges: &mu
             return;
         }
         if kept & 0xF != 0 {
-            st.unslot(t, at + (usize::from(kept) << 12), 16 - u32::from(kept & 0xF), "a trim", true, Some(ranges));
+            st.unslot(t, at + (usize::from(kept) << 12), 16 - u32::from(kept & 0xF), "a trim", true, true, pending);
         }
         return;
     }
@@ -1610,7 +1885,7 @@ fn trim(st: &mut State, t: &Locked, at: usize, size: u64, kept: u16, ranges: &mu
     }
     let n = slots_for(size);
     if u32::from(kept) < n {
-        st.unslot(t, at + (usize::from(kept) << 12), n - u32::from(kept), "a trim of a small chunk", true, Some(ranges));
+        st.unslot(t, at + (usize::from(kept) << 12), n - u32::from(kept), "a trim of a small chunk", true, true, pending);
     }
 }
 
@@ -3279,7 +3554,7 @@ mod tests {
     fn shared_slot_resting_skips_active_writes_then_settles_back_to_first_fit() {
         let base = 0x20_0000_0000usize;
         let mut st = State::new(base, 4);
-        st.set_small(0, Small { gpu: false, used: 0b0000_0000_0000_0110, resting: 0 });
+        st.set_small(0, Small { gpu: false, used: 0b0000_0000_0000_0110, resting: 0, quarantined: 0, emptying: false });
 
         // Slot 0 is resting under a write; slots 1..=2 are live; 3..=15 are free.
         let mut calls = Vec::new();
@@ -3339,13 +3614,271 @@ mod tests {
         let t = Locked::take();
         let base = 0x40_0000_0000usize;
         let mut st = State::new(base, 4);
-        st.set_small(0, Small { gpu: true, used: 0b10, resting: 0b01 });
+        st.set_small(0, Small { gpu: true, used: 0b10, resting: 0b01, quarantined: 0, emptying: false });
         st.resting_small.push(0);
+        let mut pending = PendingRelease::new(base);
         // `published = false` simulates a refused map rollback (never queries/rests).
-        st.unslot(&t, base + SLOT, 1, "test empty", false, None);
+        st.unslot(&t, base + SLOT, 1, "test empty", false, false, &mut pending);
         assert!(st.resting_small.is_empty());
         assert!(!st.small.contains_key(&0));
-        // Clean up test state without touching OS VirtualFree (page was never committed).
-        st.resting.clear();
+        assert_eq!(pending.decommits, vec![QuarantinedBlock { page: 0, order: 0, committed: 1 }]);
+        // Drop `pending` without finish: fail-closed, never calls OS VirtualFree.
+        drop(pending);
+    }
+
+    #[test]
+    fn quarantined_big_block_and_small_slot_cannot_be_reallocated_until_decommit_reap_and_publish() {
+        let _serial = title_of_statics(2 * PAGE as u64, 64 * PAGE as u64);
+        let t = Locked::take();
+        let base = 0x50_0000_0000usize;
+        let mut st = State::new(base, 2);
+        // Exhaust both pages: page 0 as a 1-page GPU big block, page 1 as a full GPU small page.
+        assert_eq!(st.buddy.take(0), Some(0));
+        st.blocks.insert(0, Block { order: 0, kind: Kind::Gpu, committed: 1 });
+        assert_eq!(st.buddy.take(0), Some(1));
+        st.set_small(1, Small { gpu: true, used: u16::MAX, resting: 0, quarantined: 0, emptying: false });
+        st.counted = 2 * PAGE as u64;
+
+        // Step 2: quarantine big block (page 0) and 2 small slots (slots 0..2 on page 1).
+        let mut pending = PendingRelease::new(base);
+        assert!(st.unblock(base, PAGE as u64, Kind::Gpu, "test big block", &mut pending).is_some());
+        pending.unmaps.push((base, PAGE));
+        pending.placed_ranges.push((base as u64, PAGE as u64));
+        st.unslot(&t, base + PAGE, 2, "test small slots", true, true, &mut pending);
+
+        // Before Step 5 (decommit): neither the big block nor the small slots are allocatable.
+        assert_eq!(st.buddy.take(0), None);
+        assert_eq!(st.page_with_run(1, true), None);
+        assert_eq!(first_fit(st.small[&1].occupied(), 1), None);
+
+        // Step 5 (decommit completes), Step 6 (reap) STILL pending: quarantine MUST remain active.
+        let mut decommitted = Vec::new();
+        pending.decommit_with(|b, page, pages| {
+            decommitted.push((b, page, pages));
+            true
+        });
+        assert_eq!(decommitted, vec![(base, 0, 1)]);
+        assert_eq!(st.buddy.take(0), None, "big block must stay quarantined until reap + publish");
+        assert_eq!(st.page_with_run(1, true), None, "small slots must stay quarantined until reap + publish");
+        assert_eq!(first_fit(st.small[&1].occupied(), 1), None);
+
+        // Step 6 (reap completes), Step 7 (publish) STILL pending: quarantine MUST remain active.
+        let mut released = Vec::new();
+        let mut unmaps = Vec::new();
+        let mut placed = Vec::new();
+        pending.reap_with(
+            |at, len| released.push((at, len)),
+            |at, len| unmaps.push((at, len)),
+            |ranges| placed.extend_from_slice(ranges),
+        );
+        assert_eq!(released, vec![(base, PAGE), (base + PAGE, 2 * SLOT)]);
+        assert_eq!(unmaps, vec![(base, PAGE)]);
+        assert_eq!(placed, vec![(base as u64, PAGE as u64), ((base + PAGE) as u64, 2 * SLOT as u64)]);
+        assert_eq!(st.buddy.take(0), None, "big block must stay quarantined until publish");
+        assert_eq!(st.page_with_run(1, true), None, "small slots must stay quarantined until publish");
+
+        // Step 7: publish makes BOTH the big block and small slots allocatable.
+        let follow_up = pending.publish_into_with(&mut st, |_, _| false);
+        assert!(follow_up.is_empty());
+        assert_eq!(st.buddy.take(0), Some(0));
+        assert_eq!(st.page_with_run(2, true), Some(1));
+        assert_eq!(first_fit(st.small[&1].occupied(), 2), Some(0));
+    }
+
+    #[test]
+    fn failed_decommit_and_early_drop_or_panic_fail_closed() {
+        let _serial = title_of_statics(2 * PAGE as u64, 64 * PAGE as u64);
+        let t = Locked::take();
+        let base = 0x51_0000_0000usize;
+
+        // 1) Failed VirtualFree(MEM_DECOMMIT) fails closed: only page 1 (succeeded) returns to buddy.
+        let mut st = State::new(base, 2);
+        assert_eq!(st.buddy.take(0), Some(0));
+        assert_eq!(st.buddy.take(0), Some(1));
+        st.blocks.insert(0, Block { order: 0, kind: Kind::Gpu, committed: 1 });
+        st.blocks.insert(1, Block { order: 0, kind: Kind::Gpu, committed: 1 });
+        st.counted = 2 * PAGE as u64;
+
+        let mut pending = PendingRelease::new(base);
+        assert!(st.unblock(base, PAGE as u64, Kind::Gpu, "fail decommit p0", &mut pending).is_some());
+        assert!(st.unblock(base + PAGE, PAGE as u64, Kind::Gpu, "ok decommit p1", &mut pending).is_some());
+        pending.decommit_with(|_, page, _| page == 1);
+        pending.reap_with(|_, _| {}, |_, _| {}, |_| {});
+        let follow_up = pending.publish_into_with(&mut st, |_, _| false);
+        assert!(follow_up.is_empty());
+        assert_eq!(st.buddy.take(0), Some(1));
+        assert_eq!(st.buddy.take(0), None, "failed decommit page 0 must never return to buddy");
+
+        // 2) Panic during reap (after decommit succeeded) drops PendingRelease and fails closed.
+        let mut st = State::new(base, 2);
+        assert_eq!(st.buddy.take(0), Some(0));
+        assert_eq!(st.buddy.take(0), Some(1));
+        st.blocks.insert(0, Block { order: 0, kind: Kind::Gpu, committed: 1 });
+        st.set_small(1, Small { gpu: true, used: u16::MAX, resting: 0, quarantined: 0, emptying: false });
+        st.counted = 2 * PAGE as u64;
+
+        let mut pending = PendingRelease::new(base);
+        assert!(st.unblock(base, PAGE as u64, Kind::Gpu, "panic big", &mut pending).is_some());
+        st.unslot(&t, base + PAGE, 4, "panic small", true, true, &mut pending);
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            pending.decommit_with(|_, _, _| true);
+            pending.reap_with(|_, _| panic!("simulated reap panic"), |_, _| {}, |_| {});
+            unreachable!("reap panicked before publish");
+        }));
+        assert!(unwound.is_err());
+        assert_eq!(st.buddy.take(0), None, "panicked big block must fail closed");
+        assert_eq!(st.page_with_run(1, true), None, "panicked small slots must fail closed");
+        assert_eq!(st.small[&1].quarantined, 0b1111);
+
+        // 3) Early drop without panic also fails closed.
+        let mut st = State::new(base, 2);
+        assert_eq!(st.buddy.take(0), Some(0));
+        assert_eq!(st.buddy.take(0), Some(1));
+        st.blocks.insert(0, Block { order: 0, kind: Kind::Cpu, committed: 1 });
+        st.set_small(1, Small { gpu: false, used: u16::MAX, resting: 0, quarantined: 0, emptying: false });
+        let mut pending = PendingRelease::new(base);
+        assert!(st.unblock(base, PAGE as u64, Kind::Cpu, "early drop big", &mut pending).is_some());
+        st.unslot(&t, base + PAGE, 2, "early drop small", false, false, &mut pending);
+        drop(pending);
+        assert_eq!(st.buddy.take(0), None);
+        assert_eq!(st.page_with_run(1, false), None);
+        assert_eq!(st.small[&1].quarantined, 0b11);
+    }
+
+    #[test]
+    fn resting_pages_trim_rollback_and_concurrent_small_empty_honor_quarantine() {
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc, VirtualFree};
+        let _serial = title_of_statics(2 * PAGE as u64, 64 * PAGE as u64);
+
+        // 1) In-flight/resting block stays quarantined through reap, then resting settlement
+        //    also stays quarantined until its own decommit + publish finishes.
+        let base = 0x52_0000_0000usize;
+        let mut st = State::new(base, 1);
+        assert_eq!(st.buddy.take(0), Some(0));
+        let mut pending = PendingRelease::new(base);
+        st.give_with(0, 0, 1, &mut pending, |_, _| true);
+        assert!(st.resting.is_empty(), "must not enter resting until reap completes");
+        assert_eq!(st.buddy.take(0), None);
+        // Concurrent settle while reap is active cannot steal or publish page 0.
+        let mut concurrent_settle = PendingRelease::new(base);
+        st.settle_with(&mut concurrent_settle, |_, _| false);
+        assert!(concurrent_settle.is_empty());
+        // Publish after reap moves page 0 into resting (still not allocatable).
+        assert!(pending.publish_into_with(&mut st, |_, _| false).is_empty());
+        assert_eq!(st.resting, vec![(0, 0, 1)]);
+        assert_eq!(st.buddy.take(0), None);
+        // Resting settlement moves page 0 into quarantine (still not in buddy until decommit + publish).
+        let mut settle_pending = PendingRelease::new(base);
+        st.settle_with(&mut settle_pending, |_, _| false);
+        assert!(st.resting.is_empty());
+        assert_eq!(st.buddy.take(0), None);
+        settle_pending.decommit_with(|_, _, _| true);
+        assert_eq!(st.buddy.take(0), None, "settled resting page must wait for publish");
+        assert!(settle_pending.publish_into_with(&mut st, |_, _| false).is_empty());
+        assert_eq!(st.buddy.take(0), Some(0));
+
+        // 2) Trim paths (both 1-page block trimmed to small page and small chunk trimmed) honor quarantine.
+        {
+            let t = Locked::take();
+            let mut st = State::new(base, 2);
+            assert_eq!(st.buddy.take(0), Some(0));
+            assert_eq!(st.buddy.take(0), Some(1));
+            st.blocks.insert(0, Block { order: 0, kind: Kind::Gpu, committed: 1 });
+            st.set_small(1, Small { gpu: true, used: u16::MAX, resting: 0, quarantined: 0, emptying: false });
+            let mut trim_pending = PendingRelease::new(base);
+            trim(&mut st, &t, base, BIG, 4, &mut trim_pending);
+            trim(&mut st, &t, base + PAGE, 4 * SLOT as u64, 2, &mut trim_pending);
+            assert_eq!(st.page_with_run(1, true), None, "trimmed slots must stay quarantined before publish");
+            assert_eq!(
+                trim_pending.placed_ranges,
+                vec![
+                    ((base + 4 * SLOT) as u64, 12 * SLOT as u64),
+                    ((base + PAGE + 2 * SLOT) as u64, 2 * SLOT as u64),
+                ]
+            );
+            trim_pending.reap_with(|_, _| {}, |_, _| {}, |_| {});
+            assert!(trim_pending.publish_into_with(&mut st, |_, _| false).is_empty());
+            assert_eq!(st.page_with_run(12, true), Some(0));
+            assert_eq!(first_fit(st.small[&1].occupied(), 2), Some(2));
+        }
+
+        // 3) Concurrent small-page empty while another slot quarantine is active holds the page
+        //    unavailable until the final quarantine clears, then requires follow-up decommit.
+        {
+            TEST_USED.store(PAGE as u64, Relaxed);
+            let t = Locked::take();
+            let mut st = State::new(base, 1);
+            assert_eq!(st.buddy.take(0), Some(0));
+            st.set_small(0, Small { gpu: true, used: 0b11, resting: 0, quarantined: 0, emptying: false });
+            st.counted = PAGE as u64;
+            let mut pending_a = PendingRelease::new(base);
+            let mut pending_b = PendingRelease::new(base);
+            st.unslot(&t, base, 1, "slot0", true, true, &mut pending_a);
+            st.unslot(&t, base + SLOT, 1, "slot1 empties", true, true, &mut pending_b);
+            assert!(st.small[&0].emptying);
+            assert_eq!(st.small[&0].quarantined, 0b11);
+            assert_eq!(st.page_with_run(1, true), None);
+            assert_eq!(st.buddy.take(0), None);
+            assert_eq!(st.counted, 0);
+            assert_eq!(TEST_USED.load(Relaxed), 0);
+            // Publish B first: A is still active so page 0 stays quarantined.
+            assert!(pending_b.publish_into_with(&mut st, |_, _| false).is_empty());
+            assert!(st.small[&0].emptying);
+            assert_eq!(st.small[&0].quarantined, 0b01);
+            assert_eq!(st.buddy.take(0), None);
+            // Publish A last: page 0 leaves `small` and requests follow-up decommit (still not in buddy).
+            let follow_up = pending_a.publish_into_with(&mut st, |_, _| false);
+            assert!(!st.small.contains_key(&0));
+            assert_eq!(follow_up, vec![QuarantinedBlock { page: 0, order: 0, committed: 1 }]);
+            assert_eq!(st.buddy.take(0), None);
+        }
+
+        // 4) Allocation rollback path via `alloc_map_locked`: rolled-back small slots and big block
+        //    stay quarantined until `PendingRelease::finish()` runs outside locks.
+        // SAFETY: reserves a 2-page test arena freed before the test returns.
+        let arena = unsafe { VirtualAlloc(std::ptr::null(), 2 * PAGE, MEM_RESERVE, PAGE_NOACCESS) } as usize;
+        assert_ne!(arena, 0);
+        TEST_USED.store(0, Relaxed);
+        TEST_BUDGET.store(64 * PAGE as u64, Relaxed);
+        *state() = Some(State::new(arena, 2));
+        // Pre-allocate 12 small CPU slots on page 0 so page 0 is partially occupied and page 1 is free.
+        let mut seed_map = [0u8; 16 + 24];
+        seed_map[0] = 1;
+        seed_map[16 + 16..16 + 24].copy_from_slice(&(12 * SLOT as u64).to_le_bytes());
+        assert!(unsafe { alloc_map(seed_map.as_mut_ptr()) });
+        let used_before = TEST_USED.load(Relaxed);
+
+        // Request 4 small CPU slots (fills page 0), 1 big CPU block (takes page 1), and a 2nd big
+        // block that fails for room — rolling back both the big block and the 4 small slots.
+        let mut fail_map = [0u8; 16 + 24 * 3];
+        fail_map[0] = 3;
+        fail_map[16 + 16..16 + 24].copy_from_slice(&(4 * SLOT as u64).to_le_bytes());
+        fail_map[16 + 24 + 16..16 + 24 + 24].copy_from_slice(&(PAGE as u64).to_le_bytes());
+        fail_map[16 + 48 + 16..16 + 48 + 24].copy_from_slice(&(PAGE as u64).to_le_bytes());
+        let pending = {
+            let t = Locked::take();
+            let (ok, pending) = unsafe { alloc_map_locked(&t, fail_map.as_mut_ptr()) };
+            assert!(!ok);
+            assert_eq!(TEST_USED.load(Relaxed), used_before);
+            // Inspect while still quarantined (before `finish()`): neither rollback range is reusable.
+            let mut g = state();
+            let st = g.as_mut().unwrap();
+            assert_eq!(st.buddy.take(0), None, "rolled-back big block must stay quarantined");
+            assert_eq!(st.page_with_run(1, false), None, "rolled-back small slots must stay quarantined");
+            drop(g);
+            t.settle();
+            pending.expect("rollback must produce a PendingRelease")
+        };
+        pending.finish();
+        // After `finish()` (real decommit + reap + publish), both ranges are allocatable again.
+        {
+            let mut g = state();
+            let st = g.as_mut().unwrap();
+            assert_eq!(st.page_with_run(4, false), Some(0));
+            assert_eq!(st.buddy.take(0), Some(1));
+        }
+        *state() = None;
+        // SAFETY: releases the test reservation.
+        unsafe { VirtualFree(arena as *mut _, 0, MEM_RELEASE) };
     }
 }
