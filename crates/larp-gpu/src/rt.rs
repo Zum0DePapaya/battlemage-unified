@@ -3095,16 +3095,23 @@ struct Header {
 
 /// Normalizes D3D12 acceleration-structure build flags from the title:
 /// - Drops title-private bits above bit 5 (`flags & 0x3F`).
-/// - On Intel (`is_intel`), replaces `PREFER_FAST_TRACE` (`0x04`) with `PREFER_FAST_BUILD`
-///   (`0x08`) for updatable bottom-level structures (`ALLOW_UPDATE` or `PERFORM_UPDATE`),
-///   preventing Arc B580 `0x27` (`ALLOW_UPDATE | ALLOW_COMPACTION | PREFER_FAST_TRACE |
-///   PERFORM_UPDATE`) GPU hangs while leaving static BLASes, TLASes, and non-Intel GPUs
-///   unchanged.
+/// - On Intel (`is_intel`):
+///   - For top-level structures (`top`), promotes to `PREFER_FAST_TRACE` (`0x04`) and clears
+///     `PREFER_FAST_BUILD` (`0x08`), preserving `ALLOW_UPDATE` (`0x01`), `ALLOW_COMPACTION`
+///     (`0x02`), `MINIMIZE_MEMORY` (`0x10`), and `PERFORM_UPDATE` (`0x20`).
+///   - For updatable bottom-level structures (`!top && (ALLOW_UPDATE | PERFORM_UPDATE)`),
+///     replaces `PREFER_FAST_TRACE` (`0x04`) with `PREFER_FAST_BUILD` (`0x08`), preventing
+///     Arc B580 `0x27` (`ALLOW_UPDATE | ALLOW_COMPACTION | PREFER_FAST_TRACE |
+///     PERFORM_UPDATE`) GPU hangs while leaving static BLASes and non-Intel GPUs unchanged.
 #[inline]
 fn normalize_build_flags(top: bool, flags: u32, is_intel: bool) -> u32 {
     let mut flags = flags & 0x3F;
-    if is_intel && !top && (flags & (ALLOW_UPDATE | 0x20) != 0) && (flags & 0x04 != 0) {
-        flags = (flags & !0x04) | 0x08;
+    if is_intel {
+        if top {
+            flags = (flags & !0x08) | 0x04;
+        } else if (flags & (ALLOW_UPDATE | 0x20) != 0) && (flags & 0x04 != 0) {
+            flags = (flags & !0x04) | 0x08;
+        }
     }
     flags
 }
@@ -6855,22 +6862,57 @@ mod live_parts_tests {
         assert_eq!(normalize_build_flags(false, 0x2b, true), 0x2b);
 
         // Static BLASes (!updatable) on Intel stay untouched.
-        for static_flags in [0x00, 0x02, 0x04, 0x06, 0x14] {
+        for static_flags in [0x00, 0x02, 0x04, 0x06, 0x08, 0x0a, 0x14, 0x18] {
             assert_eq!(normalize_build_flags(false, static_flags, true), static_flags);
         }
 
-        // TLASes on Intel stay untouched.
+        // TLASes on Intel that already set PREFER_FAST_TRACE stay preserved.
         for tlas_flags in [0x04, 0x05, 0x07, 0x25, 0x27] {
             assert_eq!(normalize_build_flags(true, tlas_flags, true), tlas_flags);
         }
         assert_eq!(normalize_build_flags(true, 0x1007, true), 0x07);
 
         // Non-Intel GPUs stay untouched (only masked to 0x3F).
-        for flags in [0x04, 0x05, 0x06, 0x07, 0x14, 0x25, 0x27] {
+        for flags in [0x00, 0x01, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0b, 0x14, 0x18, 0x25, 0x27, 0x29, 0x2b] {
             assert_eq!(normalize_build_flags(false, flags, false), flags);
             assert_eq!(normalize_build_flags(true, flags, false), flags);
         }
         assert_eq!(normalize_build_flags(false, 0x1007, false), 0x07);
+        assert_eq!(normalize_build_flags(true, 0x1008, false), 0x08);
+    }
+
+    #[test]
+    fn normalize_build_flags_promotes_intel_tlas_to_prefer_fast_trace() {
+        use super::normalize_build_flags;
+
+        // Static, updatable, update, and fast-build TLAS flags on Intel promote to
+        // PREFER_FAST_TRACE (0x04) with PREFER_FAST_BUILD (0x08) cleared, preserving
+        // ALLOW_UPDATE (0x01), ALLOW_COMPACTION (0x02), MINIMIZE_MEMORY (0x10), and
+        // PERFORM_UPDATE (0x20).
+        let cases = [
+            (0x00, 0x04),
+            (0x02, 0x06),
+            (0x08, 0x04),
+            (0x0a, 0x06),
+            (0x10, 0x14),
+            (0x18, 0x14),
+            (0x01, 0x05),
+            (0x03, 0x07),
+            (0x09, 0x05),
+            (0x0b, 0x07),
+            (0x19, 0x15),
+            (0x21, 0x25),
+            (0x29, 0x25),
+            (0x2b, 0x27),
+            (0x39, 0x35),
+            (0x1008, 0x04),
+            (0x1009, 0x05),
+            (0x1029, 0x25),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(normalize_build_flags(true, input, true), expected, "intel TLAS {input:#x}");
+            assert_eq!(normalize_build_flags(true, input, false), input & 0x3F, "non-intel TLAS {input:#x}");
+        }
     }
 }
 
