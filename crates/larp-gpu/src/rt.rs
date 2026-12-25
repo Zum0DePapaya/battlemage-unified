@@ -2536,6 +2536,9 @@ struct Job {
     array: Option<Arc<Range>>,
     /// The host's sizes of the structure, built in full ([`size_job`]).
     info: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO,
+    /// Stable geometry/instance signature computed in [`size_job`] with stand-in transform
+    /// presence applied, matching post-[`place_transforms`] inputs.
+    geom_sig: u64,
     /// A build's: the [`Block`] its destination lies in ([`placed`]). `None` for a rehydrate's
     /// (a prebuilt structure, in a [`Slab`]).
     block: Option<ID3D12Resource>,
@@ -2585,7 +2588,6 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
             // input"), not a full build's: the title updates a compacted structure in the range
             // it allocated at the compacted size. An update with no structure to update is made
             // a full build ([`record_jobs`]) and needs a full build's.
-            let geom_sig = geom_signature(job.top, job.count, &job.geometries);
             let standing = (job.flags & 0x20 != 0)
                 .then(|| {
                     map_read()
@@ -2597,7 +2599,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
                                     (s.top, s.updatable, s.build_flags, s.geom_sig),
                                     job.top,
                                     job.flags,
-                                    geom_sig,
+                                    job.geom_sig,
                                 )
                         })
                         .map(|s| s.size)
@@ -2952,6 +2954,7 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         instances: None,
         array: None,
         info: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default(),
+        geom_sig: 0,
         block: None,
         span: None,
         scratch: None,
@@ -3034,6 +3037,7 @@ fn size_job(ready: &Ready, job: &mut Job) {
         geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = stand_in;
     }
     let instances = if job.top && job.count > 0 { stand_in } else { 0 };
+    job.geom_sig = geom_signature(job.top, job.count, &geometries);
     let inputs = host_inputs(job.top, job.flags & !0x20, job.count, &geometries, instances);
     // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
     unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut job.info) };
@@ -3985,7 +3989,6 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 recorded: s.recorded.clone(),
             });
             let mut flags = job.flags;
-            let geom_sig = geom_signature(job.top, job.count, &job.geometries);
             let update = flags & 0x20 != 0;
             if update
                 && !mapped.as_ref().is_some_and(|s| {
@@ -4008,7 +4011,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                             dest_gpu,
                             job.top,
                             flags,
-                            geom_sig,
+                            job.geom_sig,
                         )
                     })
                 })
@@ -4174,7 +4177,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     top: job.top,
                     updatable: flags & 0x1 != 0,
                     build_flags: flags & !0x20,
-                    geom_sig,
+                    geom_sig: job.geom_sig,
                     holds,
                     range,
                     ranges,
@@ -4748,7 +4751,6 @@ fn standing<'a>(
         s.gpu,
         s.lease.is_some(),
     )?;
-    let sig = geom_signature(j.top, j.count, &j.geometries);
     can_perform_update(
         (s.top, s.updatable, s.build_flags, s.geom_sig),
         s.gpu,
@@ -4757,7 +4759,7 @@ fn standing<'a>(
         dest_gpu,
         j.top,
         j.flags,
-        sig,
+        j.geom_sig,
     )
     .then_some(s)
 }
@@ -6573,6 +6575,45 @@ mod live_parts_tests {
         let tlas_sig_11 = geom_signature(true, 11, &[]);
         assert!(update_compatible((true, true, 0x01, tlas_sig_10), true, 0x21, tlas_sig_10));
         assert!(!update_compatible((true, true, 0x01, tlas_sig_10), true, 0x21, tlas_sig_11));
+    }
+
+    #[test]
+    fn geom_signature_with_stand_in_transform_matches_placed_transform_and_differs_from_zero() {
+        use super::{
+            D3D12_RAYTRACING_GEOMETRY_DESC, D3D12_RAYTRACING_GEOMETRY_DESC_0,
+            D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE, D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC,
+            D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES, DXGI_FORMAT_R16_UINT,
+            DXGI_FORMAT_R32G32B32_FLOAT, geom_signature, update_compatible,
+        };
+
+        let make_tri = |transform| D3D12_RAYTRACING_GEOMETRY_DESC {
+            Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+            Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
+            Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+                Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                    Transform3x4: transform,
+                    IndexFormat: DXGI_FORMAT_R16_UINT,
+                    VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
+                    IndexCount: 300,
+                    VertexCount: 100,
+                    IndexBuffer: 0,
+                    VertexBuffer: Default::default(),
+                },
+            },
+        };
+
+        let zero_xform = [make_tri(0)];
+        let stand_in_xform = [make_tri(0x1000)];
+        let placed_xform = [make_tri(0x2000_0030)];
+
+        let sig_zero = geom_signature(false, 1, &zero_xform);
+        let sig_stand_in = geom_signature(false, 1, &stand_in_xform);
+        let sig_placed = geom_signature(false, 1, &placed_xform);
+
+        assert_eq!(sig_stand_in, sig_placed);
+        assert_ne!(sig_stand_in, sig_zero);
+        assert!(update_compatible((false, true, 0x05, sig_placed), false, 0x25, sig_stand_in));
+        assert!(!update_compatible((false, true, 0x05, sig_placed), false, 0x25, sig_zero));
     }
 
     #[test]
