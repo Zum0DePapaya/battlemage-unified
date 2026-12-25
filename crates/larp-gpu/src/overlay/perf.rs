@@ -266,7 +266,7 @@ pub(crate) fn second(busy_percent: Option<f64>, copied_mb: f64) {
     COPIED.store((copied_mb as f32).to_bits(), Ordering::Relaxed);
 }
 
-pub(crate) use sampler::{PanelInput, PanelOpts, VramInfo, frame};
+pub(crate) use sampler::{PanelInput, PanelOpts, SystemMetrics, VramInfo, frame};
 
 /// Frame times (ms) for the 1% low, 0.1% low, and longest frame. Both F9
 /// panels use the mean duration of the slowest fraction of title frames.
@@ -344,6 +344,8 @@ pub(crate) struct RingStats {
     pub(crate) fps_1s: Option<f64>,
     pub(crate) frame_ms_1s: Option<f64>,
     pub(crate) lows: Option<[f32; 3]>,
+    pub(crate) min_ms: Option<f32>,
+    pub(crate) p99_ms: Option<f32>,
     pub(crate) held_30_pct: Option<f64>,
     pub(crate) held_60_pct: Option<f64>,
     pub(crate) hitches: usize,
@@ -419,15 +421,18 @@ pub(crate) fn compute_ring_stats(newest_first: impl IntoIterator<Item = f32>) ->
     } else {
         (None, None)
     };
-    let (hitches, hitch_threshold_ms) = if count > 0 {
+    let (hitches, hitch_threshold_ms, min_ms, p99_ms) = if count > 0 {
         let mut sorted = samples;
         sorted.sort_unstable_by(f32::total_cmp);
         let median = f64::from(sorted[sorted.len() / 2]);
         let threshold = (1.5 * median).max(25.0);
         let count_hitches = sorted.iter().filter(|&&ms| f64::from(ms) > threshold).count();
-        (count_hitches, Some(threshold))
+        let min_v = sorted[0];
+        let p99_idx = (sorted.len().saturating_mul(99)).div_ceil(100).saturating_sub(1).min(sorted.len() - 1);
+        let p99_v = sorted[p99_idx];
+        (count_hitches, Some(threshold), Some(min_v), Some(p99_v))
     } else {
-        (0, None)
+        (0, None, None, None)
     };
 
     RingStats {
@@ -436,6 +441,8 @@ pub(crate) fn compute_ring_stats(newest_first: impl IntoIterator<Item = f32>) ->
         fps_1s,
         frame_ms_1s,
         lows,
+        min_ms,
+        p99_ms,
         held_30_pct,
         held_60_pct,
         hitches,
@@ -677,6 +684,19 @@ mod sampler {
         pub(crate) named_total: u64,
     }
 
+    /// Host CPU and RAM telemetry sampled off the render thread (~2–4 Hz) by the paint worker.
+    #[derive(Clone, Debug, Default)]
+    pub(crate) struct SystemMetrics {
+        pub(crate) sys_cpu_pct: Option<f32>,
+        pub(crate) proc_cpu_pct: Option<f32>,
+        pub(crate) per_core_pct: Vec<f32>,
+        pub(crate) ram_ws_bytes: u64,
+        pub(crate) ram_commit_bytes: u64,
+        pub(crate) ram_total_bytes: u64,
+        pub(crate) ram_sys_used_bytes: u64,
+        pub(crate) cpu_brand: String,
+    }
+
     /// Pure telemetry snapshot passed to the RGBA HUD painter.
     #[derive(Clone, Debug)]
     pub(crate) struct PanelInput {
@@ -694,6 +714,7 @@ mod sampler {
         pub(crate) commit_bytes: u64,
         pub(crate) vram: Option<VramInfo>,
         pub(crate) pipelines: [u64; 4],
+        pub(crate) sys: SystemMetrics,
     }
 
     /// What the HUD is made from, kept while it shows.
@@ -898,6 +919,7 @@ mod sampler {
                 commit_bytes: if mode == Size::Dev { crate::host::private_bytes() } else { 0 },
                 vram,
                 pipelines: if mode == Size::Dev { crate::pipeline::host_counts() } else { [0; 4] },
+                sys: SystemMetrics::default(),
             }
         }
     }

@@ -245,8 +245,8 @@ pub(super) fn paint_bar(opts: PanelOpts, input: &PanelInput, output: (u32, u32))
             },
         ])]);
 
-        // Section 3: 1%L XX
-        sections.push(vec![BarItem::Tokens(vec![
+        // Section 3: 1%L XX (plus p99 ms when available)
+        let mut low_tokens = vec![
             Token {
                 text: larp_core::i18n::text("perf.1pct_low").into(),
                 face: Face::Ui,
@@ -263,7 +263,26 @@ pub(super) fn paint_bar(opts: PanelOpts, input: &PanelInput, output: (u32, u32))
                 color: O_WHITE,
                 gap_before: 3.5 * k,
             },
-        ])]);
+        ];
+        if let Some(p99) = input.stats.p99_ms {
+            low_tokens.push(Token {
+                text: "p99".into(),
+                face: Face::Ui,
+                size: 10.5 * k,
+                weight: 600,
+                color: O_LABEL,
+                gap_before: 6.0 * k,
+            });
+            low_tokens.push(Token {
+                text: format!("{p99:.1}"),
+                face: Face::Mono,
+                size: 11.5 * k,
+                weight: 600,
+                color: O_MS,
+                gap_before: 3.0 * k,
+            });
+        }
+        sections.push(vec![BarItem::Tokens(low_tokens)]);
 
         // Section 4: Compact sparkline (gated by panel_graph)
         if opts.graph && spark_w > 0.0 {
@@ -290,6 +309,28 @@ pub(super) fn paint_bar(opts: PanelOpts, input: &PanelInput, output: (u32, u32))
                     weight: 600,
                     color: O_WHITE,
                     gap_before: 4.0 * k,
+                },
+            ])]);
+        }
+
+        // Section 5b: CPU XX% (sampled off the render thread)
+        if let Some(cpu) = input.sys.sys_cpu_pct.or(input.sys.proc_cpu_pct) {
+            sections.push(vec![BarItem::Tokens(vec![
+                Token {
+                    text: "CPU".into(),
+                    face: Face::Ui,
+                    size: 11.0 * k,
+                    weight: 600,
+                    color: O_LABEL,
+                    gap_before: 0.0,
+                },
+                Token {
+                    text: format!("{cpu:.0}%"),
+                    face: Face::Mono,
+                    size: 12.0 * k,
+                    weight: 600,
+                    color: O_WHITE,
+                    gap_before: 3.5 * k,
                 },
             ])]);
         }

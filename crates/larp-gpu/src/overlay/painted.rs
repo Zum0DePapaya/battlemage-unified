@@ -88,6 +88,7 @@ fn paint_loop(from: Receiver<HudFrame>) {
             let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
         }
     }
+    let mut sys = SysSampler::new();
     while let Ok(mut frame) = from.recv() {
         // Always collapse any backlog to the newest snapshot.
         while let Ok(newer) = from.try_recv() {
@@ -96,6 +97,7 @@ fn paint_loop(from: Receiver<HudFrame>) {
         if frame.mode == Size::Off || super::perf::size() != frame.mode {
             continue;
         }
+        frame.input.sys = sys.sample(frame.mode);
         let Some(strip) = render_strip(&frame) else {
             continue;
         };
@@ -105,6 +107,238 @@ fn paint_loop(from: Receiver<HudFrame>) {
             super::show_painted_in_corner(shows(strip));
         }
     }
+}
+
+/// Pure delta helper for Windows `GetSystemTimes` / per-core counters (`kernel` includes `idle`).
+pub(super) fn cpu_pct_from_deltas(idle_delta: u64, kernel_delta: u64, user_delta: u64) -> Option<f32> {
+    let total = kernel_delta.saturating_add(user_delta);
+    if total == 0 {
+        return None;
+    }
+    let busy = total.saturating_sub(idle_delta.min(total));
+    Some((busy as f64 / total as f64 * 100.0).clamp(0.0, 100.0) as f32)
+}
+
+/// Pure delta helper for process CPU share against total system CPU time across all cores.
+pub(super) fn proc_cpu_pct_from_deltas(proc_delta: u64, sys_total_delta: u64) -> Option<f32> {
+    if sys_total_delta == 0 {
+        return None;
+    }
+    Some((proc_delta as f64 / sys_total_delta as f64 * 100.0).clamp(0.0, 100.0) as f32)
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct SystemProcessorPerfInfo {
+    idle_time: i64,
+    kernel_time: i64,
+    user_time: i64,
+    dpc_time: i64,
+    interrupt_time: i64,
+    interrupt_count: u32,
+    _pad: u32,
+}
+
+#[cfg(windows)]
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtQuerySystemInformation(
+        system_information_class: u32,
+        system_information: *mut std::ffi::c_void,
+        system_information_length: u32,
+        return_length: *mut u32,
+    ) -> i32;
+}
+
+/// Off-render-thread sampler for host CPU (system, process, per-core) and RAM counters.
+/// Runs exclusively on `larp-perf-panel` (`THREAD_PRIORITY_BELOW_NORMAL`) at ~2–4 Hz when visible.
+struct SysSampler {
+    prev_sys: Option<(u64, u64, u64)>,
+    prev_proc: Option<(u64, u64)>,
+    prev_cores: Vec<(u64, u64, u64)>,
+    core_buf: Vec<SystemProcessorPerfInfo>,
+    core_count: usize,
+    cpu_brand: String,
+    last: super::perf::SystemMetrics,
+}
+
+impl SysSampler {
+    fn new() -> Self {
+        #[cfg(windows)]
+        let (core_count, cpu_brand) = {
+            use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
+            let mut info = SYSTEM_INFO::default();
+            // SAFETY: plain query into a local `SYSTEM_INFO`.
+            unsafe { GetSystemInfo(&mut info) };
+            let cores = (info.dwNumberOfProcessors as usize).clamp(1, 64);
+            (cores, read_cpu_brand())
+        };
+        #[cfg(not(windows))]
+        let (core_count, cpu_brand) = (0, String::new());
+        Self {
+            prev_sys: None,
+            prev_proc: None,
+            prev_cores: Vec::new(),
+            core_buf: vec![SystemProcessorPerfInfo::default(); core_count],
+            core_count,
+            cpu_brand,
+            last: super::perf::SystemMetrics::default(),
+        }
+    }
+
+    fn sample(&mut self, mode: Size) -> super::perf::SystemMetrics {
+        if !matches!(mode, Size::Bar | Size::Dev) {
+            return super::perf::SystemMetrics::default();
+        }
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Foundation::FILETIME;
+            use windows_sys::Win32::System::ProcessStatus::{
+                K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX,
+            };
+            use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+            use windows_sys::Win32::System::Threading::{
+                GetCurrentProcess, GetProcessTimes, GetSystemTimes,
+            };
+
+            let ft = |f: FILETIME| (u64::from(f.dwHighDateTime) << 32) | u64::from(f.dwLowDateTime);
+            let (mut idle, mut kernel, mut user) = (FILETIME::default(), FILETIME::default(), FILETIME::default());
+            let mut sys_total_delta = 0u64;
+            // SAFETY: plain queries into valid stack `FILETIME`s.
+            if unsafe { GetSystemTimes(&mut idle, &mut kernel, &mut user) } != 0 {
+                let cur = (ft(idle), ft(kernel), ft(user));
+                if let Some(prev) = self.prev_sys {
+                    let di = cur.0.saturating_sub(prev.0);
+                    let dk = cur.1.saturating_sub(prev.1);
+                    let du = cur.2.saturating_sub(prev.2);
+                    sys_total_delta = dk.saturating_add(du);
+                    if let Some(pct) = cpu_pct_from_deltas(di, dk, du) {
+                        self.last.sys_cpu_pct = Some(pct);
+                    }
+                }
+                self.prev_sys = Some(cur);
+            }
+
+            let (mut c_t, mut e_t, mut pk, mut pu) = (
+                FILETIME::default(),
+                FILETIME::default(),
+                FILETIME::default(),
+                FILETIME::default(),
+            );
+            // SAFETY: current process handle, valid stack `FILETIME`s.
+            if unsafe { GetProcessTimes(GetCurrentProcess(), &mut c_t, &mut e_t, &mut pk, &mut pu) } != 0 {
+                let cur = (ft(pk), ft(pu));
+                if let Some(prev) = self.prev_proc {
+                    let dp = cur.0.saturating_sub(prev.0).saturating_add(cur.1.saturating_sub(prev.1));
+                    if let Some(pct) = proc_cpu_pct_from_deltas(dp, sys_total_delta) {
+                        self.last.proc_cpu_pct = Some(pct);
+                    }
+                }
+                self.prev_proc = Some(cur);
+            }
+
+            if mode == Size::Dev {
+                if self.core_count > 0 && !self.core_buf.is_empty() {
+                    const SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION: u32 = 8;
+                    let len = (self.core_buf.len() * size_of::<SystemProcessorPerfInfo>()) as u32;
+                    let mut ret_len = 0u32;
+                    // SAFETY: `core_buf` holds `core_count` 48-byte `SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION` structs.
+                    let status = unsafe {
+                        NtQuerySystemInformation(
+                            SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION,
+                            self.core_buf.as_mut_ptr().cast(),
+                            len,
+                            &mut ret_len,
+                        )
+                    };
+                    if status == 0 {
+                        let n = ((ret_len as usize) / size_of::<SystemProcessorPerfInfo>())
+                            .min(self.core_buf.len())
+                            .min(32);
+                        if self.prev_cores.len() == n {
+                            self.last.per_core_pct.clear();
+                            for i in 0..n {
+                                let c = self.core_buf[i];
+                                let (pi, pk, pu) = self.prev_cores[i];
+                                let di = (c.idle_time.max(0) as u64).saturating_sub(pi);
+                                let dk = (c.kernel_time.max(0) as u64).saturating_sub(pk);
+                                let du = (c.user_time.max(0) as u64).saturating_sub(pu);
+                                self.last
+                                    .per_core_pct
+                                    .push(cpu_pct_from_deltas(di, dk, du).unwrap_or(0.0));
+                            }
+                        }
+                        self.prev_cores.clear();
+                        for i in 0..n {
+                            let c = self.core_buf[i];
+                            self.prev_cores.push((
+                                c.idle_time.max(0) as u64,
+                                c.kernel_time.max(0) as u64,
+                                c.user_time.max(0) as u64,
+                            ));
+                        }
+                    }
+                }
+
+                let mut mem = MEMORYSTATUSEX {
+                    dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+                    ..Default::default()
+                };
+                // SAFETY: `dwLength` initialized to struct size.
+                if unsafe { GlobalMemoryStatusEx(&mut mem) } != 0 {
+                    self.last.ram_total_bytes = mem.ullTotalPhys;
+                    self.last.ram_sys_used_bytes = mem.ullTotalPhys.saturating_sub(mem.ullAvailPhys);
+                }
+                let mut pmc = PROCESS_MEMORY_COUNTERS_EX {
+                    cb: size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
+                    ..Default::default()
+                };
+                // SAFETY: `cb` initialized to `PROCESS_MEMORY_COUNTERS_EX` size.
+                if unsafe {
+                    K32GetProcessMemoryInfo(
+                        GetCurrentProcess(),
+                        (&raw mut pmc).cast(),
+                        pmc.cb,
+                    )
+                } != 0
+                {
+                    self.last.ram_ws_bytes = pmc.WorkingSetSize as u64;
+                    self.last.ram_commit_bytes = pmc.PrivateUsage as u64;
+                }
+                if self.last.cpu_brand.is_empty() && !self.cpu_brand.is_empty() {
+                    self.last.cpu_brand.clone_from(&self.cpu_brand);
+                }
+            }
+        }
+        self.last.clone()
+    }
+}
+
+#[cfg(windows)]
+fn read_cpu_brand() -> String {
+    use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
+    let subkey: Vec<u16> = "HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0\0".encode_utf16().collect();
+    let value: Vec<u16> = "ProcessorNameString\0".encode_utf16().collect();
+    let mut buf = [0u16; 128];
+    let mut size = (buf.len() * size_of::<u16>()) as u32;
+    // SAFETY: null-terminated UTF-16 registry strings and writable output buffer.
+    let rc = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            subkey.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            buf.as_mut_ptr().cast(),
+            &mut size,
+        )
+    };
+    if rc != 0 {
+        return String::new();
+    }
+    let len = (size as usize / 2).min(buf.len());
+    let end = buf[..len].iter().position(|&c| c == 0).unwrap_or(len);
+    String::from_utf16_lossy(&buf[..end]).trim().to_owned()
 }
 
 /// Renders one `HudFrame` on the 32-bit premultiplied RGBA canvas and converts it to a
@@ -202,6 +436,16 @@ mod tests {
                 named_total: (6 << 30) + (1024 << 20),
             }),
             pipelines: [120, 480, 2, 7],
+            sys: crate::overlay::perf::SystemMetrics {
+                sys_cpu_pct: Some(51.0),
+                proc_cpu_pct: Some(43.0),
+                per_core_pct: vec![20.0, 65.0, 88.0, 35.0, 12.0, 96.0, 50.0, 40.0],
+                ram_ws_bytes: 12 << 30,
+                ram_commit_bytes: 18 << 30,
+                ram_total_bytes: 32 << 30,
+                ram_sys_used_bytes: 20 << 30,
+                cpu_brand: "Test CPU".to_owned(),
+            },
         }
     }
 
@@ -273,40 +517,44 @@ mod tests {
     }
 
     #[test]
-    fn paint_dev_renders_horizontal_wide_aspect_within_viewport_bounds() {
+    fn paint_dev_renders_two_column_card_within_viewport_bounds() {
         let all_on = PanelOpts { small_detail: true, graph: true, vram: true, fg: true };
         let all_off = PanelOpts { small_detail: false, graph: false, vram: false, fg: false };
 
         for output in [(1920, 1080), (2560, 1440)] {
-            for (opts, fg, over) in [(all_on, 2, true), (all_off, 0, false)] {
-                let frame = HudFrame {
-                    mode: Size::Dev,
-                    opts,
-                    input: sample_input(fg, over),
-                    output,
-                };
-                let strip = render_strip(&frame)
-                    .unwrap_or_else(|| panic!("Dev strip failed at {output:?}"));
-                assert!(strip.centered_x, "Dev strip must be centered_x");
-                assert!(
-                    strip.width <= output.0 && strip.height <= output.1,
-                    "Dev strip overflowed {output:?}: {}x{}",
-                    strip.width,
-                    strip.height
-                );
-                assert!(
-                    strip.width > strip.height * 2,
-                    "Dev strip must be wide horizontal at {output:?}: {}x{}",
-                    strip.width,
-                    strip.height
-                );
-                assert!(
-                    strip.height <= (output.1 as f32 * 0.31).ceil() as u32,
-                    "Dev strip height {} exceeded 31% of {} at {output:?}",
-                    strip.height,
-                    output.1
-                );
-            }
+            let wide = render_strip(&HudFrame {
+                mode: Size::Dev,
+                opts: all_on,
+                input: sample_input(2, true),
+                output,
+            })
+            .unwrap_or_else(|| panic!("Dev 2-column card failed at {output:?}"));
+            assert!(wide.width <= output.0 && wide.height <= output.1);
+            assert!(
+                wide.width > wide.height,
+                "Dev 2-column card must be wider than tall at {output:?}: {}x{}",
+                wide.width,
+                wide.height
+            );
+            assert!(
+                wide.height <= (output.1 as f32 * 0.45).ceil() as u32,
+                "Dev card height {} exceeded 45% of {} at {output:?}",
+                wide.height,
+                output.1
+            );
+
+            let narrow = render_strip(&HudFrame {
+                mode: Size::Dev,
+                opts: all_off,
+                input: sample_input(0, false),
+                output,
+            })
+            .unwrap_or_else(|| panic!("Dev 1-column fallback failed at {output:?}"));
+            assert!(narrow.width <= output.0 && narrow.height <= output.1);
+            assert!(
+                narrow.width < wide.width,
+                "panel_vram=off must collapse Dev card to 1 column at {output:?}"
+            );
         }
     }
 
@@ -418,5 +666,17 @@ mod tests {
         })
         .unwrap();
         assert!(bar_strip.height <= 30, "Bar height got {}", bar_strip.height);
+    }
+
+    #[test]
+    fn cpu_and_proc_delta_math_clamps_and_handles_zero_total() {
+        assert_eq!(cpu_pct_from_deltas(0, 0, 0), None);
+        assert_eq!(proc_cpu_pct_from_deltas(100, 0), None);
+        // Windows kernel includes idle -> idle=75, kernel=100, user=0 => 25% busy.
+        assert!((cpu_pct_from_deltas(75, 100, 0).unwrap() - 25.0).abs() < 1e-4);
+        assert!((cpu_pct_from_deltas(50, 100, 100).unwrap() - 75.0).abs() < 1e-4);
+        assert!((cpu_pct_from_deltas(300, 100, 0).unwrap() - 0.0).abs() < 1e-4);
+        assert!((proc_cpu_pct_from_deltas(50, 200).unwrap() - 25.0).abs() < 1e-4);
+        assert!((proc_cpu_pct_from_deltas(500, 200).unwrap() - 100.0).abs() < 1e-4);
     }
 }

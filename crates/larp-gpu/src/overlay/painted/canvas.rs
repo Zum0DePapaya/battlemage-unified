@@ -321,6 +321,91 @@ impl Canvas {
         }
     }
 
+    /// Anti-aliased circular progress ring gauge starting clockwise from 12 o'clock.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_ring_gauge(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        outer_r: f32,
+        thickness: f32,
+        fraction: f32,
+        color: [u8; 3],
+    ) {
+        if outer_r <= 2.0 || thickness <= 0.5 {
+            return;
+        }
+        let inner_r = (outer_r - thickness).max(0.0);
+        let mid_r = (outer_r + inner_r) * 0.5;
+        let half_t = thickness * 0.5;
+        let frac = fraction.clamp(0.0, 1.0);
+        let ix0 = ((cx - outer_r).floor() as i32 - 1).max(0);
+        let iy0 = ((cy - outer_r).floor() as i32 - 1).max(0);
+        let ix1 = ((cx + outer_r).ceil() as i32 + 1).min(self.w as i32);
+        let iy1 = ((cy + outer_r).ceil() as i32 + 1).min(self.h as i32);
+        let tau = std::f32::consts::TAU;
+        for py in iy0..iy1 {
+            let dy = py as f32 + 0.5 - cy;
+            for px in ix0..ix1 {
+                let dx = px as f32 + 0.5 - cx;
+                let dist = (dx * dx + dy * dy).sqrt();
+                let ring_d = (dist - mid_r).abs() - half_t;
+                let cov = (0.5 - ring_d).clamp(0.0, 1.0);
+                if cov <= 0.0 {
+                    continue;
+                }
+                self.put(px, py, [225, 226, 237], 0.14 * cov);
+                if frac > 0.0 {
+                    let mut angle = dy.atan2(dx) + std::f32::consts::FRAC_PI_2;
+                    if angle < 0.0 {
+                        angle += tau;
+                    }
+                    if angle / tau <= frac {
+                        self.put(px, py, color, 0.96 * cov);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Compact vertical per-core utilization bars inside a subtle recessed slot.
+    pub fn draw_core_bars(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        values: &[f32],
+        color: [u8; 3],
+    ) {
+        if w < 6.0 || h < 6.0 || values.is_empty() {
+            return;
+        }
+        self.fill_rounded_rect(x, y, w, h, 3.0, [12, 14, 22], 0.55);
+        self.stroke_rounded_rect(x, y, w, h, 3.0, 1.0, [225, 226, 237], 0.09);
+        let pad = 2.0;
+        let inner_w = (w - pad * 2.0).max(1.0);
+        let inner_h = (h - pad * 2.0).max(1.0);
+        let n = values.len();
+        let gap = if n > 16 { 1.0 } else { 1.5 };
+        let bar_w = ((inner_w - gap * (n.saturating_sub(1)) as f32) / n as f32).max(1.5);
+        for (i, &pct) in values.iter().enumerate() {
+            let frac = (pct / 100.0).clamp(0.03, 1.0);
+            let bx = x + pad + i as f32 * (bar_w + gap);
+            let bh = (inner_h * frac).max(1.5);
+            let by = y + pad + inner_h - bh;
+            let bar_col = if pct >= 95.0 {
+                [248, 113, 113]
+            } else if pct >= 85.0 {
+                [251, 191, 36]
+            } else {
+                color
+            };
+            self.fill_rect(bx, y + pad, bar_w, inner_h, [255, 255, 255], 0.05);
+            self.fill_rect(bx, by, bar_w, bh, bar_col, 0.92);
+        }
+    }
+
     /// Anti-aliased filled circle.
     pub fn fill_circle(&mut self, cx: f32, cy: f32, r: f32, color: [u8; 3], alpha: f32) {
         if r <= 0.0 || alpha <= 0.0 {

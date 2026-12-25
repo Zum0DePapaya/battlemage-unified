@@ -48,19 +48,6 @@ fn fmt_fps_from_ms(ms: Option<f32>) -> String {
     }
 }
 
-fn fmt_ms(ms: Option<f32>) -> String {
-    match ms {
-        Some(v) if v > 0.0 => {
-            if v < 99.95 {
-                format!("{v:.1} ms")
-            } else {
-                format!("{v:.0} ms")
-            }
-        }
-        _ => "--".into(),
-    }
-}
-
 fn graph_cap_label(samples: &[f32]) -> Option<String> {
     let max_ms = samples
         .iter()
@@ -512,80 +499,127 @@ pub(super) fn collect_pool_rows(vram: &VramInfo) -> (Vec<(String, u64, [u8; 3])>
     (rows, stacked, scale, tracked_excess)
 }
 
-/// Paints the `Dev` compact 3-column strip:
-/// 960k × 104k (244 pacing / 306 engineering / 374 memory), reflowing memory below on narrow
-/// screens before shrinking; when `panel_vram` is off (or VRAM query unavailable), drops the
-/// memory column and its gap (576k wide).
+/// Groups VRAM pools into 4 clean top-level stacked-bar buckets conserving total bytes:
+/// `Streamed`, `Textures`, `Buffers/RT`, and `Driver & other`.
+pub(super) fn group_vram_buckets(vram: &VramInfo) -> (Vec<(&'static str, u64, [u8; 3])>, Vec<(f32, [u8; 3])>, u64) {
+    let mut streamed = 0u64;
+    let mut textures = 0u64;
+    let mut buffers_rt = 0u64;
+    for &(pool, bytes, _) in &vram.pools {
+        match pool {
+            Pool::Streamed => streamed = streamed.saturating_add(bytes),
+            Pool::Textures | Pool::AliasPool => textures = textures.saturating_add(bytes),
+            _ => buffers_rt = buffers_rt.saturating_add(bytes),
+        }
+    }
+    let gap = vram.used.saturating_sub(vram.named_total);
+    let other = vram.heaps_free.saturating_add(gap);
+    let raw = [
+        ("Streamed", streamed, [86, 156, 255]),
+        ("Textures", textures, [255, 146, 72]),
+        ("Buffers/RT", buffers_rt, [184, 124, 255]),
+        ("Driver & other", other, POOL_UNNAMED),
+    ];
+    let buckets: Vec<(&'static str, u64, [u8; 3])> = raw.into_iter().filter(|&(_, b, _)| b > 0).collect();
+    let scale = vram.budget.max(vram.used).max(vram.named_total).max(1);
+    let stacked: Vec<(f32, [u8; 3])> = buckets
+        .iter()
+        .map(|&(_, b, col)| ((b as f64 / scale as f64) as f32, col))
+        .collect();
+    (buckets, stacked, scale)
+}
+
+pub(super) fn format_pipelines_line(pipelines: [u64; 4]) -> String {
+    let [made, loaded, making, waiting] = pipelines;
+    let queued = waiting.saturating_sub(making);
+    if queued > 0 {
+        format!("{making} making · {} made ({queued} queued)", made + loaded)
+    } else {
+        format!("{making} making · {} made", made + loaded)
+    }
+}
+
+/// Paints the Detailed 2-column translucent dark `Dev` card (inspired by structured hardware
+/// telemetry layouts; original Battlemage Unified styling):
+/// - Left column: FPS/ms header, area frametime graph, 2×3 pacing stats, CPU Process & System
+///   ring gauges + per-core utilization bars, and RAM Working Set + Commit bar.
+/// - Right column (omitted when `panel_vram` is off): VRAM budget bar, 4-bucket stacked VRAM
+///   pools bar + top individual pool breakdown, and Runtime telemetry (Pipelines, Draws skipped,
+///   GPU/Copy/Submit).
 pub(super) fn paint_dev(opts: PanelOpts, input: &PanelInput, output: (u32, u32)) -> Canvas {
     let theme = panels::colour();
     let opacity = panels::opacity();
     let strong_shadow = glass_alpha(opacity) <= 0.0;
 
     let mut k = ui_scale(output.1);
-    let max_w = (output.0 as f32 * 0.94).max(360.0);
-    let max_h = (output.1 as f32 * 0.30).max(96.0);
+    let max_w = (output.0 as f32 * 0.94).max(320.0);
+    let max_h = (output.1 as f32 * 0.62).max(240.0);
 
-    let pools_data = if opts.vram {
+    let has_right_col = opts.vram && input.vram.is_some();
+    let pools_data = if has_right_col {
         input.vram.as_ref().map(collect_pool_rows)
     } else {
         None
     };
-    let has_mem_col = opts.vram && input.vram.is_some();
-
-    let pad_x_base = 8.0;
-    let pad_y_base = 6.0;
-    let col_gap_base = 10.0;
-    let c1_base = 252.0;
-    let c2_base = 312.0;
-    let c3_base = 374.0;
-
-    let wide_base_w = if has_mem_col {
-        2.0 * pad_x_base + c1_base + col_gap_base + c2_base + col_gap_base + c3_base // 974
+    let buckets_data = if has_right_col {
+        input.vram.as_ref().map(group_vram_buckets)
     } else {
-        2.0 * pad_x_base + c1_base + col_gap_base + c2_base // 590
+        None
     };
-    let reflow_base_w = 2.0 * pad_x_base + c1_base + col_gap_base + c2_base; // 590
 
-    let reflow_mem = has_mem_col && wide_base_w * k > max_w;
-    let active_base_w = if reflow_mem { reflow_base_w } else { wide_base_w };
+    let pad_x_base = 12.0;
+    let pad_y_base = 10.0;
+    let col_gap_base = 14.0;
+    let left_base = 296.0;
+    let right_base = 304.0;
+
+    let active_base_w = if has_right_col {
+        2.0 * pad_x_base + left_base + col_gap_base + right_base // 638
+    } else {
+        2.0 * pad_x_base + left_base // 320
+    };
     if active_base_w * k > max_w {
         k = (max_w / active_base_w).clamp(0.45, 3.0);
     }
 
-    let fg_dev_out = fg_dev_output_text(opts, input);
-    let show_c1_line2 = fg_dev_out.is_some() || (opts.vram && input.gpu_busy.is_some());
+    let pool_detail_rows = pools_data
+        .as_ref()
+        .map_or(0, |(rows, _, _, _)| rows.len().div_ceil(2));
+    let bucket_rows = buckets_data
+        .as_ref()
+        .map_or(0, |(b, _, _)| b.len().div_ceil(2));
 
-    let compute_height = |k: f32| -> (f32, f32, f32, f32) {
+    let compute_h = |k: f32| -> (f32, f32, f32) {
         let pad_y = pad_y_base * k;
-        let c1_h = 20.0 * k
-            + if show_c1_line2 { 18.0 * k } else { 0.0 }
-            + if opts.graph { 36.0 * k + 3.0 * k } else { 0.0 }
-            + 16.0 * k
-            + 16.0 * k;
-        // 4 symmetric rows of 19k (16k + 3k gap) + 1px divider & 6k pad + 17k footer row = 99k
-        let c2_h = 4.0 * (19.0 * k) + 6.0 * k + 17.0 * k;
-        // 18 + 16 + 4 + 6 + 4 + 3*15.5 = ~94.5k
-        let mem_rows = pools_data
-            .as_ref()
-            .map_or(1, |(rows, _, _, _)| rows.len().div_ceil(2).max(1));
-        let c3_h = if has_mem_col {
-            18.0 * k + 16.0 * k + 4.0 * k + (6.0 * k).max(4.0) + 4.0 * k + mem_rows as f32 * (15.5 * k)
+        let graph_h = if opts.graph { 48.0 * k + 6.0 * k } else { 0.0 };
+        let left_h = 30.0 * k // KPI header
+            + graph_h
+            + 2.0 * (25.0 * k) // 2x3 pacing grid
+            + 10.0 * k // divider
+            + 16.0 * k // CPU heading
+            + 50.0 * k // ring gauges + per-core bars
+            + 10.0 * k // divider
+            + 16.0 * k + 6.0 * k + 6.0 * k; // RAM label + bar
+        let right_h = if has_right_col {
+            16.0 * k + 15.0 * k + 4.0 * k + 7.0 * k + 8.0 * k // VRAM header + bar
+                + 16.0 * k + 4.0 * k + 7.0 * k + 6.0 * k // Stacked pools header + bar
+                + bucket_rows as f32 * 14.5 * k
+                + 4.0 * k
+                + pool_detail_rows as f32 * 14.0 * k
+                + 10.0 * k // divider
+                + 15.0 * k // Runtime header
+                + 5.0 * (16.5 * k) // Pipelines, Draws, GPU busy, Copy, Shared
+                + if fg_dev_output_text(opts, input).is_some() { 18.0 * k } else { 0.0 }
         } else {
             0.0
         };
-        let top_h = c1_h.max(c2_h);
-        let body_h = if reflow_mem {
-            top_h + 8.0 * k + c3_h
-        } else {
-            top_h.max(c3_h)
-        };
-        (pad_y + 2.0 * k + body_h + pad_y, c1_h, c2_h, c3_h)
+        (pad_y + 2.0 * k + left_h.max(right_h) + pad_y, left_h, right_h)
     };
 
-    let (mut hf, mut c1_h, mut c2_h, mut c3_h) = compute_height(k);
+    let (mut hf, _left_h, _right_h) = compute_h(k);
     if hf > max_h {
         k *= (max_h / hf).clamp(0.45, 1.0);
-        (hf, c1_h, c2_h, c3_h) = compute_height(k);
+        (hf, _, _) = compute_h(k);
     }
 
     let w = (active_base_w * k).ceil().min(output.0.max(1) as f32) as u32;
@@ -594,10 +628,9 @@ pub(super) fn paint_dev(opts: PanelOpts, input: &PanelInput, output: (u32, u32))
     let pad_x = pad_x_base * k;
     let pad_y = pad_y_base * k;
     let col_gap = col_gap_base * k;
-    let c1_w = c1_base * k;
-    let c2_w = c2_base * k;
-    let c3_w = if reflow_mem { c1_w + col_gap + c2_w } else { c3_base * k };
-    let radius = 8.0 * k;
+    let left_w = left_base * k;
+    let right_w = right_base * k;
+    let radius = 9.0 * k;
     let content_top = pad_y + 2.0 * k;
 
     let mut c = Canvas::new(w, h);
@@ -607,262 +640,283 @@ pub(super) fn paint_dev(opts: PanelOpts, input: &PanelInput, output: (u32, u32))
         c.fill_top_accent_bar(0.0, 0.0, wf, hf, radius, (2.0 * k).max(1.5), theme.accent, sa);
     }
 
-    let x1 = pad_x;
-    let x2 = x1 + c1_w + col_gap;
-    let top_h = c1_h.max(c2_h).max(if reflow_mem { 0.0 } else { c3_h });
-
-    // Vertical divider(s)
-    let div_h = (top_h - 4.0 * k).max(1.0);
-    c.fill_rect(x1 + c1_w + col_gap * 0.5, content_top + 2.0 * k, 1.0, div_h, [225, 226, 237], 0.10);
-    if has_mem_col && !reflow_mem {
-        c.fill_rect(x2 + c2_w + col_gap * 0.5, content_top + 2.0 * k, 1.0, div_h, [225, 226, 237], 0.10);
+    let x_l = pad_x;
+    let x_r = x_l + left_w + col_gap;
+    if has_right_col {
+        c.fill_rect(
+            x_l + left_w + col_gap * 0.5,
+            content_top + 2.0 * k,
+            1.0,
+            (hf - content_top - pad_y - 4.0 * k).max(1.0),
+            [225, 226, 237],
+            0.10,
+        );
     }
 
-    // ==================== COLUMN 1 (252k): PACING ====================
+    // ==================== LEFT COLUMN: PACING + CPU + RAM ====================
+    let mut y = content_top;
     {
-        let mut y1 = content_top;
-        // Line 1 (20k): #FFFFFF bold FPS left-aligned | #B4C5FF ms right-aligned
+        // Header: Big FPS left | frame ms + GPU busy right
         let fps_str = input.title_fps.map_or_else(|| "--".to_owned(), |v| format!("{v:.0}"));
         let ms_str = input.title_ms.map_or_else(|| "--.- ms".to_owned(), |v| format!("{v:.1} ms"));
-        let mut cx = x1;
-        let fps_sz = 16.0 * k;
-        let (_, fh) = Canvas::measure(Face::Mono, fps_sz, 700, &fps_str);
-        cx += c.text(Face::Mono, cx, y1 + (20.0 * k - fh) * 0.5, fps_sz, 700, O_WHITE, 1.0, Align::Left, strong_shadow, &fps_str);
-        let unit_sz = 10.5 * k;
-        let (_, uh) = Canvas::measure(Face::Ui, unit_sz, 600, "FPS");
-        cx += 3.0 * k;
-        c.text(Face::Ui, cx, y1 + (20.0 * k - uh) * 0.5 + 1.0 * k, unit_sz, 600, O_LABEL, 1.0, Align::Left, strong_shadow, "FPS");
-        let (_, mh) = Canvas::measure(Face::Mono, 12.0 * k, 600, &ms_str);
-        c.text(Face::Mono, x1 + c1_w, y1 + (20.0 * k - mh) * 0.5, 12.0 * k, 600, O_MS, 1.0, Align::Right, strong_shadow, &ms_str);
-        y1 += 20.0 * k;
+        let (_, fh) = Canvas::measure(Face::Mono, 24.0 * k, 700, &fps_str);
+        let mut cx = x_l;
+        cx += c.text(Face::Mono, cx, y + (28.0 * k - fh) * 0.5, 24.0 * k, 700, O_WHITE, 1.0, Align::Left, strong_shadow, &fps_str);
+        let (_, uh) = Canvas::measure(Face::Ui, 10.0 * k, 600, "FPS");
+        c.text(Face::Ui, cx + 4.0 * k, y + (28.0 * k - uh) * 0.5 + 3.0 * k, 10.0 * k, 600, O_LABEL, 1.0, Align::Left, strong_shadow, "FPS");
+        let (_, mh) = Canvas::measure(Face::Mono, 13.0 * k, 600, &ms_str);
+        c.text(Face::Mono, x_l + left_w, y + 1.0 * k, 13.0 * k, 600, O_MS, 1.0, Align::Right, strong_shadow, &ms_str);
+        let gpu_sub = input
+            .gpu_busy
+            .map_or_else(|| "GPU --".to_owned(), |b| format!("GPU {b:.0}%"));
+        let (_, _) = (mh, uh);
+        c.text(Face::Mono, x_l + left_w, y + 16.0 * k, 10.0 * k, 400, O_LABEL, 1.0, Align::Right, strong_shadow, &gpu_sub);
+        y += 30.0 * k;
 
-        // Line 2 (18k): GPU busy left-aligned | cobalt FG pill right-aligned (zero dead space)
-        if show_c1_line2 {
-            if opts.vram && let Some(busy) = input.gpu_busy {
-                let b_lbl = fit_text(Face::Ui, 10.5 * k, 600, larp_core::i18n::text("perf.queue_busy"), 82.0 * k);
-                let (lw, lh) = Canvas::measure(Face::Ui, 10.5 * k, 600, &b_lbl);
-                let b_val = format!("{busy:.0}%");
-                let (_, vh) = Canvas::measure(Face::Mono, 11.5 * k, 600, &b_val);
-                let mut bx = x1;
-                bx += c.text(Face::Ui, bx, y1 + (18.0 * k - lh) * 0.5, 10.5 * k, 600, O_LABEL, 1.0, Align::Left, strong_shadow, &b_lbl);
-                let _ = lw;
-                c.text(Face::Mono, bx + 4.0 * k, y1 + (18.0 * k - vh) * 0.5, 11.5 * k, 600, O_WHITE, 1.0, Align::Left, strong_shadow, &b_val);
-            }
-            if let Some(fg_s) = &fg_dev_out {
-                let sz = 10.5 * k;
-                let pw = super::paint::fg_pill_width(sz, k, fg_s);
-                let px = (x1 + c1_w - pw).max(x1);
-                draw_fg_pill(&mut c, px, y1 + 9.0 * k, sz, k, fg_s, strong_shadow);
-            }
-            y1 += 18.0 * k;
-        }
-
-        // Plot (36k)
+        // Frametime sparkline / area graph
         if opts.graph {
-            let gh = 36.0 * k;
+            let gh = 48.0 * k;
             let hitch_thresh = input.stats.hitch_threshold_ms.map(|t| t as f32);
-            c.draw_area_graph(x1, y1, c1_w, gh, &input.times, hitch_thresh, theme.accent, O_HITCH, false);
+            c.draw_area_graph(x_l, y, left_w, gh, &input.times, hitch_thresh, theme.accent, O_HITCH, false);
             if let Some(cap) = graph_cap_label(&input.times) {
-                draw_graph_scale_pill(&mut c, x1 + c1_w - 3.0 * k, y1 + 2.0 * k, k, 8.5 * k, &cap, strong_shadow);
+                draw_graph_scale_pill(&mut c, x_l + left_w - 3.0 * k, y + 2.0 * k, k, 8.5 * k, &cap, strong_shadow);
             }
-            y1 += gh + 3.0 * k;
+            y += gh + 6.0 * k;
         }
 
-        // Lows (16k): 1%L XX  |  0.1%L XX
-        {
-            let lbl_sz = 11.0 * k;
-            let val_sz = 12.0 * k;
-            let lbl_1 = larp_core::i18n::text("perf.1pct_low");
-            let lbl_01 = larp_core::i18n::text("perf.01pct_low");
-            let low1 = fmt_fps_from_ms(input.stats.low_1_ms());
-            let low01 = fmt_fps_from_ms(input.stats.low_01_ms());
-            let (_, lh) = Canvas::measure(Face::Ui, lbl_sz, 600, lbl_1);
-            let (_, vh) = Canvas::measure(Face::Mono, val_sz, 600, &low1);
-            let mut lx = x1;
-            lx += c.text(Face::Ui, lx, y1 + (16.0 * k - lh) * 0.5, lbl_sz, 600, O_LABEL, 1.0, Align::Left, strong_shadow, lbl_1);
-            lx += 4.0 * k;
-            c.text(Face::Mono, lx, y1 + (16.0 * k - vh) * 0.5, val_sz, 600, O_WHITE, 1.0, Align::Left, strong_shadow, &low1);
-
-            let rx = x1 + c1_w * 0.5;
-            let mut cx2 = rx;
-            cx2 += c.text(Face::Ui, cx2, y1 + (16.0 * k - lh) * 0.5, lbl_sz, 600, O_LABEL, 1.0, Align::Left, strong_shadow, lbl_01);
-            cx2 += 4.0 * k;
-            c.text(Face::Mono, cx2, y1 + (16.0 * k - vh) * 0.5, val_sz, 600, O_WHITE, 1.0, Align::Left, strong_shadow, &low01);
-            y1 += 16.0 * k;
+        // 2×3 pacing stats grid (Avg / 1% low / 0.1% low, Min / Max / p99 ms)
+        let avg_s = input.title_ms.map_or_else(|| "--".to_owned(), |v| format!("{v:.1}"));
+        let low1_s = fmt_fps_from_ms(input.stats.low_1_ms());
+        let low01_s = fmt_fps_from_ms(input.stats.low_01_ms());
+        let min_s = input.stats.min_ms.map_or_else(|| "--".to_owned(), |v| format!("{v:.1}"));
+        let max_s = input.stats.worst_ms().map_or_else(|| "--".to_owned(), |v| format!("{v:.1}"));
+        let p99_s = input.stats.p99_ms.map_or_else(|| "--".to_owned(), |v| format!("{v:.1}"));
+        let cells = [
+            [(avg_s.as_str(), "Avg ms", O_WHITE), (low1_s.as_str(), "1% low fps", O_TEXT), (low01_s.as_str(), "0.1% low fps", O_TEXT)],
+            [(min_s.as_str(), "Min ms", O_TEXT), (max_s.as_str(), "Max ms", O_HITCH), (p99_s.as_str(), "99th pct ms", O_MS)],
+        ];
+        let cell_w = left_w / 3.0;
+        for row in &cells {
+            for (ci, &(val, lbl, col)) in row.iter().enumerate() {
+                let cx = x_l + ci as f32 * cell_w;
+                c.text(Face::Mono, cx, y, 12.0 * k, 700, col, 1.0, Align::Left, strong_shadow, val);
+                c.text(Face::Ui, cx, y + 13.0 * k, 9.5 * k, 400, O_LABEL, 1.0, Align::Left, strong_shadow, lbl);
+            }
+            y += 25.0 * k;
         }
 
-        // Stutters (16k)
-        let win_s = input.stats.window_seconds();
-        let hitch_val = if win_s > 0 {
-            format!("{}/{}s", input.stats.hitches, win_s)
+        // Divider + CPU section
+        c.fill_rect(x_l, y + 4.0 * k, left_w, 1.0, [225, 226, 237], 0.10);
+        y += 10.0 * k;
+        c.text(Face::Ui, x_l, y, 10.0 * k, 700, O_MS, 1.0, Align::Left, strong_shadow, "CPU");
+        if !input.sys.cpu_brand.is_empty() {
+            let brand = fit_text(Face::Ui, 9.5 * k, 400, &input.sys.cpu_brand, left_w - 42.0 * k);
+            c.text(Face::Ui, x_l + left_w, y, 9.5 * k, 400, O_LABEL, 1.0, Align::Right, strong_shadow, &brand);
+        }
+        y += 16.0 * k;
+
+        let ring_r = 18.0 * k;
+        let ring_t = (3.6 * k).max(2.5);
+        let ring_cy = y + ring_r + 1.0 * k;
+        let p_cx = x_l + ring_r + 1.0 * k;
+        let s_cx = p_cx + ring_r * 2.0 + 14.0 * k;
+        let proc_pct = input.sys.proc_cpu_pct.unwrap_or(0.0);
+        let sys_pct = input.sys.sys_cpu_pct.unwrap_or(0.0);
+        c.draw_ring_gauge(p_cx, ring_cy, ring_r, ring_t, proc_pct / 100.0, O_FG);
+        let proc_txt = input.sys.proc_cpu_pct.map_or_else(|| "--".to_owned(), |v| format!("{v:.0}%"));
+        let (_, pth) = Canvas::measure(Face::Mono, 10.5 * k, 700, &proc_txt);
+        c.text(Face::Mono, p_cx, ring_cy - pth * 0.5, 10.5 * k, 700, O_WHITE, 1.0, Align::Center, strong_shadow, &proc_txt);
+        c.text(Face::Ui, p_cx, ring_cy + ring_r + 2.0 * k, 8.8 * k, 400, O_LABEL, 1.0, Align::Center, strong_shadow, "Process");
+
+        c.draw_ring_gauge(s_cx, ring_cy, ring_r, ring_t, sys_pct / 100.0, theme.accent);
+        let sys_txt = input.sys.sys_cpu_pct.map_or_else(|| "--".to_owned(), |v| format!("{v:.0}%"));
+        let (_, sth) = Canvas::measure(Face::Mono, 10.5 * k, 700, &sys_txt);
+        c.text(Face::Mono, s_cx, ring_cy - sth * 0.5, 10.5 * k, 700, O_WHITE, 1.0, Align::Center, strong_shadow, &sys_txt);
+        c.text(Face::Ui, s_cx, ring_cy + ring_r + 2.0 * k, 8.8 * k, 400, O_LABEL, 1.0, Align::Center, strong_shadow, "System");
+
+        let bars_x = s_cx + ring_r + 12.0 * k;
+        let bars_w = (x_l + left_w - bars_x).max(0.0);
+        if bars_w >= 28.0 * k && !input.sys.per_core_pct.is_empty() {
+            c.draw_core_bars(bars_x, y + 3.0 * k, bars_w, ring_r * 2.0 - 4.0 * k, &input.sys.per_core_pct, theme.accent);
+            c.text(
+                Face::Ui,
+                bars_x + bars_w * 0.5,
+                ring_cy + ring_r + 2.0 * k,
+                8.8 * k,
+                400,
+                O_LABEL,
+                1.0,
+                Align::Center,
+                strong_shadow,
+                &format!("{} threads", input.sys.per_core_pct.len()),
+            );
+        }
+        y += 50.0 * k;
+
+        // Divider + RAM Working Set + Commit GB bar
+        c.fill_rect(x_l, y + 4.0 * k, left_w, 1.0, [225, 226, 237], 0.10);
+        y += 10.0 * k;
+        let ws = input.sys.ram_ws_bytes;
+        let commit = if input.sys.ram_commit_bytes > 0 {
+            input.sys.ram_commit_bytes
         } else {
-            "--".to_owned()
+            input.commit_bytes
         };
-        let hitch_col = if input.stats.hitches > 0 { O_HITCH } else { O_DIM };
-        draw_kv_row(&mut c, x1, y1, c1_w, k, larp_core::i18n::text("perf.hitches"), &hitch_val, hitch_col, strong_shadow);
-    }
-
-    // ==================== COLUMN 2 (312k): SYMMETRIC 2-COL GRID ====================
-    {
-        let mut y2 = content_top;
-        let row_step = 19.0 * k; // 16k + 3k gap
-        let sub_gap = 12.0 * k;
-        let sub_w = (c2_w - sub_gap) * 0.5;
-        let rx2 = x2 + sub_w + sub_gap;
-
-        // Row 1: Max frame | Skip draws
-        let worst_s = fmt_ms(input.stats.worst_ms());
-        draw_kv_row(&mut c, x2, y2, sub_w, k, larp_core::i18n::text("perf.longest"), &worst_s, O_TEXT, strong_shadow);
-        let drop_col = if input.dropped > 0 { O_HITCH } else { O_DIM };
-        draw_kv_row(&mut c, rx2, y2, sub_w, k, larp_core::i18n::text("perf.dropped"), &format!("{}", input.dropped), drop_col, strong_shadow);
-        y2 += row_step;
-
-        // Row 2: ≥30 FPS | ≥60 FPS
-        let p30_s = input.stats.held_30_pct.map_or_else(|| "--".to_owned(), |p| format!("{p:.0}%"));
-        let p60_s = input.stats.held_60_pct.map_or_else(|| "--".to_owned(), |p| format!("{p:.0}%"));
-        let p30_col = if input.stats.held_30_pct.is_some_and(|p| p > 0.0) { O_TEXT } else { O_DIM };
-        let p60_col = if input.stats.held_60_pct.is_some_and(|p| p > 0.0) { O_MS } else { O_DIM };
-        draw_kv_row(&mut c, x2, y2, sub_w, k, larp_core::i18n::text("perf.pace_30"), &p30_s, p30_col, strong_shadow);
-        draw_kv_row(&mut c, rx2, y2, sub_w, k, larp_core::i18n::text("perf.pace_60"), &p60_s, p60_col, strong_shadow);
-        y2 += row_step;
-
-        // Row 3: RAM commit | GPU copy
-        draw_kv_row(
-            &mut c,
-            x2,
-            y2,
-            sub_w,
-            k,
-            larp_core::i18n::text("perf.process_commit"),
-            &commit_label(input.commit_bytes),
-            if input.commit_bytes > 0 { O_WHITE } else { O_DIM },
-            strong_shadow,
+        let total = input.sys.ram_total_bytes;
+        let ram_summary = if total > 0 {
+            format!("WS {} · Cmt {} / {}", size_label(ws), size_label(commit), size_label(total))
+        } else {
+            format!("Cmt {}", commit_label(commit))
+        };
+        c.text(Face::Ui, x_l, y, 10.0 * k, 700, O_MS, 1.0, Align::Left, strong_shadow, "RAM");
+        c.text(Face::Mono, x_l + left_w, y, 9.8 * k, 600, O_TEXT, 1.0, Align::Right, strong_shadow, &ram_summary);
+        y += 16.0 * k;
+        let bar_h = (6.0 * k).max(4.0);
+        let ram_scale = total.max(input.sys.ram_sys_used_bytes).max(commit).max(1) as f64;
+        let ws_f = (ws as f64 / ram_scale) as f32;
+        let sys_extra_f = (input.sys.ram_sys_used_bytes.saturating_sub(ws) as f64 / ram_scale) as f32;
+        c.draw_stacked_bar(
+            x_l,
+            y + 2.0 * k,
+            left_w,
+            bar_h,
+            &[(ws_f, O_FG), (sys_extra_f, [112, 132, 162])],
+            None,
+            None,
         );
-        let copy_s = if opts.vram {
-            input
-                .copied_mb
-                .map_or_else(|| "--".to_owned(), |mb| format!("{mb:.1} MB/f"))
-        } else {
-            "--".to_owned()
-        };
-        let copy_col = if opts.vram && input.copied_mb.is_some_and(|mb| mb > 0.0) { O_TEXT } else { O_DIM };
-        draw_kv_row(&mut c, rx2, y2, sub_w, k, larp_core::i18n::text("perf.copy_per_frame"), &copy_s, copy_col, strong_shadow);
-        y2 += row_step;
-
-        // Row 4: Shaders | Compiling
-        let [made, loaded, making, waiting] = input.pipelines;
-        draw_kv_row(&mut c, x2, y2, sub_w, k, larp_core::i18n::text("perf.pipelines"), &format!("{}", made + loaded), O_WHITE, strong_shadow);
-        let queued = waiting.saturating_sub(making);
-        let comp_s = larp_core::i18n::format("perf.compiling_detail", &[&making, &queued]);
-        let comp_col = if waiting > 0 { super::paint::O_AMBER } else { O_DIM };
-        draw_kv_row(&mut c, rx2, y2, sub_w, k, larp_core::i18n::text("perf.compiling"), &comp_s, comp_col, strong_shadow);
-        y2 += row_step;
-
-        // Row 5: Shared RAM full-width footer beneath 1px rgba(225,226,237,0.08) divider rule
-        if opts.vram {
-            c.fill_rect(x2, y2 + 1.0 * k, c2_w, 1.0, [225, 226, 237], 0.08);
-            y2 += 6.0 * k;
-            if let Some(vram) = &input.vram {
-                let sh_col = if vram.shared_budget > 0 && vram.shared_used > vram.shared_budget {
-                    super::paint::O_AMBER
-                } else {
-                    O_TEXT
-                };
-                draw_kv_row(
-                    &mut c,
-                    x2,
-                    y2,
-                    c2_w,
-                    k,
-                    larp_core::i18n::text("perf.shared"),
-                    &dxgi_ratio_label(vram.shared_used, vram.shared_budget),
-                    sh_col,
-                    strong_shadow,
-                );
-            } else {
-                draw_kv_row(&mut c, x2, y2, c2_w, k, larp_core::i18n::text("perf.shared"), "--", O_DIM, strong_shadow);
-            }
-        }
     }
 
-    // ==================== COLUMN 3 (374k): MEMORY (when panel_vram on & query valid) ====================
-    if has_mem_col
-        && let (Some(vram), Some((rows, stacked, scale, tracked_excess))) = (&input.vram, &pools_data)
+    // ==================== RIGHT COLUMN: VRAM + POOLS + RUNTIME ====================
+    if has_right_col
+        && let (Some(vram), Some((rows, _old_stacked, _old_scale, tracked_excess)), Some((buckets, b_stacked, b_scale))) =
+            (&input.vram, &pools_data, &buckets_data)
     {
-        let x3 = if reflow_mem { x1 } else { x2 + c2_w + col_gap };
-        let mut y3 = if reflow_mem {
-            c.fill_rect(x1, content_top + c1_h.max(c2_h) + 3.5 * k, c3_w, 1.0, [225, 226, 237], 0.10);
-            content_top + c1_h.max(c2_h) + 8.0 * k
-        } else {
-            content_top
-        };
-
+        let mut yr = content_top;
         let pressure = vram_pressure(Some(vram));
         let vram_col = vram_pressure_color(pressure);
 
-        // Line 1 (18k): VRAM + pressure badge + ratio
+        // VRAM header + progress bar
         let vram_lbl = larp_core::i18n::text("perf.local_budget");
-        let (dlw, dlh) = Canvas::measure(Face::Ui, 10.5 * k, 700, vram_lbl);
-        c.text(Face::Ui, x3, y3 + (18.0 * k - dlh) * 0.5, 10.5 * k, 700, O_MS, 1.0, Align::Left, strong_shadow, vram_lbl);
+        let (vlw, _) = Canvas::measure(Face::Ui, 10.0 * k, 700, vram_lbl);
+        c.text(Face::Ui, x_r, yr, 10.0 * k, 700, O_MS, 1.0, Align::Left, strong_shadow, vram_lbl);
         if let Some((badge_text, badge_col)) = vram_pressure_badge(pressure) {
-            draw_inline_badge(&mut c, x3 + dlw + 6.0 * k, y3 + 9.0 * k, k, badge_text, badge_col, strong_shadow);
+            draw_inline_badge(&mut c, x_r + vlw + 6.0 * k, yr + 6.0 * k, k, badge_text, badge_col, strong_shadow);
         }
         let ratio_s = dxgi_ratio_label(vram.used, vram.budget);
-        let (_, dvh) = Canvas::measure(Face::Mono, 11.5 * k, 600, &ratio_s);
-        c.text(Face::Mono, x3 + c3_w, y3 + (18.0 * k - dvh) * 0.5, 11.5 * k, 600, vram_col, 1.0, Align::Right, strong_shadow, &ratio_s);
-        y3 += 18.0 * k;
+        c.text(Face::Mono, x_r + right_w, yr, 11.0 * k, 600, vram_col, 1.0, Align::Right, strong_shadow, &ratio_s);
+        yr += 16.0 * k;
 
-        // Line 2 (16k): Target + optional Tracked +Δ
         let target_s = if vram.target > 0 {
             format!("{} {}", larp_core::i18n::text("perf.target"), size_label(vram.target))
         } else {
             format!("{} --", larp_core::i18n::text("perf.target"))
         };
-        let (_, tlh) = Canvas::measure(Face::Ui, 10.5 * k, 400, &target_s);
-        c.text(Face::Ui, x3, y3 + (16.0 * k - tlh) * 0.5, 10.5 * k, 400, O_LABEL, 1.0, Align::Left, strong_shadow, &target_s);
+        c.text(Face::Ui, x_r, yr, 9.5 * k, 400, O_LABEL, 1.0, Align::Left, strong_shadow, &target_s);
         if *tracked_excess > 0 {
             let ex_s = larp_core::i18n::format("perf.tracked_excess", &[&size_label(*tracked_excess)]);
-            let (_, exh) = Canvas::measure(Face::Mono, 10.5 * k, 600, &ex_s);
-            c.text(Face::Mono, x3 + c3_w, y3 + (16.0 * k - exh) * 0.5, 10.5 * k, 600, O_LABEL, 1.0, Align::Right, strong_shadow, &ex_s);
+            c.text(Face::Mono, x_r + right_w, yr, 9.5 * k, 600, O_LABEL, 1.0, Align::Right, strong_shadow, &ex_s);
         }
-        y3 += 16.0 * k + 4.0 * k;
+        yr += 15.0 * k + 4.0 * k;
 
-        // Stacked bar (6k tall, 4k gap) with 2px white Target tick mark & budget tick mark
-        let stacked_h = (6.0 * k).max(4.0);
-        let target_mark = (vram.target > 0 && vram.target < *scale)
-            .then_some((vram.target as f64 / *scale as f64) as f32);
-        let budget_mark = (vram.budget > 0 && vram.budget < *scale)
-            .then_some((vram.budget as f64 / *scale as f64) as f32);
-        c.draw_stacked_bar(x3, y3, c3_w, stacked_h, stacked, target_mark, budget_mark);
-        y3 += stacked_h + 4.0 * k;
+        let bar_h = (7.0 * k).max(5.0);
+        let scale_bytes = vram.budget.max(vram.used).max(1);
+        let target_mark = (vram.target > 0 && vram.target < scale_bytes)
+            .then_some((vram.target as f64 / scale_bytes as f64) as f32);
+        c.draw_progress_bar(
+            x_r,
+            yr,
+            right_w,
+            bar_h,
+            (vram.used as f64 / scale_bytes as f64) as f32,
+            vram_bar_color(pressure),
+            target_mark,
+            false,
+        );
+        yr += bar_h + 8.0 * k;
 
-        // 3 lines × 2 cells
-        let cell_gap = 8.0 * k;
-        let cell_w = (c3_w - cell_gap) * 0.5;
-        let name_sz = 10.5 * k;
-        let val_sz = 10.5 * k;
+        // 4-bucket stacked VRAM pools bar (`Streamed`, `Textures`, `Buffers/RT`, `Driver & other`)
+        c.text(Face::Ui, x_r, yr, 10.0 * k, 700, O_MS, 1.0, Align::Left, strong_shadow, "VRAM pools");
+        let pool_total_s = format!("{} / {}", size_label(vram.used), size_label(vram.budget));
+        c.text(Face::Mono, x_r + right_w, yr, 9.8 * k, 600, O_LABEL, 1.0, Align::Right, strong_shadow, &pool_total_s);
+        yr += 16.0 * k + 4.0 * k;
+        let b_target_mark = (vram.target > 0 && vram.target < *b_scale)
+            .then_some((vram.target as f64 / *b_scale as f64) as f32);
+        let b_budget_mark = (vram.budget > 0 && vram.budget < *b_scale)
+            .then_some((vram.budget as f64 / *b_scale as f64) as f32);
+        c.draw_stacked_bar(x_r, yr, right_w, bar_h, b_stacked, b_target_mark, b_budget_mark);
+        yr += bar_h + 6.0 * k;
+
+        // Bucket legend (2 cols)
+        let cell_gap = 10.0 * k;
+        let cell_w = (right_w - cell_gap) * 0.5;
         let dot_r = (2.5 * k).max(2.0);
-        let row_h = 15.5 * k;
-
-        for row_pair in rows.chunks(2) {
-            for (col_idx, (name, bytes, col)) in row_pair.iter().enumerate() {
-                let cx = x3 + col_idx as f32 * (cell_w + cell_gap);
-                let val = size_label(*bytes);
-                let (vw, vh) = Canvas::measure(Face::Mono, val_sz, 600, &val);
-                let max_name_w = (cell_w - vw - dot_r * 2.0 - 8.0 * k).max(18.0 * k);
-                let label = fit_text(Face::Ui, name_sz, 400, name, max_name_w);
-                let (_, nh) = Canvas::measure(Face::Ui, name_sz, 400, &label);
-
-                c.fill_circle(cx + dot_r, y3 + row_h * 0.5, dot_r, *col, 0.96);
-                let text_col = if *col == POOL_UNNAMED { O_LABEL } else { O_TEXT };
-                c.text(Face::Ui, cx + dot_r * 2.0 + 4.0 * k, y3 + (row_h - nh) * 0.5, name_sz, 400, text_col, 1.0, Align::Left, strong_shadow, &label);
-                c.text(Face::Mono, cx + cell_w, y3 + (row_h - vh) * 0.5, val_sz, 600, O_WHITE, 1.0, Align::Right, strong_shadow, &val);
+        for pair in buckets.chunks(2) {
+            for (ci, &(name, bytes, col)) in pair.iter().enumerate() {
+                let cx = x_r + ci as f32 * (cell_w + cell_gap);
+                let val = size_label(bytes);
+                let (vw, vh) = Canvas::measure(Face::Mono, 9.8 * k, 600, &val);
+                let max_nw = (cell_w - vw - dot_r * 2.0 - 8.0 * k).max(18.0 * k);
+                let lbl = fit_text(Face::Ui, 9.8 * k, 600, name, max_nw);
+                let (_, nh) = Canvas::measure(Face::Ui, 9.8 * k, 600, &lbl);
+                c.fill_circle(cx + dot_r, yr + 7.2 * k, dot_r, col, 0.96);
+                c.text(Face::Ui, cx + dot_r * 2.0 + 4.0 * k, yr + (14.5 * k - nh) * 0.5, 9.8 * k, 600, O_TEXT, 1.0, Align::Left, strong_shadow, &lbl);
+                c.text(Face::Mono, cx + cell_w, yr + (14.5 * k - vh) * 0.5, 9.8 * k, 600, O_WHITE, 1.0, Align::Right, strong_shadow, &val);
             }
-            y3 += row_h;
+            yr += 14.5 * k;
+        }
+        yr += 4.0 * k;
+
+        // Individual pool details (2 cols, muted)
+        for pair in rows.chunks(2) {
+            for (ci, (name, bytes, col)) in pair.iter().enumerate() {
+                let cx = x_r + ci as f32 * (cell_w + cell_gap);
+                let val = size_label(*bytes);
+                let (vw, vh) = Canvas::measure(Face::Mono, 9.5 * k, 400, &val);
+                let max_nw = (cell_w - vw - dot_r * 2.0 - 8.0 * k).max(18.0 * k);
+                let lbl = fit_text(Face::Ui, 9.5 * k, 400, name, max_nw);
+                let (_, nh) = Canvas::measure(Face::Ui, 9.5 * k, 400, &lbl);
+                c.fill_circle(cx + dot_r, yr + 7.0 * k, dot_r * 0.85, *col, 0.88);
+                c.text(Face::Ui, cx + dot_r * 2.0 + 4.0 * k, yr + (14.0 * k - nh) * 0.5, 9.5 * k, 400, O_LABEL, 1.0, Align::Left, strong_shadow, &lbl);
+                c.text(Face::Mono, cx + cell_w, yr + (14.0 * k - vh) * 0.5, 9.5 * k, 400, O_DIM, 1.0, Align::Right, strong_shadow, &val);
+            }
+            yr += 14.0 * k;
+        }
+
+        // Divider + Runtime telemetry
+        c.fill_rect(x_r, yr + 4.0 * k, right_w, 1.0, [225, 226, 237], 0.10);
+        yr += 10.0 * k;
+        c.text(Face::Ui, x_r, yr, 10.0 * k, 700, O_MS, 1.0, Align::Left, strong_shadow, "Runtime");
+        yr += 15.0 * k;
+
+        let pipes_s = format_pipelines_line(input.pipelines);
+        let pipe_col = if input.pipelines[3] > 0 { super::paint::O_AMBER } else { O_WHITE };
+        yr += draw_kv_row(&mut c, x_r, yr, right_w, k, "Pipelines", &pipes_s, pipe_col, strong_shadow) + 2.0 * k;
+
+        let drop_col = if input.dropped > 0 { O_HITCH } else { O_DIM };
+        yr += draw_kv_row(&mut c, x_r, yr, right_w, k, "Draws skipped", &format!("{}", input.dropped), drop_col, strong_shadow) + 2.0 * k;
+
+        let gpu_s = input.gpu_busy.map_or_else(|| "--".to_owned(), |b| format!("{b:.0}%"));
+        let copy_s = input.copied_mb.map_or_else(|| "--".to_owned(), |mb| format!("{mb:.1} MB/f"));
+        let submit_s = format!("{gpu_s} · {copy_s}");
+        yr += draw_kv_row(&mut c, x_r, yr, right_w, k, "GPU / Copy", &submit_s, O_TEXT, strong_shadow) + 2.0 * k;
+
+        let sh_col = if vram.shared_budget > 0 && vram.shared_used > vram.shared_budget {
+            super::paint::O_AMBER
+        } else {
+            O_TEXT
+        };
+        yr += draw_kv_row(&mut c, x_r, yr, right_w, k, larp_core::i18n::text("perf.shared"), &dxgi_ratio_label(vram.shared_used, vram.shared_budget), sh_col, strong_shadow) + 2.0 * k;
+
+        let win_s = input.stats.window_seconds();
+        let hitch_val = if win_s > 0 { format!("{}/{}s", input.stats.hitches, win_s) } else { "--".to_owned() };
+        let hitch_col = if input.stats.hitches > 0 { O_HITCH } else { O_DIM };
+        yr += draw_kv_row(&mut c, x_r, yr, right_w, k, larp_core::i18n::text("perf.hitches"), &hitch_val, hitch_col, strong_shadow) + 2.0 * k;
+
+        if let Some(fg_s) = fg_dev_output_text(opts, input) {
+            draw_fg_pill(&mut c, x_r, yr + 9.0 * k, 10.5 * k, k, &fg_s, strong_shadow);
         }
     }
 
-    let _ = c3_h;
     c
 }
 
@@ -951,5 +1005,34 @@ mod tests {
         assert!(rows[2].0.contains("(11)"), "got {}", rows[2].0);
         let sum: u64 = rows.iter().map(|r| r.1).sum();
         assert_eq!(sum, named_total);
+    }
+
+    #[test]
+    fn group_vram_buckets_and_pipelines_line_conserve_bytes() {
+        let m = 1u64 << 20;
+        let pools = vec![
+            (Pool::Streamed, 100 * m, [1, 1, 1]),
+            (Pool::Textures, 200 * m, [2, 2, 2]),
+            (Pool::AliasPool, 50 * m, [3, 3, 3]),
+            (Pool::RayTracing, 75 * m, [4, 4, 4]),
+            (Pool::Geometry, 25 * m, [5, 5, 5]),
+        ];
+        let vram = mk_vram(pools, 30 * m, 500 * m, 480 * m, 1000 * m);
+        let (buckets, stacked, scale) = group_vram_buckets(&vram);
+        assert_eq!(scale, 1000 * m);
+        assert_eq!(buckets.len(), 4);
+        assert_eq!(stacked.len(), 4);
+        assert_eq!(buckets[0], ("Streamed", 100 * m, [86, 156, 255]));
+        assert_eq!(buckets[1].0, "Textures");
+        assert_eq!(buckets[1].1, 250 * m);
+        assert_eq!(buckets[2].0, "Buffers/RT");
+        assert_eq!(buckets[2].1, 100 * m);
+        assert_eq!(buckets[3].0, "Driver & other");
+        assert_eq!(buckets[3].1, 50 * m);
+        let sum: u64 = buckets.iter().map(|b| b.1).sum();
+        assert_eq!(sum, vram.used);
+
+        assert_eq!(format_pipelines_line([100, 20, 0, 0]), "0 making · 120 made");
+        assert_eq!(format_pipelines_line([100, 20, 2, 5]), "2 making · 120 made (3 queued)");
     }
 }

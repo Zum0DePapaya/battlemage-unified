@@ -365,6 +365,7 @@ mod tests {
             commit_bytes: 0,
             vram: None,
             pipelines: [0; 4],
+            sys: crate::overlay::perf::SystemMetrics::default(),
         };
         assert_eq!(fg_output_text(on, &input).as_deref(), Some("FG ~120"));
         assert_eq!(fg_dev_output_text(on, &input).as_deref(), Some("FG ~120"));
