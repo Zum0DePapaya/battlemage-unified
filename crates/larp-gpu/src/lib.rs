@@ -30,6 +30,7 @@ mod commit_pressure;
 mod pix;
 mod made;
 mod heaps;
+mod scatter;
 mod sparse;
 pub mod cardmem;
 mod hostmem;

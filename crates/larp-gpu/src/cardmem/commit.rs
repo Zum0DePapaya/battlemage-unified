@@ -99,6 +99,7 @@ fn reclaim_emergency_inner() -> u64 {
     let now_ms = crate::host::now_ms();
     crate::shadow::trim_uploads_aggressive(finished, now_ms);
     crate::heapfeed::trim_uploads_aggressive(finished, now_ms);
+    crate::scatter::trim_uploads_aggressive(finished, now_ms);
     let snap_freed = crate::shadow::trim_snapshots();
     let after_tex = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     before_tex

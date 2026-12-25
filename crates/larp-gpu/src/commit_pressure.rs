@@ -221,6 +221,7 @@ pub(crate) fn note(reading: Reading) {
             let now_ms = crate::host::now_ms();
             crate::shadow::trim_uploads_aggressive(finished, now_ms);
             crate::heapfeed::trim_uploads_aggressive(finished, now_ms);
+            crate::scatter::trim_uploads_aggressive(finished, now_ms);
             let _ = crate::shadow::trim_snapshots();
         }
     }

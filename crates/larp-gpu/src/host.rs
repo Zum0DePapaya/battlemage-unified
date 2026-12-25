@@ -350,6 +350,18 @@ pub(crate) struct Host {
     /// The graphics queue's fence value signalled behind the layer's last
     /// sends ([`Host::sends_signal`]).
     sends_at: std::sync::atomic::AtomicU64,
+    /// A heap scatter went to the graphics queue in the submission being
+    /// prepared ([`Host::small_and_heap_send`], [`Host::sends_signal`]).
+    scatter_sent: std::sync::atomic::AtomicBool,
+    /// The graphics queue's fence value signalled behind the last heap
+    /// scatter ([`Host::sends_signal`], [`Host::copy_behind_scatter`]).
+    last_scatter_fence: std::sync::atomic::AtomicU64,
+    /// The highest `last_scatter_fence` value `copy_queue` has already waited
+    /// for or seen completed ([`Host::copy_behind_scatter`]).
+    scatter_waited_by_copy: std::sync::atomic::AtomicU64,
+    /// The highest `copy_fence` value signalled behind a copy-queue write into
+    /// the fed heap ([`Host::note_heap_copy_sent`], [`Host::graphics_behind_heap_copies`]).
+    last_heap_copy_fence: std::sync::atomic::AtomicU64,
     /// The copy queue: copies from upload memory into buffers in the
     /// card's memory, run beside the host queues ([`Host::copy_send`]); its
     /// fence, signalled behind each send.
@@ -1172,7 +1184,7 @@ fn ordered_copies(items: &[(usize, u64, u64, u32)]) -> bool {
     true
 }
 
-fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec<usize>> {
+pub(crate) fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec<usize>> {
     if n == 0 {
         return Vec::new();
     }
@@ -1867,6 +1879,7 @@ fn sweep() {
     let finished = finished();
     crate::shadow::trim_uploads(finished, now);
     crate::heapfeed::trim_uploads(finished, now);
+    crate::scatter::trim_uploads(finished, now);
     crate::pipeline::trim_second();
     crate::resource::demote_cold_textures();
 }
@@ -3573,8 +3586,9 @@ impl Host {
                 at: q.at,
                 len: q.len,
             }).collect();
+            self.copy_behind_scatter();
             self.copy_send_refs(number, &copies);
-            self.signal_copies();
+            self.note_heap_copy_sent();
             let value = self.copy_sent.load(Ordering::Acquire);
             let mut held = vec![buffer];
             held.extend(queued.into_iter().filter(|q| q.arena.is_none()).map(|q| q.buffer));
@@ -4930,6 +4944,10 @@ fn create() -> windows::core::Result<Host> {
             ordered: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
             sends_made: std::sync::atomic::AtomicBool::new(false),
             sends_at: std::sync::atomic::AtomicU64::new(0),
+            scatter_sent: std::sync::atomic::AtomicBool::new(false),
+            last_scatter_fence: std::sync::atomic::AtomicU64::new(0),
+            scatter_waited_by_copy: std::sync::atomic::AtomicU64::new(0),
+            last_heap_copy_fence: std::sync::atomic::AtomicU64::new(0),
             copy_queue,
             copy_fence,
             copy_sent: std::sync::atomic::AtomicU64::new(0),
@@ -12031,7 +12049,7 @@ impl Host {
         take_up: impl FnOnce() -> U,
         take_heap: impl FnOnce() -> H,
         has_pieces: impl Fn(&P) -> bool,
-        send_non_pieces: impl FnOnce(&U, &H),
+        send_non_pieces: impl FnOnce(&P, &U, &H),
         signal_copies: impl FnOnce(),
         copies_behind_tiles: impl FnOnce(),
         send_pieces: impl FnOnce(&P),
@@ -12040,7 +12058,7 @@ impl Host {
         send_sparse();
         let up = take_up();
         let heap = take_heap();
-        send_non_pieces(&up, &heap);
+        send_non_pieces(&pieces, &up, &heap);
         if has_pieces(&pieces) {
             signal_copies();
             copies_behind_tiles();
@@ -12049,12 +12067,93 @@ impl Host {
         (pieces, up, heap)
     }
 
+    fn graphics_behind_heap_copies(&self) {
+        let value = self.last_heap_copy_fence.load(Ordering::Acquire);
+        if value == 0 {
+            return;
+        }
+        let mut waited = self.copy_waited.lock().unwrap_or_else(|e| e.into_inner());
+        if value <= waited[crate::queues::GRAPHICS] {
+            return;
+        }
+        let progress = fence_progress(&self.copy_fence, "copy queue fence (heap copies)");
+        if matches!(progress, FenceProgress::DeviceRemoved) {
+            return;
+        }
+        waited[crate::queues::GRAPHICS] = value;
+        if progress.can_elide_wait(value) {
+            return;
+        }
+        // SAFETY: our graphics queue and `copy_fence`, at a value already signalled on `copy_queue`.
+        if let Err(e) = unsafe { self.queues[crate::queues::GRAPHICS].Wait(&self.copy_fence, value) } {
+            fail(format_args!("the graphics queue could not be told to wait for heap copies ({e})"));
+        }
+        crate::cardzones::behind(crate::queues::GRAPHICS, crate::cardzones::WAIT_COPY);
+    }
+
+    fn needs_copy_behind_scatter(&self) -> bool {
+        let value = self.last_scatter_fence.load(Ordering::Acquire);
+        value > self.scatter_waited_by_copy.load(Ordering::Relaxed)
+    }
+
+    /// Orders `copy_queue` behind the last `HeapScatter` submitted on
+    /// `queues[GRAPHICS]` before any copy-queue write into the fed heap.
+    pub(crate) fn copy_behind_scatter(&self) {
+        let value = self.last_scatter_fence.load(Ordering::Acquire);
+        if value <= self.scatter_waited_by_copy.load(Ordering::Relaxed) {
+            return;
+        }
+        let progress = fence_progress(&self.fences[crate::queues::GRAPHICS], "graphics fence (heap scatter)");
+        if matches!(progress, FenceProgress::DeviceRemoved) {
+            return;
+        }
+        self.scatter_waited_by_copy.store(value, Ordering::Relaxed);
+        if progress.can_elide_wait(value) {
+            return;
+        }
+        // SAFETY: `copy_queue` and `fences[GRAPHICS]`, at a value already signalled by `sends_signal`.
+        if let Err(e) = unsafe { self.copy_queue.Wait(&self.fences[crate::queues::GRAPHICS], value) } {
+            fail(format_args!("the copy queue could not be told to wait for heap scatter ({e})"));
+        }
+    }
+
+    /// Signals `copy_fence` behind a copy-queue write to the fed heap and
+    /// records it so a future `HeapScatter` orders behind it.
+    pub(crate) fn note_heap_copy_sent(&self) {
+        self.signal_copies();
+        let value = self.copy_sent.load(Ordering::Acquire);
+        self.last_heap_copy_fence.fetch_max(value, Ordering::Release);
+    }
+
+    fn record_scatter_telemetry(queued_len: usize, stats: crate::scatter::ScatterStats) {
+        crate::record_stats::requested(queued_len);
+        let emitted = stats.emitted_calls();
+        let mut local = [0u64; 2 * COPY_CLASSES];
+        local[2 * CopyClass::Heap as usize] = emitted;
+        local[2 * CopyClass::Heap as usize + 1] = stats.bytes;
+        if emitted != 0 {
+            COPY_COUNTS[2 * CopyClass::Heap as usize].fetch_add(emitted, Ordering::Relaxed);
+        }
+        if stats.bytes != 0 {
+            COPY_COUNTS[2 * CopyClass::Heap as usize + 1].fetch_add(stats.bytes, Ordering::Relaxed);
+        }
+        if crate::cardzones::on() {
+            COPY_STREAM_DIAG[0].fetch_add(queued_len as u64, Ordering::Relaxed);
+            if queued_len != 0 {
+                COPY_STREAM_DIAG[1].fetch_add(queued_len as u64, Ordering::Relaxed);
+            }
+            record_copy_stream_emitted(&local);
+        }
+    }
+
     /// Unified path (`LARP_OPT_COPY_BATCH`): drains disjoint `pieces_send`,
     /// `small_send` (non-readback), and `heapfeed` copies with zero per-copy
     /// COM clones and batched retirement, keeping `up + heap` ahead of
-    /// `tiles_fence` so sparse tile mappings never stall disjoint uploads.
-    fn small_and_heap_send(&self, number: u64) {
+    /// `tiles_fence` and routing large Intel `GRAPHICS` heap batches through
+    /// separate-ECL compute `HeapScatter`.
+    fn small_and_heap_send(&self, number: u64, queue: usize) {
         let _zone = larp_tracy::zone!("small_and_heap_send");
+        let mut standalone_entries: Option<(ID3D12Resource, u64)> = None;
         let (pieces, (owned, up), heap) = Self::orchestrate_small_and_heap_send(
             crate::pieces::take,
             || crate::sparse::send(self),
@@ -12076,35 +12175,127 @@ impl Host {
                 }
             },
             |pieces| !pieces.is_empty(),
-            |(_, up), heap| {
-                let non_pieces_len = up.len() + heap.as_ref().map_or(0, |(q, _)| q.len());
-                if non_pieces_len == 0 {
-                    return;
+            |pieces, (_, up), heap| {
+                let mut heap_scattered = false;
+                if let Some((queued, dst_buf)) = heap {
+                    let can_scatter = queue == crate::queues::GRAPHICS
+                        && is_intel()
+                        && enhanced_barriers_supported()
+                        && crate::perf_flags::opt_copy_batch()
+                        && queued.len() >= crate::scatter::MIN_SCATTER_COPIES
+                        && pieces.iter().all(|c| c.to.as_raw() != dst_buf.as_raw())
+                        && up.iter().all(|s| s.copy.buffer.as_raw() != dst_buf.as_raw());
+                    if can_scatter
+                        && let Ok(mut prepared) =
+                            crate::scatter::prepare(&self.device, dst_buf, queued, number)
+                    {
+                        if prepared.plan.steps.is_empty() {
+                            Self::record_scatter_telemetry(
+                                queued.len(),
+                                crate::scatter::ScatterStats::default(),
+                            );
+                            standalone_entries = prepared.take_standalone_entries();
+                            heap_scattered = true;
+                        } else if let Some((lease, list)) = self.small_list() {
+                            self.graphics_behind_heap_copies();
+                            self.graphics_send(crate::queues::SEND_HEAP_SCATTER, |_| false);
+                            crate::cardzones::layer(&list, true, "layer: heap scatter");
+                            let entries_va = prepared.entries_va();
+                            let stats = crate::scatter::record_scatter_list(
+                                &list,
+                                prepared.pipeline,
+                                dst_buf,
+                                entries_va,
+                                &prepared.plan,
+                                &prepared.spans,
+                                &prepared.src_buffers,
+                            );
+                            crate::cardzones::layer_close(&list);
+                            // SAFETY: `list` is open on this thread's direct allocator; all source,
+                            // destination, and entries buffers stay alive until submission `number` finishes.
+                            let sent = unsafe {
+                                crate::submitzones::host(|| -> windows::core::Result<()> {
+                                    list.Close()?;
+                                    self.queues[crate::queues::GRAPHICS]
+                                        .ExecuteCommandLists(&[Some(list.cast()?)]);
+                                    Ok(())
+                                })
+                            };
+                            if let Err(e) = sent {
+                                fail(format_args!("heap scatter list could not be sent ({e})"));
+                            }
+                            keep_small(number, (lease, list), Vec::new());
+                            self.card_sent(crate::queues::GRAPHICS);
+                            self.scatter_sent.store(true, Ordering::Relaxed);
+                            Self::record_scatter_telemetry(queued.len(), stats);
+                            standalone_entries = prepared.take_standalone_entries();
+                            heap_scattered = true;
+                        } else {
+                            standalone_entries = prepared.take_standalone_entries();
+                        }
+                    }
                 }
-                let mut non_pieces: Vec<CopyRef<'_>> = Vec::with_capacity(non_pieces_len);
-                for send in up {
-                    non_pieces.push(CopyRef {
-                        class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
-                        to: &send.copy.buffer,
-                        from: &send.upload,
-                        offset: send.offset,
-                        at: send.dst_offset,
-                        len: send.len,
-                    });
-                }
-                if let Some((queued, buffer)) = heap {
-                    for q in queued {
-                        non_pieces.push(CopyRef {
-                            class: CopyClass::Heap,
-                            to: buffer,
-                            from: &q.buffer,
-                            offset: q.offset,
-                            at: q.at,
-                            len: q.len,
+
+                fn push_up<'a>(out: &mut Vec<CopyRef<'a>>, up: &'a [crate::shadow::OwnedSend]) {
+                    for send in up {
+                        out.push(CopyRef {
+                            class: if send.copy.uploaded() {
+                                CopyClass::Object
+                            } else {
+                                CopyClass::Taken
+                            },
+                            to: &send.copy.buffer,
+                            from: &send.upload,
+                            offset: send.offset,
+                            at: send.dst_offset,
+                            len: send.len,
                         });
                     }
                 }
-                self.copy_send_refs(number, &non_pieces);
+
+                if heap_scattered || heap.is_none() {
+                    if !up.is_empty() {
+                        let mut up_refs = Vec::with_capacity(up.len());
+                        push_up(&mut up_refs, up);
+                        self.copy_send_refs(number, &up_refs);
+                    }
+                } else if let Some((queued, buffer)) = heap {
+                    if !up.is_empty() && self.needs_copy_behind_scatter() {
+                        let mut up_refs = Vec::with_capacity(up.len());
+                        push_up(&mut up_refs, up);
+                        self.copy_send_refs(number, &up_refs);
+                        self.copy_behind_scatter();
+                        let mut heap_refs = Vec::with_capacity(queued.len());
+                        for q in queued {
+                            heap_refs.push(CopyRef {
+                                class: CopyClass::Heap,
+                                to: buffer,
+                                from: &q.buffer,
+                                offset: q.offset,
+                                at: q.at,
+                                len: q.len,
+                            });
+                        }
+                        self.copy_send_refs(number, &heap_refs);
+                        self.note_heap_copy_sent();
+                    } else {
+                        self.copy_behind_scatter();
+                        let mut non_pieces = Vec::with_capacity(up.len() + queued.len());
+                        push_up(&mut non_pieces, up);
+                        for q in queued {
+                            non_pieces.push(CopyRef {
+                                class: CopyClass::Heap,
+                                to: buffer,
+                                from: &q.buffer,
+                                offset: q.offset,
+                                at: q.at,
+                                len: q.len,
+                            });
+                        }
+                        self.copy_send_refs(number, &non_pieces);
+                        self.note_heap_copy_sent();
+                    }
+                }
             },
             || self.signal_copies(),
             || self.copies_behind_tiles(),
@@ -12124,7 +12315,7 @@ impl Host {
                 crate::pieces::sent(pieces);
             },
         );
-        if !pieces.is_empty() || !up.is_empty() || heap.is_some() {
+        if !pieces.is_empty() || !up.is_empty() || heap.is_some() || standalone_entries.is_some() {
             let mut retired_bytes: usize = pieces
                 .iter()
                 .fold(0usize, |acc, c| acc.saturating_add(c.len as usize));
@@ -12138,13 +12329,18 @@ impl Host {
                 }
                 retired_shadows.push(send.copy);
             }
-            if let Some((queued, _buffer)) = heap {
+            if let Some((buf, bytes)) = standalone_entries {
+                retired_bytes = retired_bytes.saturating_add(bytes as usize);
+                retired_up.push(buf);
+            }
+            if let Some((queued, buffer)) = heap {
                 for q in queued {
                     if q.arena.is_none() {
                         retired_bytes = retired_bytes.saturating_add(q.len as usize);
                         retired_up.push(q.buffer);
                     }
                 }
+                retired_up.push(buffer);
             }
             if !pieces.is_empty() || !retired_up.is_empty() || !retired_shadows.is_empty() {
                 retire_release(retired_bytes, (pieces, retired_up, retired_shadows));
@@ -15409,17 +15605,35 @@ impl Host {
         }
     }
 
+    fn sends_signal_decision(
+        scatter_sent: &std::sync::atomic::AtomicBool,
+        sends_made: &std::sync::atomic::AtomicBool,
+        late: bool,
+    ) -> Option<bool> {
+        let scattered = scatter_sent.swap(false, Ordering::Relaxed);
+        if !sends_made.swap(false, Ordering::Relaxed) || !late {
+            return None;
+        }
+        Some(scattered)
+    }
+
     /// After a submission's sends to the graphics queue (if it made any):
     /// the graphics queue's fence is signalled behind them, and the value is
     /// what every compute queue submission from here on goes behind
     /// ([`Host::compute_lists`]), whatever ran on the graphics queue after
     /// it.
     fn sends_signal(&self, submitted: &mut [u64; 2], late: bool) {
-        if !self.sends_made.swap(false, Ordering::Relaxed) || !late {
+        let Some(scattered) = Self::sends_signal_decision(&self.scatter_sent, &self.sends_made, late)
+        else {
             return;
-        }
+        };
         match self.signal(submitted, crate::queues::GRAPHICS) {
-            Ok(value) => self.sends_at.store(value, Ordering::Release),
+            Ok(value) => {
+                self.sends_at.store(value, Ordering::Release);
+                if scattered {
+                    self.last_scatter_fence.store(value, Ordering::Release);
+                }
+            }
             Err(e) => fail(format_args!("the sends to the graphics queue could not be followed by a signal ({e})")),
         }
     }
@@ -15567,30 +15781,58 @@ impl Host {
     /// a tie, then a setup list's, the sends', what both touch). `floor` is
     /// the graphics queue's fence value the title's waits put them behind
     /// ([`Host::title_ordered`]).
-    fn compute_lists(&self, c: &Touch, title: u64, floor: u64, setup: bool) -> Option<(u64, usize)> {
-        use crate::queues::{COMPUTE, GRAPHICS};
+    /// Pure wait planner for [`Host::compute_lists`]: returns
+    /// `(eager_wait, deferred_shared_wait, untold_found)`.
+    /// When `WHY_SHARED` is deferrable (`found == [0; 2]`), preserves any
+    /// `title` / `setup` / `sends_at` requirement in `eager_wait` so `runs[0]`
+    /// on `queues[COMPUTE]` never overtakes `sends_at` (including `HeapScatter`).
+    fn plan_compute_lists_waits(
+        title: u64,
+        setup_signalled: Option<u64>,
+        sends_at: u64,
+        flights: Option<(u64, Option<(u64, [u32; 2])>)>,
+    ) -> (Option<(u64, usize)>, Option<(u64, usize)>, [u32; 2]) {
         let mut need = (title, crate::queues::WHY_TITLE);
-        let mut raise = |value: u64, why: usize| {
+        let raise = |need: &mut (u64, usize), value: u64, why: usize| {
             if value > need.0 {
-                need = (value, why);
+                *need = (value, why);
             }
         };
-        if setup {
-            raise(self.signalled[GRAPHICS].load(Ordering::Acquire), crate::queues::WHY_SETUP);
+        if let Some(signalled) = setup_signalled {
+            raise(&mut need, signalled, crate::queues::WHY_SETUP);
         }
-        raise(self.sends_at.load(Ordering::Acquire), crate::queues::WHY_SEND);
-        let mut found = [0; 2];
-        if let Some((shared, untold)) = self.flights(GRAPHICS, floor, |flights, waited| across(COMPUTE, c, flights, waited, floor)) {
-            raise(shared, crate::queues::WHY_SHARED);
+        raise(&mut need, sends_at, crate::queues::WHY_SEND);
+        let eager = need;
+        let mut found = [0u32; 2];
+        if let Some((shared, untold)) = flights {
+            raise(&mut need, shared, crate::queues::WHY_SHARED);
             if let Some((latest, textures)) = untold {
-                raise(latest, crate::queues::WHY_UNTOLD);
+                raise(&mut need, latest, crate::queues::WHY_UNTOLD);
                 found = textures;
             }
         }
         let (value, why) = need;
         if why == crate::queues::WHY_SHARED && found == [0; 2] && value > 0 {
-            return Some((value, why));
+            let eager_wait = (eager.0 > 0).then_some(eager);
+            return (eager_wait, Some((value, why)), found);
         }
+        (Some((value, why)), None, found)
+    }
+
+    fn compute_lists(&self, c: &Touch, title: u64, floor: u64, setup: bool) -> Option<(u64, usize)> {
+        use crate::queues::{COMPUTE, GRAPHICS};
+        let setup_signalled = setup.then(|| self.signalled[GRAPHICS].load(Ordering::Acquire));
+        let sends_at = self.sends_at.load(Ordering::Acquire);
+        let flights = self.flights(GRAPHICS, floor, |flights, waited| across(COMPUTE, c, flights, waited, floor));
+        let (eager_wait, deferred, found) =
+            Self::plan_compute_lists_waits(title, setup_signalled, sends_at, flights);
+        if let Some(deferred) = deferred {
+            if let Some((eager_val, eager_why)) = eager_wait {
+                self.order(COMPUTE, eager_val, eager_why);
+            }
+            return Some(deferred);
+        }
+        let (value, why) = eager_wait.unwrap_or((0, crate::queues::WHY_TITLE));
         let waited = self.order(COMPUTE, value, why) && why == crate::queues::WHY_UNTOLD;
         if found != [0; 2] {
             crate::queues::untold_textures(COMPUTE, found, waited);
@@ -16456,7 +16698,7 @@ impl Host {
         // (`crate::shadow::owned_sends`): up ahead of everything.
         crate::submitzones::to(crate::submitzones::Place::SmallSend);
         if crate::perf_flags::opt_copy_batch() {
-            self.small_and_heap_send(this_submission);
+            self.small_and_heap_send(this_submission, queue);
         } else {
             if crate::shadow::owned_sends_waiting() {
                 self.small_send(this_submission);
@@ -28513,7 +28755,7 @@ mod small_and_heap_send_order_tests {
                 Some(vec![20u32])
             },
             |p| !p.is_empty(),
-            |up, heap| {
+            |_, up, heap| {
                 assert_eq!(up.len(), 1);
                 assert!(heap.is_some());
                 log.borrow_mut().push("copy_send(up+heap, wait_tiles=none)".to_owned());
@@ -28566,7 +28808,7 @@ mod small_and_heap_send_order_tests {
                 Option::<Vec<u32>>::None
             },
             |p| !p.is_empty(),
-            |_, _| log.borrow_mut().push("copy_send(up+heap)"),
+            |_, _, _| log.borrow_mut().push("copy_send(up+heap)"),
             || log.borrow_mut().push("signal_copies"),
             || log.borrow_mut().push("copies_behind_tiles"),
             |_| log.borrow_mut().push("copy_send(pieces)"),
@@ -28581,5 +28823,71 @@ mod small_and_heap_send_order_tests {
                 "copy_send(up+heap)",
             ]
         );
+    }
+
+    #[test]
+    fn sends_signal_decision_clears_scatter_sent_on_sync_non_late_submit() {
+        let scatter_sent = std::sync::atomic::AtomicBool::new(true);
+        let sends_made = std::sync::atomic::AtomicBool::new(true);
+
+        // Synchronous (!late) submission returns None and MUST clear scatter_sent
+        // so it cannot leak into a subsequent late submission.
+        assert_eq!(Host::sends_signal_decision(&scatter_sent, &sends_made, false), None);
+        assert!(!scatter_sent.load(Ordering::Relaxed));
+        assert!(!sends_made.load(Ordering::Relaxed));
+
+        // Next late submission with non-scatter send sees scattered == false.
+        sends_made.store(true, Ordering::Relaxed);
+        assert_eq!(Host::sends_signal_decision(&scatter_sent, &sends_made, true), Some(false));
+        assert!(!sends_made.load(Ordering::Relaxed));
+
+        // Late submission with scatter_sent == true reports Some(true) and clears both.
+        scatter_sent.store(true, Ordering::Relaxed);
+        sends_made.store(true, Ordering::Relaxed);
+        assert_eq!(Host::sends_signal_decision(&scatter_sent, &sends_made, true), Some(true));
+        assert!(!scatter_sent.load(Ordering::Relaxed));
+        assert!(!sends_made.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn compute_lists_emits_eager_sends_at_wait_when_shared_exceeds_sends_at() {
+        // Pre-existing bug case: shared (20) > sends_at (12) and found == [0; 2].
+        // Deferred WHY_SHARED must NOT skip an eager wait on sends_at (12).
+        let (eager, deferred, found) =
+            Host::plan_compute_lists_waits(5, None, 12, Some((20, None)));
+        assert_eq!(eager, Some((12, crate::queues::WHY_SEND)));
+        assert_eq!(deferred, Some((20, crate::queues::WHY_SHARED)));
+        assert_eq!(found, [0, 0]);
+
+        // If title (15) > sends_at (12) and shared (20) > 15, eager preserves WHY_TITLE.
+        let (eager, deferred, _) =
+            Host::plan_compute_lists_waits(15, None, 12, Some((20, None)));
+        assert_eq!(eager, Some((15, crate::queues::WHY_TITLE)));
+        assert_eq!(deferred, Some((20, crate::queues::WHY_SHARED)));
+
+        // If setup (18) > sends_at (12) and shared (20) > 18, eager preserves WHY_SETUP.
+        let (eager, deferred, _) =
+            Host::plan_compute_lists_waits(5, Some(18), 12, Some((20, None)));
+        assert_eq!(eager, Some((18, crate::queues::WHY_SETUP)));
+        assert_eq!(deferred, Some((20, crate::queues::WHY_SHARED)));
+
+        // When no eager requirement exists (all 0), only deferred shared wait is returned.
+        let (eager, deferred, _) =
+            Host::plan_compute_lists_waits(0, None, 0, Some((20, None)));
+        assert_eq!(eager, None);
+        assert_eq!(deferred, Some((20, crate::queues::WHY_SHARED)));
+
+        // When sends_at >= shared, wait is eager (not deferred).
+        let (eager, deferred, _) =
+            Host::plan_compute_lists_waits(0, None, 25, Some((20, None)));
+        assert_eq!(eager, Some((25, crate::queues::WHY_SEND)));
+        assert_eq!(deferred, None);
+
+        // When untold textures are present, never deferred.
+        let (eager, deferred, found) =
+            Host::plan_compute_lists_waits(0, None, 12, Some((20, Some((30, [1, 2])))));
+        assert_eq!(eager, Some((30, crate::queues::WHY_UNTOLD)));
+        assert_eq!(deferred, None);
+        assert_eq!(found, [1, 2]);
     }
 }

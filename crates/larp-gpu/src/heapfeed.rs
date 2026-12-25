@@ -1891,7 +1891,9 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
             len: q.len,
         })
         .collect();
+    host.copy_behind_scatter();
     host.copy_send_refs(number, &copies);
+    host.note_heap_copy_sent();
     // A buffer of its own is kept until this submission has finished (its
     // queue ran behind the copy); an arena's piece by its arena.
     for q in queued {

@@ -161,6 +161,8 @@ pub(crate) struct Staging {
     name: &'static str,
     /// Told of every upload buffer made: whether an arena, and its bytes.
     made: fn(bool, u64),
+    /// Optional `[normal, small_card]` `(arena_len, piece_most)` override.
+    sizes_override: Option<[(u64, u64); 2]>,
 }
 
 // SAFETY: the arenas' mappings are written only by the holder of the
@@ -172,7 +174,30 @@ impl Staging {
     /// No arenas yet. `name`: what its arenas are called on the host;
     /// `made`: told of each upload buffer made (whether an arena, bytes).
     pub(crate) const fn new(name: &'static str, made: fn(bool, u64)) -> Staging {
-        Staging { arenas: Vec::new(), current: None, name, made }
+        Staging { arenas: Vec::new(), current: None, name, made, sizes_override: None }
+    }
+
+    /// No arenas yet, with custom `(arena_len, piece_most)` sizes for normal
+    /// and small-card adapters.
+    pub(crate) const fn new_sized(
+        name: &'static str,
+        made: fn(bool, u64),
+        normal: (u64, u64),
+        small: (u64, u64),
+    ) -> Staging {
+        Staging {
+            arenas: Vec::new(),
+            current: None,
+            name,
+            made,
+            sizes_override: Some([normal, small]),
+        }
+    }
+
+    fn sizes(&self) -> (u64, u64) {
+        let small = crate::cardmem::small_card();
+        self.sizes_override
+            .map_or_else(|| arena_sizes(small), |s| s[usize::from(small)])
     }
 
     /// Upload memory for `len` bytes: from an arena, or a buffer of its own
@@ -180,9 +205,9 @@ impl Staging {
     /// memory not yet made, what is wanted, which the caller makes with its
     /// lock let go and cuts from with [`Staging::cut_with`].
     pub(crate) fn cut(&mut self, len: u64) -> Result<Piece, Want> {
+        let (arena_len, piece_most) = self.sizes();
         let (name, made) = (self.name, self.made);
-        let want = |own| Want { len, own, name, made };
-        let (_, piece_most) = arena_sizes(crate::cardmem::small_card());
+        let want = |own| Want { len, arena_len, own, name, made };
         if len > piece_most {
             return Err(want(true));
         }
@@ -217,7 +242,7 @@ impl Staging {
             }
             return Ok(Piece { buffer: made.buffer, offset: 0, data: made.data, arena: None });
         }
-        let (_, piece_most) = arena_sizes(crate::cardmem::small_card());
+        let (_, piece_most) = self.sizes();
         if len > piece_most {
             return Err(made);
         }
@@ -310,6 +335,7 @@ impl Staging {
 /// its own of `len` bytes.
 pub(crate) struct Want {
     len: u64,
+    arena_len: u64,
     own: bool,
     name: &'static str,
     made: fn(bool, u64),
@@ -352,8 +378,7 @@ impl Want {
     /// call may wait). `None` if the host made no upload buffer.
     pub(crate) fn make(self) -> Option<Made> {
         let host = host()?;
-        let (arena_len, _) = arena_sizes(crate::cardmem::small_card());
-        let bytes = if self.own { self.len } else { arena_len };
+        let bytes = if self.own { self.len } else { self.arena_len };
         let (buffer, data) = allocate_staging(
             crate::host::on_wine(),
             || crate::cardmem::may_place(bytes),
@@ -534,10 +559,31 @@ mod tests {
     }
 
     #[test]
+    fn staging_new_sized_uses_custom_arena_and_piece_limits() {
+        let normal = (2 << 20, 512 << 10);
+        let small = (1 << 20, 256 << 10);
+        let mut staging = Staging::new_sized("custom scatter", |_, _| {}, normal, small);
+        let (expected_arena, expected_piece) = staging.sizes();
+        assert!(expected_arena == normal.0 || expected_arena == small.0);
+        assert!(expected_piece == normal.1 || expected_piece == small.1);
+
+        // Within piece limit -> requests an arena of `expected_arena`.
+        let want_arena = staging.cut(expected_piece).err().expect("no arena yet");
+        assert!(!want_arena.own);
+        assert_eq!(want_arena.arena_len, expected_arena);
+        assert_eq!(want_arena.len, expected_piece);
+
+        // Above piece limit -> requests a standalone buffer (`own == true`).
+        let want_own = staging.cut(expected_piece + 16).err().expect("standalone buffer");
+        assert!(want_own.own);
+        assert_eq!(want_own.len, expected_piece + 16);
+    }
+
+    #[test]
     #[ignore = "requires D3D12 upload buffers"]
     fn trimming_a_spare_preserves_the_indices_of_queued_uploads() {
         let mut staging = Staging::new("test upload", |_, _| {});
-        let make = || Want { len: ARENA_PIECE_MOST, own: false, name: "test upload", made: |_, _| {} }.make().unwrap();
+        let make = || Want { len: ARENA_PIECE_MOST, arena_len: ARENA, own: false, name: "test upload", made: |_, _| {} }.make().unwrap();
         let first = staging.cut_with(ARENA_PIECE_MOST, make()).ok().unwrap();
         for _ in 1..ARENA / ARENA_PIECE_MOST {
             let piece = staging.cut(ARENA_PIECE_MOST).ok().unwrap();
