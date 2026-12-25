@@ -98,6 +98,9 @@ pub(crate) struct Lowered {
     /// (constant row, the value added to it if any; see `bitcode::Module::cbuffer_rows`).
     #[cfg(test)]
     pub(super) user_rows: Vec<(i64, Option<V>)>,
+    /// For tests: whether the lowered IR carries the guarded `wave_base` prologue.
+    #[cfg(test)]
+    pub(super) wave_base_guarded: bool,
     /// Bit n: immediate sampler n is used for comparisons.
     pub cmp_samplers: u64,
     pub root_cbvs: Vec<u8>,
@@ -825,8 +828,9 @@ struct Lower<'a> {
     /// The first exchange dword of this thread's console wave ([`Self::exchange_pair`]).
     pair: Option<V>,
     /// A console wave64 program in host waves of 32: the LDS dword counting the console threads
-    /// handed to host waves (`wave_base`), and the base made in the entry block.
+    /// handed to host waves (`wave_base`), the reserved entry prologue block, and the base value.
     halves: Option<u32>,
+    wave_base_prologue: Option<usize>,
     wave_base: Option<V>,
     /// Vertex and mesh outputs holding 16-bit values: row, whether two per
     /// dword, and the row packed after it.
@@ -2148,11 +2152,16 @@ const MEETING_MODE: u32 = 1 | 8;
 /// all-lane block's branch skips to the block the region ends in (`if (lane < 16) { ... }`):
 /// the lanes in it run the same instructions in the same order, and the other half goes
 /// straight from the meeting before the region to the meeting after it.
+/// `thread`: the thread's number in a one-dimensional thread group ([`group_thread`]). A region
+/// whose every block is guarded by one single common `thread == 0` equality predicate
+/// (`v_cmp_eq_u32` of `v0` with `0`) may then read and write, whatever its shape: only thread 0
+/// runs the entire region in its own order, and no other thread can enter any block of it.
 fn lds_meetings(
     p: &crate::ir::Program,
     st: &Structured,
     all: &[bool],
     lane: Option<Value>,
+    thread: Option<Value>,
 ) -> Option<Vec<Meetings>> {
     let n = st.exits.len();
     let succ = |b: usize| -> Vec<usize> {
@@ -2200,6 +2209,7 @@ fn lds_meetings(
         }
     }
     let halves = lane.map(|v| half_atoms(p, v));
+    let single = thread.map(|v| thread_atoms(p, v)).unwrap_or_default();
     let mut memo: HashMap<(Bool, Atom), bool> = HashMap::new();
     for r in (0..n).filter(|&r| reads[r] && writes[r]) {
         // the region's one block, between a branch of an all-lane block and that branch's
@@ -2218,7 +2228,15 @@ fn lds_meetings(
             }
             _ => false,
         };
-        if !one_half {
+        // Require ONE single common `thread == 0` predicate across every block of the region so
+        // different blocks cannot select distinct singleton threads.
+        let one_thread = !blocks.is_empty()
+            && single.iter().any(|&a| {
+                blocks
+                    .iter()
+                    .all(|&b| holds_only_with(st, st.reach[b], a, &mut memo))
+            });
+        if !one_half && !one_thread {
             return None;
         }
     }
@@ -2517,6 +2535,54 @@ fn half_lane(p: &Program, native: &crate::native::NativeProgram) -> Option<Value
     p.inputs.iter().find(|i| i.0 == Reg::V(0)).map(|i| i.1)
 }
 
+/// The thread's number in a compute program's thread group of one dimension (N x 1 x 1: the
+/// thread id's x on entry, `v0`), where `by_hash` asks for it (`by_hash::ONE_THREAD_LDS`).
+fn group_thread(p: &Program, native: &crate::native::NativeProgram) -> Option<Value> {
+    let StageIo::Cs(cs) = &native.io else { return None };
+    if !super::by_hash::current_lowering().one_thread || cs.threads[1] != 1 || cs.threads[2] != 1 {
+        return None;
+    }
+    p.inputs.iter().find(|i| i.0 == Reg::V(0)).map(|i| i.1)
+}
+
+/// The compares of the thread number `thread` with constant `0` for equality (`v_cmp_eq`,
+/// `v_cmpx_eq`), which only thread 0 of the group passes, as the atoms of their results.
+fn thread_atoms(p: &Program, thread: Value) -> Vec<Atom> {
+    let mut atoms = Vec::new();
+    for inst in p.blocks.iter().flat_map(|b| &b.insts) {
+        let Fields::Valu(v) = &inst.fields else { continue };
+        if !matches!(
+            inst.name(),
+            "v_cmp_eq_u32" | "v_cmp_eq_i32" | "v_cmpx_eq_u32" | "v_cmpx_eq_i32"
+        ) {
+            continue;
+        }
+        if v.dpp.is_some() || v.sdwa.is_some() {
+            continue;
+        }
+        let is_zero = |o: &Operand| match *o {
+            Operand::Const(c) => crate::resource::inline(c) == Some(0),
+            Operand::Literal(0) => true,
+            _ => false,
+        };
+        let is_thread =
+            |o: &Operand| matches!(*o, Operand::Vector { reg, .. } if inst.read(Reg::V(reg)) == Some(thread));
+        let ok = match &v.src[..] {
+            [a, b] => (is_zero(a) && is_thread(b)) || (is_thread(a) && is_zero(b)),
+            _ => false,
+        };
+        if ok {
+            atoms.extend(
+                inst.writes
+                    .iter()
+                    .filter(|w| matches!(w.0, Reg::S(_)))
+                    .map(|w| Atom::Lane(w.1)),
+            );
+        }
+    }
+    atoms
+}
+
 /// The compares of the lane number `lane` (0..63) with a constant that only lanes of the lower
 /// half of the console wave pass (0..31), and those only lanes of the upper half pass, as the
 /// atoms of their results.
@@ -2739,6 +2805,49 @@ pub(super) fn xe_hpg_unpin_gate_for(
         && stage == HwStage::Cs
         && !wave64
         && !lane_pairs
+}
+
+/// Minimum guest VGPR count (`eff_vgprs >= 64`) for guarded Xe2 (`!xe_hpg`) compute
+/// unpinning (`wave_size = None`), keeping low-VGPR shaders pinned to Wave32 while letting
+/// IGC choose SIMD16 when 2-GRF/VGPR pressure exceeds Normal 128-GRF mode.
+pub(super) const XE2_UNPIN_MIN_VGPRS: u16 = 64;
+
+/// Hard outer gate for guarded Xe2 (`!xe_hpg`, `!wine`) high-VGPR compute unpinning
+/// (`wave_size = None`, never forced `[WaveSize(16)]`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn xe2_high_vgpr_unpin_gate_for(
+    intel_windows: bool,
+    xe_hpg: bool,
+    min_wave: u32,
+    host_wave32: bool,
+    stage: HwStage,
+    wave64: bool,
+    lane_pairs: bool,
+    eff_vgprs: u16,
+) -> bool {
+    intel_windows
+        && !xe_hpg
+        && (1..=16).contains(&min_wave)
+        && host_wave32
+        && stage == HwStage::Cs
+        && !wave64
+        && !lane_pairs
+        && eff_vgprs >= XE2_UNPIN_MIN_VGPRS
+}
+
+/// Cache-key Tag 12 predicate mirroring [`xe2_high_vgpr_unpin_gate_for`] so edits to
+/// `emit/alike.rs` invalidate matching high-VGPR Xe2 Wave32 compute shaders.
+pub(super) fn xe2_high_vgpr_unpin_program_gate(
+    program: Option<&NativeProgram>,
+    host_wave32: bool,
+) -> bool {
+    host_intel_windows()
+        && !host_intel_xe_hpg()
+        && (1..=16).contains(&host_min_wave())
+        && host_wave32
+        && program.is_none_or(|p| {
+            p.stage == HwStage::Cs && !p.wave64 && p.vgprs >= XE2_UNPIN_MIN_VGPRS
+        })
 }
 
 /// Cache-key Tag 12 predicate mirroring [`xe_hpg_unpin_gate_for`] so edits to
@@ -2994,9 +3103,9 @@ fn table_forms(intel: bool, wine: bool, mode: Option<&str>) -> u32 {
         return 0;
     }
     match mode.map(str::trim) {
-        Some("0") => 0,
         Some("1") => INTEL_HOST_TABLE_HOIST,
-        _ => INTEL_HOST_TABLE_HOIST | INTEL_HOST_TABLE_LCA,
+        Some("2") => INTEL_HOST_TABLE_HOIST | INTEL_HOST_TABLE_LCA,
+        _ => 0,
     }
 }
 
@@ -3006,11 +3115,14 @@ fn table_forms_are_native_intel_only() {
         assert_eq!(table_forms(false, false, mode), 0);
         assert_eq!(table_forms(true, true, mode), 0);
     }
+    assert_eq!(table_forms(true, false, None), 0);
     assert_eq!(table_forms(true, false, Some("0")), 0);
     if cfg!(windows) {
         assert_eq!(table_forms(true, false, Some("1")), INTEL_HOST_TABLE_HOIST);
-        assert_eq!(table_forms(true, false, None), INTEL_HOST_TABLE_HOIST | INTEL_HOST_TABLE_LCA);
-        assert_eq!(table_forms(true, false, Some("2")), table_forms(true, false, None));
+        assert_eq!(
+            table_forms(true, false, Some("2")),
+            INTEL_HOST_TABLE_HOIST | INTEL_HOST_TABLE_LCA
+        );
     }
 }
 
@@ -4170,11 +4282,12 @@ impl<'a> Lower<'a> {
                             .collect();
                         if split && !own_barriers && !within(&once) {
                             let lane = half_lane(p, x.native);
-                            if let Some(meet) = lds_meetings(p, x.st, &once, lane) {
+                            let thread = group_thread(p, x.native);
+                            if let Some(meet) = lds_meetings(p, x.st, &once, lane, thread) {
                                 lds_meet = Some((once, meet));
                                 lds_ok = true;
                             } else if !lds_ok
-                                && let Some(meet) = lds_meetings(p, x.st, &all, lane)
+                                && let Some(meet) = lds_meetings(p, x.st, &all, lane, thread)
                             {
                                 lds_meet = Some((all.clone(), meet));
                                 lds_ok = true;
@@ -4451,6 +4564,7 @@ impl<'a> Lower<'a> {
             clane: None,
             pair: None,
             halves,
+            wave_base_prologue: None,
             wave_base: None,
             flat: None,
             tri: None,
@@ -5587,24 +5701,39 @@ impl<'a> Lower<'a> {
         false
     }
 
-    /// Restricted Xe-HPG (`0x56xx` & `min_wave == 8`) compute unpin (`wave_size = None`):
+    /// Restricted Xe-HPG (`0x56xx` & `min_wave == 8`) and guarded Xe2 (`!xe_hpg`,
+    /// `eff_vgprs >= 64`) compute unpin (`wave_size = None`, never forced `[WaveSize(16)]`):
     /// preserves pins for split exchanges, WaveWide, mask data, cross-quad reads,
     /// wave-dependent reductions, LDS lockstep, fixed scratch, and derivatives without
     /// proven 1D quad layout. Verified again on the final optimized DXIL in
     /// [`Shader::finish_checked`] with fail-closed fallback via [`Stop::ConsoleWave`].
     fn try_xe_hpg_unpin(&mut self, order: &[usize]) -> bool {
         use super::wave::Shape;
-        if self.retry_console
-            || !xe_hpg_unpin_gate_for(
-                host_intel_windows(),
-                host_intel_xe_hpg(),
-                host_min_wave(),
-                host_uses_wave32(),
-                self.x.native.stage,
-                self.x.native.wave64,
-                LANE_PAIRS.get(),
-            )
-        {
+        let intel_win = host_intel_windows();
+        let xe_hpg = host_intel_xe_hpg();
+        let min_wave = host_min_wave();
+        let wave32 = host_uses_wave32();
+        let lane_pairs = LANE_PAIRS.get();
+        let xe_hpg_ok = xe_hpg_unpin_gate_for(
+            intel_win,
+            xe_hpg,
+            min_wave,
+            wave32,
+            self.x.native.stage,
+            self.x.native.wave64,
+            lane_pairs,
+        );
+        let xe2_ok = xe2_high_vgpr_unpin_gate_for(
+            intel_win,
+            xe_hpg,
+            min_wave,
+            wave32,
+            self.x.native.stage,
+            self.x.native.wave64,
+            lane_pairs,
+            self.x.native.vgprs,
+        );
+        if self.retry_console || !(xe_hpg_ok || xe2_ok) {
             return false;
         }
         if self.s.wave_size != Some(32)
@@ -5773,6 +5902,11 @@ impl<'a> Lower<'a> {
         for (n, &b) in order.iter().enumerate() {
             self.rpo[b] = n;
         }
+        if self.halves.is_some() {
+            let prologue = self.s.entry;
+            self.s.entry = self.s.m.new_block();
+            self.wave_base_prologue = Some(prologue);
+        }
         for (n, &b) in order.iter().enumerate() {
             self.block[b] = Some(if n == 0 {
                 self.s.entry
@@ -5907,6 +6041,11 @@ impl<'a> Lower<'a> {
             self.tail[b] = Some(self.cur);
             self.exit(b)?;
         }
+        if let Some(prologue) = self.wave_base_prologue
+            && self.s.m.term(prologue).is_none()
+        {
+            self.s.m.terminate(prologue, Term::Br(self.s.entry));
+        }
         if self.split_join_needed.get() {
             return Err(unsupported(0, LANE_MASK));
         }
@@ -5973,7 +6112,21 @@ impl<'a> Lower<'a> {
             }
             None
         } else {
-            if intel_forms() & INTEL_WAVE16_AGNOSTIC != 0 && self.wave16_agnostic() {
+            let xe2_high_vgpr = xe2_high_vgpr_unpin_gate_for(
+                host_intel_windows(),
+                host_intel_xe_hpg(),
+                host_min_wave(),
+                host_uses_wave32(),
+                self.x.native.stage,
+                self.x.native.wave64,
+                LANE_PAIRS.get(),
+                self.x.native.vgprs,
+            );
+            if !self.xe_hpg_unpinned
+                && !xe2_high_vgpr
+                && intel_forms() & INTEL_WAVE16_AGNOSTIC != 0
+                && self.wave16_agnostic()
+            {
                 self.s.wave_size = Some(16);
             }
             None
@@ -6004,6 +6157,8 @@ impl<'a> Lower<'a> {
             .collect();
         #[cfg(test)]
         let user_rows = self.user_data.map_or_else(Vec::new, |h| self.s.m.cbuffer_rows(h));
+        #[cfg(test)]
+        let wave_base_guarded = self.s.m.has_guarded_wave_base_prologue();
         let dxil = {
             let _zone = larp_tracy::zone!("shader: write DXIL");
             self.s.finish_checked(wide_votes, xe_hpg_check)
@@ -6014,6 +6169,8 @@ impl<'a> Lower<'a> {
             typed_buffer_accesses,
             #[cfg(test)]
             user_rows,
+            #[cfg(test)]
+            wave_base_guarded,
             wave_size,
             cmp_samplers,
             root_cbvs,
@@ -7956,28 +8113,47 @@ impl<'a> Lower<'a> {
 
     /// A console wave64 program in host waves of 32: the first console thread of this host wave
     /// (0, 32, 64, ...). A GPU need not give a host wave consecutive thread indices (NVIDIA's
-    /// 8 x 8 groups), so each wave takes the next 32 from an LDS counter instead: every thread
-    /// zeroes it, the group meets, each wave's first lane adds 32 and the wave takes what it
-    /// found. Branch-free, in the entry block, which every thread runs.
+    /// 8 x 8 groups), so each wave takes the next 32 from an LDS counter instead: flattened
+    /// thread 0 alone initializes it to 0, the group synchronizes unconditionally, then each
+    /// participating wave reserves 32 once via `WaveIsFirstLane()` and broadcasts with
+    /// `WaveReadLaneFirst(old)`.
     fn wave_base(&mut self) -> Option<V> {
         let slot = self.halves?;
         if let Some(v) = self.wave_base {
             return Some(v);
         }
-        let (e, i32t) = (self.s.entry, self.s.t.i32);
+        let prologue = self.wave_base_prologue.expect("reserved in `Lower::run`");
+        let (i1t, i32t, void) = (self.s.t.i1, self.s.t.i32, self.s.t.void);
         let lds = self.s.lds();
         let k = self.s.m.i32(slot);
-        let ptr = self.s.m.element(e, lds, k);
+        let ptr = self.s.m.element(prologue, lds, k);
         let zero = self.s.m.i32(0);
-        self.s.m.store(e, ptr, zero);
-        self.group_sync(e);
-        let lane = self.s.op(e, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
-        let first = self.s.m.cmp(e, pred::EQ, lane, zero);
+        let flat = self.s.op(prologue, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
+        let is_zero = self.s.m.cmp(prologue, pred::EQ, flat, zero);
+        let init_blk = self.s.m.new_block();
+        let sync_blk = self.s.m.new_block();
+        let atomic_blk = self.s.m.new_block();
+        let merge_blk = self.s.m.new_block();
+        self.s.m.terminate(prologue, Term::CondBr(is_zero, init_blk, sync_blk));
+
+        self.s.m.store(init_blk, ptr, zero);
+        self.s.m.terminate(init_blk, Term::Br(sync_blk));
+
+        self.meets.push(0);
+        let mode = self.s.m.i32(MEETING_MODE);
+        self.s.op(sync_blk, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+        let first = self.s.op(sync_blk, "waveIsFirstLane", Attr::NoUnwind, i1t, 110, &[]);
+        self.s.m.terminate(sync_blk, Term::CondBr(first, atomic_blk, merge_blk));
+
         let k32 = self.s.m.i32(32);
-        let add = self.s.m.select(e, first, k32, zero);
-        let ptr = self.s.m.element(e, lds, k);
-        let old = self.s.m.atomic(e, Rmw::Add, ptr, add);
-        let base = self.s.op(e, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[old]);
+        let old = self.s.m.atomic(atomic_blk, Rmw::Add, ptr, k32);
+        self.s.m.terminate(atomic_blk, Term::Br(merge_blk));
+
+        let old_phi = self.s.m.phi(merge_blk, i32t);
+        self.s.m.set_phi(old_phi, vec![(old, atomic_blk), (zero, sync_blk)]);
+        let base = self.s.op(merge_blk, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[old_phi]);
+        self.s.m.terminate(merge_blk, Term::Br(self.s.entry));
+
         self.s.flags |= flags::WAVE_OPS;
         self.wave_base = Some(base);
         Some(base)
@@ -22813,5 +22989,275 @@ mod w3a_lower_tests {
         assert_eq!(array_kind("image_sample_lz", 0x1600), 9);
         assert_eq!(array_kind("image_sample_lz", 0x1608), 7);
         assert_eq!(array_kind("image_load", 0x1600), 7);
+    }
+
+    #[test]
+    fn one_thread_lds_requires_single_common_thread_zero_predicate() {
+        // Build a minimal 64-lane compute IR with two connected non-all-lane blocks in one
+        // read+write LDS region and check `lds_meetings`:
+        // 1. Unified `v0 == 0` predicate across both blocks -> ACCEPTED (`Some`).
+        // 2. Distinct singleton predicates (`v0 == 0` vs `v0 == 1`) -> REJECTED (`None`).
+        // 3. Unified `v0 == 1` predicate (non-zero thread) -> REJECTED (`None`).
+        let run_case = |first_const: u32, second_const: Option<u32>| -> bool {
+            // Inline constants: 128 = 0, 129 = 1.
+            let c0 = 128u32 + first_const;
+            let words = if let Some(c1_val) = second_const {
+                // Two connected blocks in one region guarded by distinct predicates c0 vs c1.
+                let c1 = 128u32 + c1_val;
+                vec![
+                    0x7C00_0000u32 | (0xC2 << 17) | (0 << 9) | c0, // 0: v_cmp_eq_u32 vcc, c0, v0
+                    0xBE82_046Au32,                                // 1: s_mov_b64 s[2:3], vcc
+                    0x7C00_0000u32 | (0xC2 << 17) | (0 << 9) | c1, // 2: v_cmp_eq_u32 vcc, c1, v0
+                    0xBE84_046Au32,                                // 3: s_mov_b64 s[4:5], vcc
+                    0xBE86_047Eu32,                                // 4: s_mov_b64 s[6:7], exec
+                    0x8888_0402u32,                                // 5: s_or_b64 s[8:9], s[2:3], s[4:5]
+                    0x87FE_0806u32,                                // 6: s_and_b64 exec, s[6:7], s[8:9]
+                    0xBF88_0008u32,                                // 7: s_cbranch_execz +8 -> 16
+                    0x87FE_0206u32,                                // 8: s_and_b64 exec, s[6:7], s[2:3]
+                    0xBF88_0002u32,                                // 9: s_cbranch_execz +2 -> 12
+                    0xD834_0000u32,                                // 10-11: ds_write_b32 v1, v0
+                    0x0000_0001u32,
+                    0x87FE_0406u32,                                // 12: s_and_b64 exec, s[6:7], s[4:5]
+                    0xBF88_0002u32,                                // 13: s_cbranch_execz +2 -> 16
+                    0xD8D8_0000u32,                                // 14-15: ds_read_b32 v0, v1
+                    0x0000_0001u32,
+                    0xBEFE_0406u32,                                // 16: s_mov_b64 exec, s[6:7]
+                    0xBF81_0000u32,                                // 17: s_endpgm
+                ]
+            } else {
+                // Two connected blocks in one region both guarded by the single predicate c0.
+                vec![
+                    0x7C00_0000u32 | (0xC2 << 17) | (0 << 9) | c0, // 0: v_cmp_eq_u32 vcc, c0, v0
+                    0xBE82_046Au32,                                // 1: s_mov_b64 s[2:3], vcc
+                    0xBE86_047Eu32,                                // 2: s_mov_b64 s[6:7], exec
+                    0x87FE_0206u32,                                // 3: s_and_b64 exec, s[6:7], s[2:3]
+                    0xBF88_0005u32,                                // 4: s_cbranch_execz +5 -> 10
+                    0xD834_0000u32,                                // 5-6: ds_write_b32 v1, v0
+                    0x0000_0001u32,
+                    0xBF82_0000u32,                                // 7: s_branch +0 -> 8 (splits into 2nd block)
+                    0xD8D8_0000u32,                                // 8-9: ds_read_b32 v0, v1
+                    0x0000_0001u32,
+                    0xBEFE_0406u32,                                // 10: s_mov_b64 exec, s[6:7]
+                    0xBF81_0000u32,                                // 11: s_endpgm
+                ]
+            };
+
+            let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let p = crate::ir::build_on(&code, true, 4, true).expect("ir");
+            let st = crate::structure::structure(&p).expect("st");
+            let all: Vec<bool> = st.reach.iter().map(|&r| r == Bool::TRUE).collect();
+            let thread = p.inputs.iter().find(|i| i.0 == Reg::V(0)).map(|i| i.1);
+            assert!(thread.is_some(), "v0 thread input missing");
+            lds_meetings(&p, &st, &all, None, thread).is_some()
+        };
+
+        // Unified `thread == 0` across the entire read+write region -> ACCEPTED.
+        assert!(
+            run_case(0, None),
+            "unified thread == 0 read+write LDS region must be accepted"
+        );
+        // Distinct singleton predicates (`thread == 0` vs `thread == 1`) -> REJECTED.
+        assert!(
+            !run_case(0, Some(1)),
+            "distinct singleton predicates (thread == 0 vs thread == 1) must be rejected"
+        );
+        // Unified non-zero singleton (`thread == 1`) -> REJECTED (only thread == 0 permitted).
+        assert!(
+            !run_case(1, None),
+            "non-zero thread == 1 region must be rejected"
+        );
+    }
+
+    #[test]
+    fn wave_base_guards_init_syncs_and_guards_atomic_on_first_lane() {
+        use crate::native::ComputeIo;
+
+        let prev_w32 = TEST_HOST_WAVE32.replace(Some(true));
+        // Wave64 [64, 1, 1] compute shader on a Wave32 host using v0 (thread id) and a
+        // cross-half `v_mbcnt_lo` so `wave_base` is emitted.
+        let words = [
+            0xBE80_0380u32 | (5 << 16),
+            (0x3Du32 << 26) | (0x02 << 18) | (8 << 6) | (4 >> 1),
+            125u32 << 25,
+            0xD765_0000u32,
+            193 | (128 << 9), // v_mbcnt_lo_u32_b32 v0, -1, 0
+            (0x38u32 << 26) | (0x1Cu32 << 18),
+            (128u32 << 24) | ((8u32 >> 2) << 16),
+            0xBF81_0000u32,
+        ];
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            vgprs: 4,
+            layout: vec![RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 4,
+                slot: 0,
+            }],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 0,
+            }],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 5 << 1,
+                threads: [64, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = crate::ir::build_on(&native.code, native.wave64, native.vgprs, true).expect("ir");
+        let st = crate::structure::structure(&p).expect("st");
+        let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st)).expect("res");
+        let io = crate::io::raise(&p, &native).expect("io");
+        let lowered = lower(&Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("lower");
+        TEST_HOST_WAVE32.set(prev_w32);
+
+        assert!(
+            lowered.wave_base_guarded,
+            "wave_base must guard counter init on flattenedThreadIdInGroup == 0, sync unconditionally, and guard atomicrmw add 32 on waveIsFirstLane"
+        );
+        assert!(dxil_has_op(&lowered.dxil, b"dx.op.flattenedThreadIdInGroup.i32"));
+        assert!(dxil_has_op(&lowered.dxil, b"dx.op.barrier"));
+        assert!(dxil_has_op(&lowered.dxil, b"dx.op.waveIsFirstLane"));
+        assert!(dxil_has_op(&lowered.dxil, b"dx.op.waveReadLaneFirst.i32"));
+    }
+
+    #[test]
+    fn xe2_high_vgpr_unpin_threshold_and_non_intel_immunity() {
+        use crate::native::ComputeIo;
+
+        // 1. Gate predicate matrix: native Windows Intel Xe2 (!xe_hpg) + eff_vgprs >= 64 only.
+        assert!(xe2_high_vgpr_unpin_gate_for(true, false, 16, true, HwStage::Cs, false, false, 64));
+        assert!(xe2_high_vgpr_unpin_gate_for(true, false, 16, true, HwStage::Cs, false, false, 141));
+        assert!(!xe2_high_vgpr_unpin_gate_for(true, false, 16, true, HwStage::Cs, false, false, 63));
+        assert!(!xe2_high_vgpr_unpin_gate_for(true, false, 16, true, HwStage::Cs, false, false, 4));
+        // Non-Intel / Wine / Alchemist (xe_hpg) / min_wave=0 or 32 / non-CS / Wave64 / lane_pairs.
+        assert!(!xe2_high_vgpr_unpin_gate_for(false, false, 16, true, HwStage::Cs, false, false, 141));
+        assert!(!xe2_high_vgpr_unpin_gate_for(true, true, 16, true, HwStage::Cs, false, false, 141));
+        assert!(!xe2_high_vgpr_unpin_gate_for(true, true, 8, true, HwStage::Cs, false, false, 141));
+        assert!(!xe2_high_vgpr_unpin_gate_for(true, false, 0, true, HwStage::Cs, false, false, 141));
+        assert!(!xe2_high_vgpr_unpin_gate_for(true, false, 32, true, HwStage::Cs, false, false, 141));
+        assert!(!xe2_high_vgpr_unpin_gate_for(true, false, 16, false, HwStage::Cs, false, false, 141));
+        assert!(!xe2_high_vgpr_unpin_gate_for(true, false, 16, true, HwStage::Ps, false, false, 141));
+        assert!(!xe2_high_vgpr_unpin_gate_for(true, false, 16, true, HwStage::Cs, true, false, 141));
+        assert!(!xe2_high_vgpr_unpin_gate_for(true, false, 16, true, HwStage::Cs, false, true, 141));
+
+        let lower_wave_size = |body: &[u32], threads: [u32; 3], vgprs: u16| -> Option<u32> {
+            let mut words = vec![
+                0xBE80_0380u32 | (5 << 16),
+                (0x3Du32 << 26) | (0x02 << 18) | (8 << 6) | (4 >> 1),
+                125u32 << 25,
+            ];
+            words.extend_from_slice(body);
+            words.extend_from_slice(&[
+                (0x38u32 << 26) | (0x1Cu32 << 18),
+                (128u32 << 24) | ((8u32 >> 2) << 16),
+                0xBF81_0000,
+            ]);
+            let native = NativeProgram {
+                stage: HwStage::Cs,
+                wave64: false,
+                vgprs,
+                layout: vec![RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 0,
+                }],
+                used: vec![UsedResource {
+                    kind: ResourceType::Uav,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 4,
+                    slot: 0,
+                }],
+                io: StageIo::Cs(ComputeIo {
+                    rsrc2: 5 << 1,
+                    threads,
+                }),
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            let p = crate::ir::build(&native.code, native.wave64, native.vgprs).expect("ir");
+            let st = crate::structure::structure(&p).expect("st");
+            let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st)).expect("res");
+            let io = crate::io::raise(&p, &native).expect("io");
+            lower(&Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            })
+            .expect("lower")
+            .wave_size
+        };
+
+        struct Reset {
+            iw: Option<bool>,
+            xh: Option<bool>,
+            mw: Option<u32>,
+            w32: Option<bool>,
+            ifm: Option<u32>,
+        }
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                TEST_HOST_INTEL_WINDOWS.set(self.iw);
+                TEST_HOST_INTEL_XE_HPG.set(self.xh);
+                TEST_HOST_MIN_WAVE.set(self.mw);
+                TEST_HOST_WAVE32.set(self.w32);
+                TEST_INTEL_FORMS.set(self.ifm);
+            }
+        }
+        let _r = Reset {
+            iw: TEST_HOST_INTEL_WINDOWS.replace(Some(true)),
+            xh: TEST_HOST_INTEL_XE_HPG.replace(Some(false)),
+            mw: TEST_HOST_MIN_WAVE.replace(Some(16)),
+            w32: TEST_HOST_WAVE32.replace(Some(true)),
+            ifm: TEST_INTEL_FORMS.replace(Some(INTEL_WAVE16_AGNOSTIC)),
+        };
+
+        let quad_swiz = [0xD8D4_80E4u32, 0x0000_0000];
+        // Low-VGPR (< 64) on Xe2 stays pinned WaveSize(32).
+        assert_eq!(lower_wave_size(&quad_swiz, [32, 1, 1], 63), Some(32));
+        // High-VGPR (>= 64) on Xe2 unpins to `wave_size = None` (NEVER forced Some(16)!).
+        assert_eq!(lower_wave_size(&quad_swiz, [32, 1, 1], 64), None);
+        assert_eq!(lower_wave_size(&quad_swiz, [32, 1, 1], 141), None);
+
+        // Even with INTEL_WAVE16_AGNOSTIC enabled, high-VGPR agnostic CS emits `None` (never forced 16).
+        let pure_alu = [0x7E00_0281u32]; // v_mov_b32 v0, 1
+        assert_eq!(lower_wave_size(&pure_alu, [32, 1, 1], 64), None);
+
+        // Non-Intel / Wine immunity: even at 141 VGPRs, pinned quad_swiz stays WaveSize(32).
+        TEST_HOST_INTEL_WINDOWS.set(Some(false));
+        TEST_INTEL_FORMS.set(Some(0));
+        assert_eq!(lower_wave_size(&quad_swiz, [32, 1, 1], 141), Some(32));
     }
 }

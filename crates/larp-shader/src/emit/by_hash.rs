@@ -19,7 +19,7 @@
 //!   container's `#hash`.
 //!
 //! - Rules by the program's own hash ([`Rule`], [`WHOLE`], [`IDLE_LDS_READS`], and the
-//!   lowering lists [`ALIKE`], [`HALF_WAVE_LDS`], [`BATCHED_LANE_READS`], [`COUNTED_VIEWS`],
+//!   lowering lists [`ALIKE`], [`HALF_WAVE_LDS`], [`ONE_THREAD_LDS`], [`BATCHED_LANE_READS`], [`COUNTED_VIEWS`],
 //!   [`CHOSEN_SAMPLERS`], [`OWN_BARRIERS`], [`ORDERED_VIEWS`], [`EXCHANGED_ADDS`],
 //!   [`BOUNDED_SCALAR_READS`], [`STRIPPED_GONE`]): a
 //!   form chosen for the program in `emit`, or a lowering detail ([`rule`], [`idle_lds_reads`],
@@ -366,6 +366,12 @@ const EXCHANGED_ADDS: &[u64] = include!("by_hash/exchanged_adds.rs");
 /// start but not its end. What the program reads past its view: with the entries.
 const BOUNDED_SCALAR_READS: &[u64] = include!("by_hash/bounded_scalar_reads.rs");
 
+/// Compute programs whose split-LDS read+write region is guarded by a single common
+/// thread-0 predicate (`v_cmp_eq` on `v0 == 0`, `lower::lds_meetings` with `group_thread`).
+/// That one thread sees its own accesses in order, no other thread enters the region, and
+/// the host waves meet before and after the region.
+const ONE_THREAD_LDS: &[u64] = include!("by_hash/one_thread_lds.rs");
+
 /// Programs whose samples of the console's 2D array dimension read a cube array: the code works
 /// out a face (`v_cubeid`) and adds 8 times the slice, and the title binds a cube array view
 /// (`lower`, `array_kind`). As a 2D array such a read gets nothing: the host gives a program
@@ -401,6 +407,8 @@ pub(super) struct Lowering {
     pub ordered_views: bool,
     /// [`EXCHANGED_ADDS`].
     pub exchanged_adds: bool,
+    /// [`ONE_THREAD_LDS`].
+    pub one_thread: bool,
     /// [`BOUNDED_SCALAR_READS`].
     pub bounded_scalar_reads: bool,
     /// [`CUBE_ARRAYS`].
@@ -426,6 +434,7 @@ fn lowering_of(h: u64) -> Lowering {
         own_barriers: OWN_BARRIERS.iter().find(|e| e.0 == h).map(|e| e.1),
         ordered_views: ORDERED_VIEWS.contains(&h),
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
+        one_thread: ONE_THREAD_LDS.contains(&h),
         bounded_scalar_reads: BOUNDED_SCALAR_READS.contains(&h),
         cube_array_sample: CUBE_ARRAYS.iter().find(|e| e.0 == h).map(|e| e.1),
         rounded_points: rounded_points_for(
@@ -452,6 +461,7 @@ thread_local! {
             own_barriers: None,
             ordered_views: false,
             exchanged_adds: false,
+            one_thread: false,
             bounded_scalar_reads: false,
             cube_array_sample: None,
             rounded_points: false,
@@ -907,10 +917,11 @@ fn rules_digest_with_scoped_and_digest(
     }
     // the lowering lists
     let l = lowering_of(h);
-    if l != Lowering::default() {
+    // (`ONE_THREAD_LDS` under tag 8 of its own, so other lists' digests stay unchanged)
+    if (Lowering { one_thread: false, ..l }) != Lowering::default() {
         let Lowering {
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
-            bounded_scalar_reads, cube_array_sample, rounded_points, uint_buffer,
+            one_thread: _, bounded_scalar_reads, cube_array_sample, rounded_points, uint_buffer,
         } = l;
         push_tag!(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -946,6 +957,10 @@ fn rules_digest_with_scoped_and_digest(
         }
         any = true;
     }
+    if l.one_thread {
+        push_tag!(8);
+        any = true;
+    }
     if idle_lds_reads_of(h) {
         push_tag!(5);
         any = true;
@@ -973,11 +988,12 @@ fn rules_digest_with_scoped_and_digest(
         f.bytes(scoped_sites_plan);
         any = true;
     }
-    // Wave16 eligibility and restricted Xe-HPG unpin also consult alike::find.
+    // Wave16 eligibility, restricted Xe-HPG unpin, and Xe2 high-VGPR unpin consult alike::find.
     if l.alike
         || (super::intel_forms() & (super::INTEL_WAVE16_AGNOSTIC | super::INTEL_WAVE16_EXTENDED) != 0
             && program.is_some_and(|p| p.stage == crate::native::HwStage::Cs))
         || super::lower::xe_hpg_unpin_program_gate(program, host_wave32)
+        || super::lower::xe2_high_vgpr_unpin_program_gate(program, host_wave32)
     {
         push_tag!(12);
         f.bytes(scoped_alike);

@@ -56,6 +56,12 @@
     0xeae3498e6553afa8, // CS_CalcRasterClassificationListCounts
     0xe798cc38df9dabc0, // CS_LightMapPropagate
     0xf8f50ab85e7b10bb, // CS_DrawBatch
+    // CS_CalcRTClassificationListCounts (`by_hash::ONE_THREAD_LDS`) reaches 32 lanes in the
+    // form without early-outs, as CS_CalcRasterClassificationListCounts does: the lanes the
+    // console ends at 0x134 (outside the screen) walk on with their thread's global number in v2
+    // (0x24) and stand at the read at v2 + 3296 (0x121c), past the group's memory.
+    0x67353810417f6c19, // CS_CalcRTClassificationListCounts
     0xcbf9b65f2249ba96, // CS_CullWaterPatchesUsingCalmingInfo
     0xbad01f53f53248e5, // plane-shot LDS fault (131 dwords)
+    0x34992f2b65a789a5, // TemporalResolve1_Alpha
 ]

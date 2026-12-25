@@ -423,6 +423,94 @@ impl Module {
         }
     }
 
+    /// For tests: verifies that the `wave_base` prologue guards counter initialization on
+    /// `flattenedThreadIdInGroup == 0`, executes an unconditional group `barrier` before the
+    /// atomic, guards `atomicrmw add 32` on `waveIsFirstLane`, and broadcasts via
+    /// `waveReadLaneFirst.i32`.
+    #[cfg(test)]
+    pub(super) fn has_guarded_wave_base_prologue(&self) -> bool {
+        let is_call = |id: u32, expected: &str| -> bool {
+            matches!(&self.insts[id as usize].op, Op::Call(f, _) if self.funcs[*f as usize].name == expected)
+        };
+        let is_const_i32 = |v: V, want: i64| -> bool {
+            self.int_value(v) == Some(want)
+        };
+        // Entry block 0 must compute flattenedThreadIdInGroup == 0 (or != 0) and branch to init/sync.
+        let b0 = &self.blocks[0];
+        let Some(Term::CondBr(cond0, t0, f0)) = b0.term else { return false };
+        let V::Inst(cmp_id) = cond0 else { return false };
+        let (init_blk, sync_blk) = match &self.insts[cmp_id as usize].op {
+            Op::Cmp(pred::EQ, a, b)
+                if (matches!(*a, V::Inst(i) if is_call(i, "dx.op.flattenedThreadIdInGroup.i32")) && is_const_i32(*b, 0))
+                    || (matches!(*b, V::Inst(i) if is_call(i, "dx.op.flattenedThreadIdInGroup.i32")) && is_const_i32(*a, 0)) =>
+            {
+                (t0, f0)
+            }
+            Op::Cmp(pred::NE, a, b)
+                if (matches!(*a, V::Inst(i) if is_call(i, "dx.op.flattenedThreadIdInGroup.i32")) && is_const_i32(*b, 0))
+                    || (matches!(*b, V::Inst(i) if is_call(i, "dx.op.flattenedThreadIdInGroup.i32")) && is_const_i32(*a, 0)) =>
+            {
+                (f0, t0)
+            }
+            _ => return false,
+        };
+        // Entry block must NOT store or atomic-update LDS unconditionally.
+        if b0.body.iter().any(|&id| matches!(self.insts[id as usize].op, Op::Store(..) | Op::AtomicRmw(..))) {
+            return false;
+        }
+        // `init_blk` stores 0 to LDS and jumps unconditionally to `sync_blk`.
+        let ib = &self.blocks[init_blk];
+        let init_stores_zero = ib.body.iter().any(|&id| {
+            matches!(&self.insts[id as usize].op, Op::Store(_, val) if is_const_i32(*val, 0))
+        });
+        if !init_stores_zero || !matches!(ib.term, Some(Term::Br(dst)) if dst == sync_blk) {
+            return false;
+        }
+        // `sync_blk` runs an unconditional barrier before branching on `waveIsFirstLane`.
+        let sb = &self.blocks[sync_blk];
+        let barrier_pos = sb.body.iter().position(|&id| is_call(id, "dx.op.barrier"));
+        let first_pos = sb.body.iter().position(|&id| is_call(id, "dx.op.waveIsFirstLane"));
+        let (Some(bp), Some(fp)) = (barrier_pos, first_pos) else { return false };
+        if bp >= fp {
+            return false;
+        }
+        if sb.body.iter().any(|&id| matches!(self.insts[id as usize].op, Op::AtomicRmw(..))) {
+            return false;
+        }
+        let Some(Term::CondBr(cond1, atomic_blk, merge_blk)) = sb.term else { return false };
+        if cond1 != V::Inst(sb.body[fp]) {
+            return false;
+        }
+        // `atomic_blk` executes `atomicrmw add ptr, 32` and jumps to `merge_blk`.
+        let ab = &self.blocks[atomic_blk];
+        let atomic_id = ab.body.iter().copied().find(|&id| {
+            matches!(&self.insts[id as usize].op, Op::AtomicRmw(Rmw::Add, _, val) if is_const_i32(*val, 32))
+        });
+        let Some(atomic_id) = atomic_id else { return false };
+        if !matches!(ab.term, Some(Term::Br(dst)) if dst == merge_blk) {
+            return false;
+        }
+        // `merge_blk` joins `(old, atomic_blk)` and `(0, sync_blk)` in a phi and broadcasts via waveReadLaneFirst.
+        let mb = &self.blocks[merge_blk];
+        let phi_id = mb.phis.iter().copied().find(|&id| {
+            matches!(
+                &self.insts[id as usize].op,
+                Op::Phi(inc)
+                    if inc.iter().any(|&(v, b)| v == V::Inst(atomic_id) && b == atomic_blk)
+                        && inc.iter().any(|&(v, b)| is_const_i32(v, 0) && b == sync_blk)
+            )
+        });
+        let Some(phi_id) = phi_id else { return false };
+        mb.body.iter().any(|&id| {
+            matches!(
+                &self.insts[id as usize].op,
+                Op::Call(f, args)
+                    if self.funcs[*f as usize].name == "dx.op.waveReadLaneFirst.i32"
+                        && args.get(1) == Some(&V::Inst(phi_id))
+            )
+        })
+    }
+
     /// Fail-closed post-optimization audit for restricted Xe-HPG (`0x56xx`, `min_wave == 8`)
     /// unpinning (`ASTRA_BATCH_2_SHADERS.md` Item 7): verifies on the final optimized DXIL
     /// that no generated votes, ballots, wave reductions, cross-quad reads, or unproven
