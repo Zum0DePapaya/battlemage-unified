@@ -288,10 +288,21 @@ bool pixel_position(uint table0, uint table1, uint consts, uint px, uint py, out
     return true;
 }
 
-// Per lane t: its position (x, y, z, the float's bits; 0 for a lane that is not valid) and 1 when it
-// is valid; its mask set, view and decal part.
-groupshared uint4 lane_pos[64];
-groupshared uint4 lane_part[64];
+// Per lane t (SoA, 1-DW stride -> conflict-free 16-bank writes; drops unused part.w):
+groupshared uint lane_pos_x[64];
+groupshared uint lane_pos_y[64];
+groupshared uint lane_pos_z[64];
+groupshared uint lane_valid[64];
+groupshared uint lane_mask_set[64];
+groupshared uint lane_view[64];
+groupshared uint lane_decal_part[64];
+// Tile-wide reduction scalars computed once by thread 0 before `if (inside)`:
+groupshared uint tile_count;
+groupshared float3 tile_mean;
+groupshared float tile_radius;
+groupshared uint tile_mask_set;
+groupshared uint tile_view;
+groupshared uint tile_decal_part;
 // The tile's mask, a bit per decal: the console's group memory words 0-3.
 groupshared uint mask_words[4];
 
@@ -303,7 +314,10 @@ float3 tree_sum()
     precise float3 s8[8];
     [unroll] for (uint g = 0u; g < 8u; g++) {
         precise float3 x[8];
-        [unroll] for (uint k = 0u; k < 8u; k++) x[k] = asfloat(lane_pos[8u * g + k].xyz);
+        [unroll] for (uint k = 0u; k < 8u; k++) {
+            uint idx = 8u * g + k;
+            x[k] = float3(asfloat(lane_pos_x[idx]), asfloat(lane_pos_y[idx]), asfloat(lane_pos_z[idx]));
+        }
         s8[g] = ((x[0] + x[1]) + (x[2] + x[3])) + ((x[4] + x[5]) + (x[6] + x[7]));
     }
     precise float3 r = ((s8[0] + s8[1]) + (s8[2] + s8[3])) + ((s8[4] + s8[5]) + (s8[6] + s8[7]));
@@ -348,34 +362,51 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
     if (inside) valid = pixel_position(table0, table1, consts, px, py, pos, part);
 
     // Meeting 1: every lane's position, for the sums, the count, the first valid lane and the radius.
-    lane_pos[t] = valid ? uint4(asuint(pos), 1u) : uint4(0u, 0u, 0u, 0u);
-    lane_part[t] = part;
+    lane_pos_x[t] = valid ? asuint(pos.x) : 0u;
+    lane_pos_y[t] = valid ? asuint(pos.y) : 0u;
+    lane_pos_z[t] = valid ? asuint(pos.z) : 0u;
+    lane_valid[t] = valid ? 1u : 0u;
+    lane_mask_set[t] = part.x;
+    lane_view[t] = part.y;
+    lane_decal_part[t] = part.z;
+    GroupMemoryBarrierWithGroupSync();
+
+    // Scalarized tile reduction hoisted strictly OUTSIDE `if (inside)` so the barrier is unconditional
+    // on divergent right/bottom viewport border tiles.
+    if (t == 0u) {
+        uint cnt = 0u, fst = 64u;
+        [loop] for (uint j = 0u; j < 64u; j++) {
+            uint w = lane_valid[j];
+            cnt += w;
+            if (w != 0u && fst == 64u) fst = j;
+        }
+        tile_count = cnt;
+        if (cnt != 0u) {
+            float3 sum = tree_sum();
+            precise float rc = 1.0f / float(cnt & 0xffu);   // v_cvt_f32_ubyte0, v_rcp_iflag_f32
+            precise float3 m_pos = sum * rc;
+            precise float far2 = asfloat(0xff800000u);
+            [loop] for (uint k = 0u; k < 64u; k++) {
+                if (lane_valid[k] != 0u) {
+                    far2 = max(far2, squared_distance(float3(asfloat(lane_pos_x[k]), asfloat(lane_pos_y[k]), asfloat(lane_pos_z[k])), m_pos));
+                }
+            }
+            tile_mean = m_pos;
+            tile_radius = sqrt(far2);
+            tile_mask_set = lane_mask_set[fst];
+            tile_view = lane_view[fst];
+            tile_decal_part = lane_decal_part[fst];
+        }
+    }
     GroupMemoryBarrierWithGroupSync();
 
     if (inside) {
-        // 0xfb4, 0x1044: the valid lanes' count and the first of them.
-        uint count = 0u, first = 64u;
-        [loop] for (uint j = 0u; j < 64u; j++) {
-            uint w = lane_pos[j].w;
-            count += w;
-            if (w != 0u && first == 64u) first = j;
-        }
+        uint count = tile_count;
         // 0x108c-0x1098: the decals are tested when a lane is valid.
         if (count != 0u) {
-            // 0xec4-0xfc8: the mean position.
-            float3 sum = tree_sum();
-            precise float rc = 1.0f / float(count & 0xffu);   // v_cvt_f32_ubyte0, v_rcp_iflag_f32
-            precise float3 mean = sum * rc;
-            // 0xfcc-0x1038, 0x1058: the radius, the largest distance of a valid lane from the mean.
-            precise float far2 = asfloat(0xff800000u);
-            [loop] for (uint k = 0u; k < 64u; k++) {
-                uint4 r = lane_pos[k];
-                if (r.w != 0u) far2 = max(far2, squared_distance(asfloat(r.xyz), mean));
-            }
-            precise float radius = sqrt(far2);
-            // 0x1060-0x1068: the first valid lane's mask set, view and decal part.
-            uint4 fp = lane_part[first];
-            uint mask_set = fp.x, view = fp.y, decal_part = fp.z;
+            precise float3 mean = tile_mean;
+            precise float radius = tile_radius;
+            uint mask_set = tile_mask_set, view = tile_view, decal_part = tile_decal_part;
 
             // 0x10b8-0x1188: the view's record: the decal mask chosen by mask_set (448), the origin (128)
             // and extent (144) of the boxes' packed positions, the first decal of the mask (160).
@@ -401,6 +432,7 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
             [loop] for (uint i = t;;) {
                 uint m = (i >> 5u) == 3u ? mask.w : (i >> 5u) == 2u ? mask.z : (i >> 5u) == 1u ? mask.y : mask.x; // 0x1198-0x11dc
                 uint bit = 1u << (i & 31u);
+                uint my_bit = 0u;
                 if ((m & bit) != 0u) {
                     uint r = (first_decal + i) * 420u;
                     int bx = int(asfloat(dc.Load(at(decals, r))));
@@ -414,7 +446,15 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
                     precise float dz = mad(float(box & 0x7ffu) + 0.5f, -cell.z, rel.z);
                     precise float d2 = mad(dz, dz, mad(dx, dx, dy * dy));
                     precise bool hit = d2 <= reach2;   // 0x1284 v_cmp_le_f32: false for NaN
-                    if (hit) InterlockedOr(mask_words[i >> 5u], bit);
+                    if (hit) my_bit = bit;
+                }
+                uint w = i >> 5u;
+                uint even_bits = WaveActiveBitOr(((w & 1u) == 0u) ? my_bit : 0u);
+                uint odd_bits  = WaveActiveBitOr(((w & 1u) != 0u) ? my_bit : 0u);
+                if (WaveIsFirstLane()) {
+                    uint base_w = w & ~1u;
+                    if (even_bits != 0u) InterlockedOr(mask_words[base_w], even_bits);
+                    if (odd_bits  != 0u) InterlockedOr(mask_words[base_w | 1u], odd_bits);
                 }
                 i += 64u;
                 if (i > 127u) break;   // 0x12b4-0x12cc: i starts at t < 64, so two passes

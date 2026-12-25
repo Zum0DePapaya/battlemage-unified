@@ -39,12 +39,14 @@ SamplerState _74 : register(s0, space0);
 SamplerState _75 : register(s1, space0);
 
 static uint3 gl_WorkGroupID;
+static uint gl_LocalInvocationIndex;
 struct SPIRV_Cross_Input
 {
     uint3 gl_WorkGroupID : SV_GroupID;
+    uint gl_LocalInvocationIndex : SV_GroupIndex;
 };
 
-groupshared uint _79[1155];
+groupshared uint _79[2];
 groupshared uint larc_tile_vote[2];
 groupshared uint larc_tile_part[2][7];
 
@@ -64,10 +66,16 @@ float2 spvUnpackHalf2x16(uint value)
 void comp_main()
 {
     uint4 _92 = asuint(_71_m0[1u]);
-    _79[1154u] = 0u;
+    if (gl_LocalInvocationIndex == 0u)
+    {
+        _79[1u] = 0u;
+    }
     GroupMemoryBarrierWithGroupSync();
-    uint _107;
-    InterlockedAdd(_79[1154u], (WaveGetLaneIndex() == 0u) ? 32u : 0u, _107);
+    uint _107 = 0u;
+    if (WaveIsFirstLane())
+    {
+        InterlockedAdd(_79[1u], 32u, _107);
+    }
     uint _108 = WaveReadLaneFirst(_107);
     uint larc_wave = _108 >> 5u;
     uint _110 = (_108 + WaveGetLaneIndex()) % 8u;
@@ -4108,7 +4116,7 @@ void comp_main()
             uint _15144 = 256u + _15104;
             uint _15146 = _15143 ? _15144 : _14790;
             heap_rwtex2d_float(_13697)[uint2(_274, _275)] = asfloat(tileFlags);
-            _79[1024u] = _15146;
+            _79[0u] = _15146;
             heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((min((((_116 + 640u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_274, _275)] = asfloat(_15146).xxxx;
             heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((min((((_116 + 544u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_274, _275)] = asfloat(_15143 ? _15144 : _14767).xxxx;
             heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((min((((_116 + 480u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_274, _275)] = asfloat(_235).xxxx;
@@ -4116,12 +4124,11 @@ void comp_main()
         GroupMemoryBarrierWithGroupSync();
         float _15157 = float(_14790);
         float _15158 = float(_14767);
-        GroupMemoryBarrierWithGroupSync();
         precise float _15161 = 0.0039215688593685626983642578125f * _15157;
         precise float _15164 = 0.5f + _15158;
         uint _15166 = uint(_15164);
-        uint _15168 = 4294967040u + _79[1024u];
-        if (!((256u > _79[1024u]) || (_823 <= _15168)))
+        uint _15168 = 4294967040u + _79[0u];
+        if (!((256u > _79[0u]) || (_823 <= _15168)))
         {
             uint4 _15198 = asuint(table_cbv(asuint(asfloat(_54.Load<uint>((_126 >> 2u) * 4 + 0))), 5u));
             uint _15199 = _15198.x;
@@ -4147,5 +4154,6 @@ void comp_main()
 void main(SPIRV_Cross_Input stage_input)
 {
     gl_WorkGroupID = stage_input.gl_WorkGroupID;
+    gl_LocalInvocationIndex = stage_input.gl_LocalInvocationIndex;
     comp_main();
 }

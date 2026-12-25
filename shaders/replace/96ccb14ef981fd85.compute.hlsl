@@ -51,7 +51,6 @@ struct SPIRV_Cross_Input
     uint gl_LocalInvocationIndex : SV_GroupIndex;
 };
 
-groupshared uint _92[640];
 
 #include "trace_shadow_rays.hlsli"
 
@@ -7108,39 +7107,38 @@ void comp_main()
         uint _22256 = (_22254 < _22195) ? _22254 : _22195;
         float _22257 = asfloat(_22188);
         precise float _22258 = 8388608.0f * _22257;
-        uint _22263 = _22240 >> 2u;
-        _92[_22263] = 4294967295u;
-        uint _22266 = (_22240 + 16u) >> 2u;
-        _92[_22266] = 0u;
-        uint _22268 = _22238 >> 2u;
-        _92[_22268] = 0u;
-        uint _22271 = (_22238 + 16u) >> 2u;
-        _92[_22271] = 0u;
-        uint _22273;
-        InterlockedMin(_92[_22263], (_22221 < _22187) ? _22221 : _22187, _22273);
-        uint _22277 = (_22213 + 2096u) >> 2u;
-        uint _22279;
-        InterlockedMax(_92[_22277], (_22229 > _22187) ? _22229 : _22187, _22279);
-        uint _22285 = _92[_22263];
-        uint _22286 = _92[_22266];
-        _92[_22263] = 4294967295u;
-        _92[_22266] = 0u;
-        uint _22287;
-        InterlockedAdd(_92[_22268], uint((_22246 == 0.0f) ? 0.0f : _22247), _22287);
-        uint _22292;
-        InterlockedAdd(_92[(_22213 + 2064u) >> 2u], uint((_22257 == 0.0f) ? 0.0f : _22258), _22292);
-        uint _22293;
-        InterlockedMin(_92[_22263], (_22256 < _22179) ? _22256 : _22179, _22293);
-        uint _22294;
-        InterlockedMax(_92[_22277], (_22245 > _22179) ? _22245 : _22179, _22294);
-        uint _22295 = _92[_22268];
-        uint _22297 = _92[_22263];
-        uint _22298 = _92[_22266];
+        uint _22273_in = (_22221 < _22187) ? _22221 : _22187;
+        uint _22279_in = (_22229 > _22187) ? _22229 : _22187;
+        uint _22287_in = uint((_22246 == 0.0f) ? 0.0f : _22247);
+        uint _22292_in = uint((_22257 == 0.0f) ? 0.0f : _22258);
+        uint _22293_in = (_22256 < _22179) ? _22256 : _22179;
+        uint _22294_in = (_22245 > _22179) ? _22245 : _22179;
+        uint _22285 = 0u, _22286 = 0u, _22295 = 0u, _22297 = 0u, _22298 = 0u, _22320_u = 0u;
+        [unroll]
+        for (uint _b = 0u; _b < 4u; _b++)
+        {
+            bool _in_b = (_237 == _b);
+            uint _b_min0 = WaveActiveMin(_in_b ? _22273_in : 4294967295u);
+            uint _b_max0 = WaveActiveMax(_in_b ? _22279_in : 0u);
+            uint _b_sum0 = WaveActiveSum(_in_b ? _22287_in : 0u);
+            uint _b_sum1 = WaveActiveSum(_in_b ? _22292_in : 0u);
+            uint _b_min1 = WaveActiveMin(_in_b ? _22293_in : 4294967295u);
+            uint _b_max1 = WaveActiveMax(_in_b ? _22294_in : 0u);
+            if (_in_b)
+            {
+                _22285 = _b_min0;
+                _22286 = _b_max0;
+                _22295 = _b_sum0;
+                _22320_u = _b_sum1;
+                _22297 = _b_min1;
+                _22298 = _b_max1;
+            }
+        }
         precise float _22299 = 1.0f / _15515;
         precise float _22308 = _15524 * _22299;
         bool _22317 = _22285 == _22286;
         bool _22319 = _22297 == _22298;
-        float _22320 = float(_92[_22271]);
+        float _22320 = float(_22320_u);
         float _22322 = WaveActiveMin(asfloat((((-1000.0f) < _15517) || ((-1000.0f) > _15517)) ? asuint(((_15524 == 0.0f) || (_22299 == 0.0f)) ? 0.0f : _22308) : 1176256512u));
         uint4 _22328 = WaveActiveBallot(_22285 != _22286);
         bool _22333 = uint(countbits(_22328.x) != 0u) != 0u;

@@ -1726,7 +1726,9 @@ void run_copy(bool inc, uint lx, uint ly)
     if (!meet_any(inc)) return;                                   // s_cbranch_execz before each copy
 
     // 0x3ac-0x45c: the group's LDS word keeps the greatest (f16 distance, y, x) of the lanes so far.
-    if (inc) InterlockedMax(g_lds0, (f16_bits(K.dist) << 16u) | (ly << 8u) | lx);
+    uint my_max = inc ? ((f16_bits(K.dist) << 16u) | (ly << 8u) | lx) : 0u;
+    uint w_max = WaveActiveMax(my_max);
+    if (WaveIsFirstLane() && w_max != 0u) InterlockedMax(g_lds0, w_max);
     GroupMemoryBarrierWithGroupSync();
     uint best = g_lds0;                                           // written again only in the next copy, after its first meeting
     bool chosen = inc && lx == (best & 0xffu) && ly == ((best >> 8u) & 0xffu);   // 0x444, 0x45c, 0xc90

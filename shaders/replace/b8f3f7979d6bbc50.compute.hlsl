@@ -113,10 +113,9 @@ ByteAddressBuffer view_shifts : register(t253, space1);
 static const uint MAX_BYTE = 2147483584u;
 static const uint MAX_ELEMENT = 134217727u;
 
-// The console's group-shared dwords: 0..799 the counts, dword c * 32 + w for class c and console wave w
-// (0xf90, 0x1000), then their exclusive sums over the waves (0x101c); 800..824 the group's first element per
-// class (0x1048, offset 3200). 928: the translation's count of the group's host waves.
-groupshared uint lds[929];
+// Group-shared dwords: 0..424 the counts (25 classes x 17-dword conflict-free stride, gcd(17, 16) == 1),
+// then their exclusive sums over the waves; 425..449 the group's first element per class; 450 the host-wave counter.
+groupshared uint lds[451];
 // Per host wave h (0..31): dwords h * 26 + c its count of lanes in class c, h * 26 + 25 whether it has a live
 // lane; written before the barrier 0xf34, read after it by the other host wave of the console wave.
 groupshared uint xch[32 * 26];
@@ -141,7 +140,7 @@ void divide(uint n, uint d, out uint q, out uint r)
 
 [numthreads(1024, 1, 1)]
 [WaveSize(32)]
-void main(uint3 group_id : SV_GroupID)
+void main(uint3 group_id : SV_GroupID, uint gidx : SV_GroupIndex)
 {
     uint4 u = ud[1u];
     uint table0 = u.x;
@@ -149,10 +148,12 @@ void main(uint3 group_id : SV_GroupID)
     uint group = group_id.x + u.z;              // s6
 
     // The translation's numbering of the console's threads: host wave by host wave, in the order they come.
-    lds[928u] = 0u;
+    if (gidx == 0u)
+        lds[450u] = 0u;
     GroupMemoryBarrierWithGroupSync();
-    uint first;
-    InterlockedAdd(lds[928u], (WaveGetLaneIndex() == 0u) ? 32u : 0u, first);
+    uint first = 0u;
+    if (WaveIsFirstLane())
+        InterlockedAdd(lds[450u], 32u, first);
     uint t = (WaveReadLaneFirst(first) + WaveGetLaneIndex()) % 1024u;   // v0
     uint lane = WaveGetLaneIndex();
     uint host_wave = t >> 5u;                   // 0..31
@@ -250,8 +251,8 @@ void main(uint3 group_id : SV_GroupID)
     if (lane == 0u)
         xch[host_wave * 26u + 25u] = (live_lanes != 0u) ? 1u : 0u;
 
-    // 0x28c-0xf2c: the counts cleared, dwords 0 to 799, when thread 0 is live.
-    if (live0 && t < 800u)
+    // 0x28c-0xf2c: the counts cleared, dwords 0 to 424 (25 x 17), when thread 0 is live.
+    if (live0 && t < 425u)
         lds[t] = 0u;
     GroupMemoryBarrierWithGroupSync();          // 0xf34
 
@@ -263,7 +264,7 @@ void main(uint3 group_id : SV_GroupID)
     {
         [unroll]
         for (uint c = 0u; c < 25u; c += 1u)
-            lds[(w + (c << 5u))] = xch[lower_wave + c] + xch[upper_wave + c];
+            lds[w + c * 17u] = xch[lower_wave + c] + xch[upper_wave + c];
     }
     GroupMemoryBarrierWithGroupSync();          // 0xfbc
 
@@ -277,7 +278,7 @@ void main(uint3 group_id : SV_GroupID)
         [unroll]
         for (uint v = 0u; v < 16u; v += 1u)
         {
-            uint at = v + (c << 5u);
+            uint at = v + c * 17u;
             uint n = lds[at];
             lds[at] = sum;
             sum += n;
@@ -287,7 +288,7 @@ void main(uint3 group_id : SV_GroupID)
         RWByteAddressBuffer bv = ResourceDescriptorHeap[min(be, NULL_SLOT)];
         uint off = group * 100u + (c << 2u);
         uint off_s = off + bs;
-        lds[800u + c] = bv.Load(min(off_s < bs ? off : off_s, MAX_BYTE));
+        lds[425u + c] = bv.Load(min(off_s < bs ? off : off_s, MAX_BYTE));
     }
     GroupMemoryBarrierWithGroupSync();          // 0x105c
 
@@ -307,7 +308,7 @@ void main(uint3 group_id : SV_GroupID)
             {
                 uint first_c = fv.Load((c << 3u) + fs);
                 uint in_wave = below[c] + (upper ? xch[lower_wave + c] : 0u);
-                uint at = first_c + lds[800u + c] + lds[w + (c << 5u)] + in_wave;
+                uint at = first_c + lds[425u + c] + lds[w + c * 17u] + in_wave;
 #ifdef LARP_COMMITTED_GUARD
                 words[min(at, MAX_ELEMENT)] = value;
 #else

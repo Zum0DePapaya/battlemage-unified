@@ -355,15 +355,15 @@ static const uint HAS_POS = 2u;   // the lane computed its position (0x1544)
 static const uint HAS_VIEW = 4u;  // the lane computed its view vector (0x35c)
 static const uint LIVE = 8u;      // the lane enters the decal loop (passed 0x18b8)
 
-groupshared float3 lane_pos[64];    // v17, v18, v19 before the loop
-groupshared float3 lane_view[64];   // v7, v6, v5
-groupshared float3 lane_turned[64]; // v19, v20, v18 after 0x2e68
-groupshared uint3 lane_key[64];     // v8, v11, v9: the view, the mask set, the decal part
+groupshared float lane_pos_x[64], lane_pos_y[64], lane_pos_z[64];          // v17, v18, v19 before the loop
+groupshared float lane_view_x[64], lane_view_y[64], lane_view_z[64];       // v7, v6, v5
+groupshared float lane_turned_x[64], lane_turned_y[64], lane_turned_z[64]; // v19, v20, v18 after 0x2e68
+groupshared uint lane_key_x[64], lane_key_y[64], lane_key_z[64];           // v8, v11, v9: the view, the mask set, the decal part
 groupshared uint lane_flags[64];
 
-float3 quad_pos(uint j, float3 own) { return (lane_flags[j] & HAS_POS) != 0u ? lane_pos[j] : own; }
-float3 quad_view(uint j, float3 own) { return (lane_flags[j] & HAS_VIEW) != 0u ? lane_view[j] : own; }
-float3 quad_turned(uint j, float3 own) { return (lane_flags[j] & LIVE) != 0u ? lane_turned[j] : own; }
+float3 quad_pos(uint j, float3 own) { return (lane_flags[j] & HAS_POS) != 0u ? float3(lane_pos_x[j], lane_pos_y[j], lane_pos_z[j]) : own; }
+float3 quad_view(uint j, float3 own) { return (lane_flags[j] & HAS_VIEW) != 0u ? float3(lane_view_x[j], lane_view_y[j], lane_view_z[j]) : own; }
+float3 quad_turned(uint j, float3 own) { return (lane_flags[j] & LIVE) != 0u ? float3(lane_turned_x[j], lane_turned_y[j], lane_turned_z[j]) : own; }
 
 uint word_of(uint4 m, uint w) { return w == 3u ? m.w : w == 2u ? m.z : w == 1u ? m.y : m.x; }
 
@@ -444,7 +444,7 @@ float box_d2(Box bx, float3 p)
 struct QuadUV { bool i0, i1, i2; float2 l0, l1, l2; };
 
 bool quad_live(uint j) { return (lane_flags[j] & LIVE) != 0u; }
-float2 quad_uv(Projection m, uint j, float2 own) { return quad_live(j) ? project(m, lane_pos[j]) : own; }
+float2 quad_uv(Projection m, uint j, float2 own) { return quad_live(j) ? project(m, float3(lane_pos_x[j], lane_pos_y[j], lane_pos_z[j])) : own; }
 
 float2 quad_coord(bool live, float2 uv, float2 own, float2 off, float2 scale)
 {
@@ -947,9 +947,9 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
     }
 
     // Barrier A: positions, view vectors, flags, and the view, mask set and part of the lanes in the loop.
-    lane_pos[t] = p.pos;
-    lane_view[t] = view_vec;
-    lane_key[t] = key;
+    lane_pos_x[t] = p.pos.x; lane_pos_y[t] = p.pos.y; lane_pos_z[t] = p.pos.z;
+    lane_view_x[t] = view_vec.x; lane_view_y[t] = view_vec.y; lane_view_z[t] = view_vec.z;
+    lane_key_x[t] = key.x; lane_key_y[t] = key.y; lane_key_z[t] = key.z;
     lane_flags[t] = (inside ? INSIDE : 0u) | (has_pos ? HAS_POS : 0u) | (has_view ? HAS_VIEW : 0u) | (live ? LIVE : 0u);
     GroupMemoryBarrierWithGroupSync();
 
@@ -969,7 +969,7 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
             if (first == 64u && (f & LIVE) != 0u) first = j;
             if ((f & (INSIDE | LIVE)) == INSIDE) all_in = false;
         }
-        uint3 k0 = lane_key[first];
+        uint3 k0 = uint3(lane_key_x[first], lane_key_y[first], lane_key_z[first]);
         Common g;
         g.view = k0.x;
         g.part_off = 0x5cu * k0.z;
@@ -1047,7 +1047,7 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
     }
 
     // Barrier C: the turned normals.
-    lane_turned[t] = float3(r19, r20, r18);
+    lane_turned_x[t] = r19; lane_turned_y[t] = r20; lane_turned_z[t] = r18;
     GroupMemoryBarrierWithGroupSync();
     if (!live) return;
 

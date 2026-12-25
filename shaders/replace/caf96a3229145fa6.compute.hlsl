@@ -86,18 +86,19 @@ Texture2D<float4> heap_tex2d(uint i) { Texture2D<float4> r = ResourceDescriptorH
 Texture2D<float4> heap_tex2d_nu(uint i) { Texture2D<float4> r = ResourceDescriptorHeap[NonUniformResourceIndex(i)]; return r; }
 
 static uint3 gl_WorkGroupID;
+static uint gl_LocalInvocationIndex;
 struct SPIRV_Cross_Input
 {
     uint3 gl_WorkGroupID : SV_GroupID;
+    uint gl_LocalInvocationIndex : SV_GroupIndex;
 };
 
 // The host top level of the structure view this program traces (caf96a3229145fa6.compute.views):
 // view 0, table root parameter 1 +0x60 (console s_load_dwordx4 at 0x227C).
 RaytracingAccelerationStructure scene : register(t248, space1);
 
-// Group-shared memory: words 1024 to 1026 are the translation's exchange between the console wave's
-// two halves; the walk's stack, which used the words below them, is gone.
-groupshared uint _61[1027];
+// Group-shared memory: words 0 to 2 are the exchange between the console wave's two halves (rebased from 1024..1026).
+groupshared uint _61[3];
 
 uint2 spvTextureSize(Texture2D<float4> Tex, uint Level, out uint Param)
 {
@@ -325,10 +326,16 @@ bool candidate_decision(uint contribution, uint geometry, uint primitive, float 
 void comp_main()
 {
     uint4 _74 = asuint(_52_m0[2u]);
-    _61[1026u] = 0u;
+    if (gl_LocalInvocationIndex == 0u)
+    {
+        _61[2u] = 0u;
+    }
     GroupMemoryBarrierWithGroupSync();
-    uint _88;
-    InterlockedAdd(_61[1026u], (WaveGetLaneIndex() == 0u) ? 32u : 0u, _88);
+    uint _88 = 0u;
+    if (WaveIsFirstLane())
+    {
+        InterlockedAdd(_61[2u], 32u, _88);
+    }
     uint _89 = WaveReadLaneFirst(_88);
     uint4 _97 = asuint(_52_m0[1u]);
     uint _98 = _97.y;
@@ -342,7 +349,7 @@ void comp_main()
     uint _139 = _89 + WaveGetLaneIndex();
     uint _140 = _139 & 63u;
     uint _142 = _136.y;
-    uint _145 = 1024u + ((_139 >> 6u) << 1u);
+    uint _145 = 0u;
     uint _347;
     uint _348;
     uint _349;
@@ -4919,16 +4926,24 @@ void comp_main()
     }
     GroupMemoryBarrierWithGroupSync();
     bool _9473 = 0u != _9466;
-    uint _9477 = _145 + (_140 >> 5u);
-    _61[_9477] = WaveActiveBallot(true).x;
+    uint _9477 = _89 >> 5u;
+    uint _9482_b = WaveActiveBallot(true).x;
+    if (WaveIsFirstLane())
+    {
+        _61[_9477] = _9482_b;
+    }
     GroupMemoryBarrierWithGroupSync();
-    uint _9479 = _145 + 1u;
+    uint _9479 = 1u;
     uint _9482 = _61[_145];
     uint _9483 = _61[_9479];
     GroupMemoryBarrierWithGroupSync();
     uint _9485 = firstbitlow(_9483);
     uint _9493 = (_140 < 32u) ? 0u : (_140 - 32u);
-    _61[_9477] = WaveActiveBallot(_9473).x;
+    uint _9504_b = WaveActiveBallot(_9473).x;
+    if (WaveIsFirstLane())
+    {
+        _61[_9477] = _9504_b;
+    }
     GroupMemoryBarrierWithGroupSync();
     uint _9504 = _61[_145];
     uint _9505 = _61[_9479];
@@ -4950,5 +4965,6 @@ void comp_main()
 void main(SPIRV_Cross_Input stage_input)
 {
     gl_WorkGroupID = stage_input.gl_WorkGroupID;
+    gl_LocalInvocationIndex = stage_input.gl_LocalInvocationIndex;
     comp_main();
 }

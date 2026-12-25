@@ -2012,11 +2012,17 @@ void run_copy(bool inc, uint lx, uint ly)
     GroupMemoryBarrierWithGroupSync();
     uint key = (ly << 8u) | lx;                                   // 0x36c
     bool go = inc && K.go;                                        // the lanes that march
+    uint my_min = 0xffffffffu, my_max = 0u;
     if (go) {
         float kz21 = isfinite(K.z21) ? max(K.z21, 0.0f) : 65504.0f;
         float kdist = isfinite(K.dist) ? max(K.dist, 0.0f) : 0.0f;
-        InterlockedMin(g_lds[1], (f16_bits(kz21) << 16u) | key); // 0x3c0
-        InterlockedMax(g_lds[0], (f16_bits(kdist) << 16u) | key);// 0x414
+        my_min = (f16_bits(kz21) << 16u) | key;
+        my_max = (f16_bits(kdist) << 16u) | key;
+    }
+    uint w_min = WaveActiveMin(my_min), w_max = WaveActiveMax(my_max);
+    if (WaveIsFirstLane()) {
+        if (w_min != 0xffffffffu) InterlockedMin(g_lds[1], w_min); // 0x3c0
+        if (w_max != 0u)          InterlockedMax(g_lds[0], w_max); // 0x414
     }
     GroupMemoryBarrierWithGroupSync();
     uint kmax = g_lds[0], kmin = g_lds[1];                        // 0x4b4

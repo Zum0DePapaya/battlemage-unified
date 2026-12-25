@@ -278,16 +278,16 @@ static const uint HAS_POS = 1u;   // the lane computed its position (0x1534)
 static const uint HAS_VIEW = 2u;  // the lane computed its view vector (0x358)
 static const uint LIVE = 4u;      // the lane enters the decal loop (passed 0x18a8)
 
-groupshared float3 lane_pos[64];    // v16, v17, v18 before the loop
-groupshared float3 lane_view[64];   // v7, v8, v9
-groupshared float3 lane_turned[64]; // v16, v17, v9 after 0x2eac
+groupshared float lane_pos_x[64], lane_pos_y[64], lane_pos_z[64];          // v16, v17, v18 before the loop
+groupshared float lane_view_x[64], lane_view_y[64], lane_view_z[64];       // v7, v8, v9
+groupshared float lane_turned_x[64], lane_turned_y[64], lane_turned_z[64]; // v16, v17, v9 after 0x2eac
 groupshared uint lane_flags[64];
 groupshared uint lane0_mask[4];     // lane 0's mask words (tile & view)
 groupshared uint uniform_round[5];  // bit r: round r is uniform (0x1c6c-0x1c78)
 
-float3 quad_pos(uint j, float3 own) { return (lane_flags[j] & HAS_POS) != 0u ? lane_pos[j] : own; }
-float3 quad_view(uint j, float3 own) { return (lane_flags[j] & HAS_VIEW) != 0u ? lane_view[j] : own; }
-float3 quad_turned(uint j, float3 own) { return (lane_flags[j] & LIVE) != 0u ? lane_turned[j] : own; }
+float3 quad_pos(uint j, float3 own) { return (lane_flags[j] & HAS_POS) != 0u ? float3(lane_pos_x[j], lane_pos_y[j], lane_pos_z[j]) : own; }
+float3 quad_view(uint j, float3 own) { return (lane_flags[j] & HAS_VIEW) != 0u ? float3(lane_view_x[j], lane_view_y[j], lane_view_z[j]) : own; }
+float3 quad_turned(uint j, float3 own) { return (lane_flags[j] & LIVE) != 0u ? float3(lane_turned_x[j], lane_turned_y[j], lane_turned_z[j]) : own; }
 
 uint word_of(uint4 m, uint w) { return w == 3u ? m.w : w == 2u ? m.z : w == 1u ? m.y : m.x; }
 
@@ -904,8 +904,8 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
     }
 
     // Barrier A: positions, view vectors, flags; lane 0's mask words; the round words set.
-    lane_pos[t] = p.pos;
-    lane_view[t] = view_vec;
+    lane_pos_x[t] = p.pos.x; lane_pos_y[t] = p.pos.y; lane_pos_z[t] = p.pos.z;
+    lane_view_x[t] = view_vec.x; lane_view_y[t] = view_vec.y; lane_view_z[t] = view_vec.z;
     lane_flags[t] = (has_pos ? HAS_POS : 0u) | (has_view ? HAS_VIEW : 0u) | (live ? LIVE : 0u);
     if (t == 0u) { lane0_mask[0] = masks.x; lane0_mask[1] = masks.y; lane0_mask[2] = masks.z; lane0_mask[3] = masks.w; }
     if (t < 5u) uniform_round[t] = 0xffffffffu;
@@ -921,7 +921,9 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
         precise float3 qdx = w1 - w0, qdy = w2 - w0;
         p.qdx = qdx; p.qdy = qdy;
     }
-    // 0x1c30-0x1c78 for every round: this lane's element against lane 0's.
+    // 0x1c30-0x1c78 for every round: this lane's element against lane 0's (wave-reduced via 5 explicit scalars).
+    uint r0 = inside ? 0u : 0xffffffffu;
+    uint r1 = r0, r2 = r0, r3 = r0, r4 = r0;
     if (inside) {
         uint bits_word = 0u, next = 0u;
         if (live && (lane_flags[0] & LIVE) != 0u) {
@@ -932,10 +934,31 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
                 if ((wt << 5u) + firstbitlow(bt) == (wz << 5u) + firstbitlow(bz)) bits_word |= 1u << (r & 31u);
                 if (bt != 0u) bt &= bt - 1u; else { wt++; bt = word_of(masks, wt); }
                 if (bz != 0u) bz &= bz - 1u; else { wz++; bz = word_of(m0, wz); }
-                if ((r & 31u) == 31u) { InterlockedAnd(uniform_round[r >> 5u], bits_word); bits_word = 0u; next = (r >> 5u) + 1u; }
+                if ((r & 31u) == 31u) {
+                    uint rw = r >> 5u;
+                    if      (rw == 0u) r0 = bits_word;
+                    else if (rw == 1u) r1 = bits_word;
+                    else if (rw == 2u) r2 = bits_word;
+                    else if (rw == 3u) r3 = bits_word;
+                    else               r4 = bits_word;
+                    bits_word = 0u; next = rw + 1u;
+                }
             }
         }
-        [loop] for (; next < 5u; next++) { InterlockedAnd(uniform_round[next], bits_word); bits_word = 0u; }
+        if      (next == 0u) r0 = bits_word;
+        else if (next == 1u) r1 = bits_word;
+        else if (next == 2u) r2 = bits_word;
+        else if (next == 3u) r3 = bits_word;
+        else if (next == 4u) r4 = bits_word;
+    }
+    uint w0 = WaveActiveBitAnd(r0), w1 = WaveActiveBitAnd(r1), w2 = WaveActiveBitAnd(r2);
+    uint w3 = WaveActiveBitAnd(r3), w4 = WaveActiveBitAnd(r4);
+    if (WaveIsFirstLane()) {
+        if (w0 != 0xffffffffu) InterlockedAnd(uniform_round[0], w0);
+        if (w1 != 0xffffffffu) InterlockedAnd(uniform_round[1], w1);
+        if (w2 != 0xffffffffu) InterlockedAnd(uniform_round[2], w2);
+        if (w3 != 0xffffffffu) InterlockedAnd(uniform_round[3], w3);
+        if (w4 != 0xffffffffu) InterlockedAnd(uniform_round[4], w4);
     }
     // Barrier B: the round words.
     GroupMemoryBarrierWithGroupSync();
@@ -1017,7 +1040,7 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
     }
 
     // Barrier C: the turned normals.
-    lane_turned[t] = float3(r16, r17, r9);
+    lane_turned_x[t] = r16; lane_turned_y[t] = r17; lane_turned_z[t] = r9;
     GroupMemoryBarrierWithGroupSync();
     if (!live) return;
 

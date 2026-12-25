@@ -1996,9 +1996,12 @@ void run_copy(bool inc, uint lx, uint ly)
     if (lx == 0u && ly == 0u) { g_lds[0] = 0u; g_lds[1] = 0xffffffffu; }
     GroupMemoryBarrierWithGroupSync();
     uint key = (ly << 8u) | lx;                                   // 0x3bc
-    if (inc) {
-        InterlockedMin(g_lds[1], (f16_bits(K.z21) << 16u) | key); // 0x3f8
-        InterlockedMax(g_lds[0], (f16_bits(K.dist) << 16u) | key);// 0x400
+    uint my_min = inc ? ((f16_bits(K.z21) << 16u) | key) : 0xffffffffu;
+    uint my_max = inc ? ((f16_bits(K.dist) << 16u) | key) : 0u;
+    uint w_min = WaveActiveMin(my_min), w_max = WaveActiveMax(my_max);
+    if (WaveIsFirstLane()) {
+        if (w_min != 0xffffffffu) InterlockedMin(g_lds[1], w_min); // 0x3f8
+        if (w_max != 0u)          InterlockedMax(g_lds[0], w_max); // 0x400
     }
     GroupMemoryBarrierWithGroupSync();
     uint kmax = g_lds[0], kmin = g_lds[1];                        // 0x40c
