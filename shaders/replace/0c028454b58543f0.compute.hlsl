@@ -11,8 +11,8 @@ ByteAddressBuffer shifts : register(t253, space1);
 static const uint MAX_BYTE = 2147483584u;
 static const uint MAX_ELEM = 134217727u;
 
-groupshared uint g_flags[16];
-groupshared float g_max[16];
+groupshared uint g_flags[32];
+groupshared float g_max[32];
 
 uint load_slot(uint table_base, uint byte_off) {
     return slots.Load(min(table_base + byte_off, MAX_BYTE));

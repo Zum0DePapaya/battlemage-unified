@@ -131,7 +131,6 @@ struct SPIRV_Cross_Input
     uint gl_LocalInvocationIndex : SV_GroupIndex;
 };
 
-groupshared uint _81[512];
 
 uint spvPackHalf2x16(float2 value)
 {

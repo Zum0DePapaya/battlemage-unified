@@ -802,7 +802,15 @@ void comp_main()
                                                 // The candidate: t, its range test against the committed t, barycentrics, kind; culling is the flag's.
                                                 float _9223 = rq.CandidateTriangleRayT();
                                                 uint _9224 = asuint(_9223);
+#ifdef LARP_COMMITTED_GUARD
+                                                float _8268 = rq_tmax;
+                                                [branch] if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+                                                {
+                                                    _8268 = rq.CommittedRayT();
+                                                }
+#else
                                                 float _8268 = (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT) ? rq.CommittedRayT() : rq_tmax;
+#endif
                                                 bool _9226 = 0.0f <= _9223;
                                                 bool _9227 = _9223 < _8268;
                                                 bool _9229 = true;
@@ -1489,7 +1497,11 @@ void comp_main()
                                                     rq.CommitNonOpaqueTriangleHit();
                                                 }
                                             }
+#ifdef LARP_COMMITTED_GUARD
+                                            [branch] if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+#else
                                             if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+#endif
                                             {
                                                 rq1_hit = true;
                                                 rq1_t = rq.CommittedRayT();
@@ -2510,7 +2522,15 @@ void comp_main()
                                                 // The candidate: t, its range test against the committed t, barycentrics, kind; culling is the flag's.
                                                 float _3791 = rq.CandidateTriangleRayT();
                                                 uint _3792 = asuint(_3791);
+#ifdef LARP_COMMITTED_GUARD
+                                                float _2831 = rq_tmax;
+                                                [branch] if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+                                                {
+                                                    _2831 = rq.CommittedRayT();
+                                                }
+#else
                                                 float _2831 = (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT) ? rq.CommittedRayT() : rq_tmax;
+#endif
                                                 bool _3794 = 0.0f <= _3791;
                                                 bool _3795 = _3791 < _2831;
                                                 bool _3797 = true;
@@ -3129,7 +3149,11 @@ void comp_main()
                                                     rq.CommitNonOpaqueTriangleHit();
                                                 }
                                             }
+#ifdef LARP_COMMITTED_GUARD
+                                            [branch] if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+#else
                                             if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+#endif
                                             {
                                                 rq2_hit = true;
                                                 rq2_t = rq.CommittedRayT();
@@ -5291,7 +5315,15 @@ void comp_main()
                                                     rq3_n += 1u;
                                                     float rq_ct = rq.CandidateTriangleRayT();
                                                     // The walk takes a candidate only in [0, the committed t); the query may offer one at it.
+#ifdef LARP_COMMITTED_GUARD
+                                                    float rq_ctmax = rq_tmax;
+                                                    [branch] if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+                                                    {
+                                                        rq_ctmax = rq.CommittedRayT();
+                                                    }
+#else
                                                     float rq_ctmax = (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT) ? rq.CommittedRayT() : rq_tmax;
+#endif
                                                     if (!((0.0f <= rq_ct) && (rq_ct < rq_ctmax)))
                                                     {
                                                         continue;
@@ -5307,7 +5339,11 @@ void comp_main()
                                                         rq.CommitNonOpaqueTriangleHit();
                                                     }
                                                 }
+#ifdef LARP_COMMITTED_GUARD
+                                                [branch] if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+#else
                                                 if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+#endif
                                                 {
                                                     rq3_hit = true;
                                                     rq3_t = rq.CommittedRayT();

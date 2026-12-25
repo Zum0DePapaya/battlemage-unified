@@ -237,7 +237,6 @@ struct SPIRV_Cross_Input
     uint gl_LocalInvocationIndex : SV_GroupIndex;
 };
 
-groupshared uint _67[512];
 #ifdef LARP_COMMITTED_GUARD
 // Sequential traces reuse one query. Keep site-specific flags on the trace.
 static RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> intel_rq;
@@ -826,7 +825,6 @@ void comp_main()
                     }
                     else
                     {
-                        _67[(countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)) << 2u) >> 2u] = 4294967295u;
                         float _2349 = asfloat(_1003);
                         bool _2381 = ((((((0.0f <= _2349) && (!(isnan(_470) || isnan(_470)))) && (!(isnan(_472) || isnan(_472)))) && (!(isnan(_474) || isnan(_474)))) && (!(isnan(_766) || isnan(_766)))) && (!(isnan(_776) || isnan(_776)))) && (!(isnan(_733) || isnan(_733)));
                         if (_2381)
@@ -1140,7 +1138,7 @@ void comp_main()
                                 float _2411 = _2350.CommittedRayT();
                                 bool _2412 = _2350.CommittedTriangleFrontFace();
                                 float2 _2413 = _2350.CommittedTriangleBarycentrics();
-                                float2 _2415 = _2350.CommittedTriangleBarycentrics();
+                                float2 _2415 = _2413;
                                 uint _2417 = _2350.CommittedInstanceContributionToHitGroupIndex();
                                 uint _2418 = _2350.CommittedInstanceIndex();
                                 uint _2419 = _2350.CommittedGeometryIndex();
@@ -2006,7 +2004,6 @@ void comp_main()
                         else
                         {
                             uint _1915 = countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)) << 2u;
-                            _67[_1915 >> 2u] = 4294967295u;
                             float _1918 = asfloat(_1003);
                             bool _1950 = ((((((0.0f <= _1918) && (!(isnan(_470) || isnan(_470)))) && (!(isnan(_472) || isnan(_472)))) && (!(isnan(_474) || isnan(_474)))) && (!(isnan(_766) || isnan(_766)))) && (!(isnan(_776) || isnan(_776)))) && (!(isnan(_733) || isnan(_733)));
                             if (_1950)
@@ -2216,7 +2213,7 @@ void comp_main()
                                     float _1970 = _1919.CommittedRayT();
                                     bool _1971 = _1919.CommittedTriangleFrontFace();
                                     float2 _1972 = _1919.CommittedTriangleBarycentrics();
-                                    float2 _1974 = _1919.CommittedTriangleBarycentrics();
+                                    float2 _1974 = _1972;
                                     uint _1976 = _1919.CommittedInstanceContributionToHitGroupIndex();
                                     uint _1977 = _1919.CommittedInstanceIndex();
                                     uint _1978 = _1919.CommittedGeometryIndex();
@@ -3032,8 +3029,6 @@ void comp_main()
                             uint64_t _1121 = (uint64_t(_483) | (uint64_t(_487 & 65535u) << 32ull)) >> 8ull;
                             uint _1123 = uint(_1121);
                             uint _1125 = uint(_1121 >> 32ull);
-                            uint _1127 = (countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)) << 2u) >> 2u;
-                            _67[_1127] = 4294967295u;
                             float _1130 = asfloat(_1003);
                             bool _1153 = !(isnan(_766) || isnan(_766));
                             bool _1158 = !(isnan(_776) || isnan(_776));
@@ -3349,7 +3344,7 @@ void comp_main()
                                     float _1195 = _1133.CommittedRayT();
                                     bool _1196 = _1133.CommittedTriangleFrontFace();
                                     float2 _1198 = _1133.CommittedTriangleBarycentrics();
-                                    float2 _1200 = _1133.CommittedTriangleBarycentrics();
+                                    float2 _1200 = _1198;
                                     uint _1202 = _1133.CommittedInstanceContributionToHitGroupIndex();
                                     uint _1203 = _1133.CommittedInstanceIndex();
                                     uint _1204 = _1133.CommittedGeometryIndex();
@@ -3479,7 +3474,6 @@ void comp_main()
                                         float _1262 = mad(_1253, _733, _474);
                                         float _1264 = mad(_1253, _776, _472);
                                         uint64_t _1270 = (uint64_t(_481) | (uint64_t(_482 & 65535u) << 32ull)) >> 8ull;
-                                        _67[_1127] = 4294967295u;
                                         bool _1293 = ((((((0.0f <= _1254) && (!(isnan(_1260) || isnan(_1260)))) && (!(isnan(_1264) || isnan(_1264)))) && (!(isnan(_1262) || isnan(_1262)))) && _1153) && _1158) && _1163;
                                         if (_1293)
                                         {
@@ -3686,7 +3680,7 @@ void comp_main()
                                                 float _1314 = _1274.CommittedRayT();
                                                 bool _1315 = _1274.CommittedTriangleFrontFace();
                                                 float2 _1316 = _1274.CommittedTriangleBarycentrics();
-                                                float2 _1318 = _1274.CommittedTriangleBarycentrics();
+                                                float2 _1318 = _1316;
                                                 uint _1320 = _1274.CommittedInstanceContributionToHitGroupIndex();
                                                 uint _1321 = _1274.CommittedInstanceIndex();
                                                 uint _1322 = _1274.CommittedGeometryIndex();
@@ -4786,7 +4780,6 @@ void comp_main()
                             else
                             {
                                 uint _2982 = countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)) << 2u;
-                                _67[_2982 >> 2u] = 4294967295u;
                                 float _2985 = asfloat(_2798);
                                 bool _3017 = ((((((0.0f <= _2985) && (!(isnan(_2794) || isnan(_2794)))) && (!(isnan(_2792) || isnan(_2792)))) && (!(isnan(_2796) || isnan(_2796)))) && (!(isnan(_766) || isnan(_766)))) && (!(isnan(_776) || isnan(_776)))) && (!(isnan(_733) || isnan(_733)));
                                 if (_3017)
@@ -4995,7 +4988,7 @@ void comp_main()
                                         float _3037 = _2986.CommittedRayT();
                                         bool _3038 = _2986.CommittedTriangleFrontFace();
                                         float2 _3039 = _2986.CommittedTriangleBarycentrics();
-                                        float2 _3041 = _2986.CommittedTriangleBarycentrics();
+                                        float2 _3041 = _3039;
                                         uint _3043 = _2986.CommittedInstanceContributionToHitGroupIndex();
                                         uint _3044 = _2986.CommittedInstanceIndex();
                                         uint _3045 = _2986.CommittedGeometryIndex();
@@ -5698,7 +5691,6 @@ void comp_main()
                                     uint _3505 = uint(_3502 >> 32ull);
                                     uint _3506 = countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)) << 2u;
                                     uint _3507 = _3506 >> 2u;
-                                    _67[_3507] = 4294967295u;
                                     float _3509 = asfloat(_3317);
                                     bool _3530 = !(isnan(_766) || isnan(_766));
                                     bool _3535 = !(isnan(_776) || isnan(_776));
@@ -6009,7 +6001,7 @@ void comp_main()
                                             float _3570 = _3510.CommittedRayT();
                                             bool _3571 = _3510.CommittedTriangleFrontFace();
                                             float2 _3572 = _3510.CommittedTriangleBarycentrics();
-                                            float2 _3574 = _3510.CommittedTriangleBarycentrics();
+                                            float2 _3574 = _3572;
                                             uint _3576 = _3510.CommittedInstanceContributionToHitGroupIndex();
                                             uint _3577 = _3510.CommittedInstanceIndex();
                                             uint _3578 = _3510.CommittedGeometryIndex();
@@ -6135,7 +6127,6 @@ void comp_main()
                                                 float _3636 = mad(_3628, _733, _3386);
                                                 float _3637 = mad(_3628, _766, _3363);
                                                 uint64_t _3643 = (uint64_t(_481) | (uint64_t(_482 & 65535u) << 32ull)) >> 8ull;
-                                                _67[_3507] = 4294967295u;
                                                 bool _3666 = ((((((0.0f <= _3629) && (!(isnan(_3637) || isnan(_3637)))) && (!(isnan(_3634) || isnan(_3634)))) && (!(isnan(_3636) || isnan(_3636)))) && _3530) && _3535) && _3540;
                                                 if (_3666)
                                                 {
@@ -6324,7 +6315,7 @@ void comp_main()
                                                         float _3685 = _3647.CommittedRayT();
                                                         bool _3686 = _3647.CommittedTriangleFrontFace();
                                                         float2 _3687 = _3647.CommittedTriangleBarycentrics();
-                                                        float2 _3689 = _3647.CommittedTriangleBarycentrics();
+                                                        float2 _3689 = _3687;
                                                         uint _3691 = _3647.CommittedInstanceContributionToHitGroupIndex();
                                                         uint _3692 = _3647.CommittedInstanceIndex();
                                                         uint _3693 = _3647.CommittedGeometryIndex();
@@ -8471,7 +8462,6 @@ void comp_main()
                     bool _8827;
                     if (0u == _4182)
                     {
-                        _67[(countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)) << 2u) >> 2u] = 4294967295u;
                         bool _6531 = (((((!(isnan(_470) || isnan(_470))) && (!(isnan(_472) || isnan(_472)))) && (!(isnan(_474) || isnan(_474)))) && (!(isnan(_766) || isnan(_766)))) && (!(isnan(_776) || isnan(_776)))) && (!(isnan(_733) || isnan(_733)));
                         if (_6531)
                         {

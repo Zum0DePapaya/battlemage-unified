@@ -1521,7 +1521,11 @@ void comp_main()
                                                             rq.CommitNonOpaqueTriangleHit();
                                                         }
                                                     }
+#ifdef LARP_COMMITTED_GUARD
+                                                    [branch] if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+#else
                                                     if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+#endif
                                                     {
                                                         rq1_hit = true;
                                                         rq1_t = rq.CommittedRayT();
@@ -3485,7 +3489,11 @@ void comp_main()
                                                                 rq.CommitNonOpaqueTriangleHit();
                                                             }
                                                         }
+#ifdef LARP_COMMITTED_GUARD
+                                                        [branch] if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+#else
                                                         if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+#endif
                                                         {
                                                             rq3_hit = true;
                                                             rq3_t = rq.CommittedRayT();
@@ -4215,7 +4223,11 @@ void comp_main()
                                                                             rq.CommitNonOpaqueTriangleHit();
                                                                         }
                                                                     }
+#ifdef LARP_COMMITTED_GUARD
+                                                                    [branch] if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+#else
                                                                     if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+#endif
                                                                     {
                                                                         rq4_hit = true;
                                                                         rq4_t = rq.CommittedRayT();
@@ -6031,7 +6043,11 @@ void comp_main()
                                                             rq.CommitNonOpaqueTriangleHit();
                                                         }
                                                     }
+#ifdef LARP_COMMITTED_GUARD
+                                                    [branch] if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+#else
                                                     if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+#endif
                                                     {
                                                         rq2_hit = true;
                                                         rq2_t = rq.CommittedRayT();
@@ -7924,7 +7940,11 @@ void comp_main()
                                                                 rq.CommitNonOpaqueTriangleHit();
                                                             }
                                                         }
+#ifdef LARP_COMMITTED_GUARD
+                                                        [branch] if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+#else
                                                         if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+#endif
                                                         {
                                                             rq5_hit = true;
                                                             rq5_t = rq.CommittedRayT();
@@ -8612,7 +8632,11 @@ void comp_main()
                                                                             rq.CommitNonOpaqueTriangleHit();
                                                                         }
                                                                     }
+#ifdef LARP_COMMITTED_GUARD
+                                                                    [branch] if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+#else
                                                                     if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+#endif
                                                                     {
                                                                         rq6_hit = true;
                                                                         rq6_t = rq.CommittedRayT();
@@ -11061,7 +11085,11 @@ void comp_main()
                                                                 rq.CommitNonOpaqueTriangleHit();
                                                             }
                                                         }
+#ifdef LARP_COMMITTED_GUARD
+                                                        [branch] if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+#else
                                                         if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+#endif
                                                         {
                                                             rq7_hit = true;
                                                             rq7_t = rq.CommittedRayT();

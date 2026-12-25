@@ -150,6 +150,9 @@ struct SPIRV_Cross_Input
 void comp_main()
 {
     // The march's invariant values, once (header: "The march's table words and constants").
+    // Guarded to flattened group thread 0 to avoid 32-way SLM bank conflicts on march_k[0..246].
+    if ((gl_LocalInvocationID.x | gl_LocalInvocationID.y | gl_LocalInvocationID.z) == 0u)
+    {
     uint4 p_88 = ud[1u];
     uint p_96 = p_88.y;
     uint p_125 = min((((p_96 + 64u) >> 5u) << 2u), 2147483584u);
@@ -714,6 +717,7 @@ void comp_main()
     march_k[244] = asuint(p_7835);
     march_k[245] = (p_7839) ? 1u : 0u;
     march_k[246] = (p_7852) ? 1u : 0u;
+    }
     GroupMemoryBarrierWithGroupSync();
     uint4 _88 = ud[1u];
     uint _96 = _88.y;
