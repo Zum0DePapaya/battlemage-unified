@@ -174,7 +174,7 @@ fn wanted_now() -> u8 {
     wanted_for(
         WANTED.load(Relaxed),
         crate::slfg::live() && crate::dlssfg::asked_count() != 0,
-        crate::xefg::presents(),
+        crate::xefg::xell_active(),
         sleep_enabled,
     )
 }

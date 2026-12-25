@@ -436,6 +436,13 @@ unsafe impl Sync for Host {}
 
 impl Drop for Host {
     fn drop(&mut self) {
+        // Tear down presenter, XeFG, and standalone XeLL strictly before `self.device` drops
+        // (unless the run-ending latch is already raised, where zero `libxell.dll` FFI is allowed).
+        if !ending::latched() {
+            *self.presenter.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            crate::xefg::destroy();
+            crate::xefg::destroy_standalone();
+        }
         // Release this host's pooled device-local bind buffers off-lock before
         // `self.device` drops, leaving any other live `Host` untouched.
         self.bind_spares.drain();
@@ -24732,6 +24739,7 @@ impl Host {
             crate::dlssfg::before_resize();
             crate::slfg::resizing();
             crate::xefg::before_resize();
+            crate::xefg::standalone_on_resize();
             if let Some(proxy) = p.fsr_proxy.as_mut() {
                 proxy.disable(p.swap_chain.as_raw());
             }
@@ -24758,6 +24766,7 @@ impl Host {
             crate::dlssfg::before_resize();
             crate::slfg::resizing();
             crate::xefg::before_resize();
+            crate::xefg::standalone_on_resize();
             if let Some(proxy) = p.fsr_proxy.as_mut() {
                 proxy.disable(p.swap_chain.as_raw());
             }
@@ -24859,15 +24868,17 @@ impl Host {
             }
         }
         let streamline = !xess_fg && crate::slfg::live();
-        // Dynamic SetMaximumFrameLatency before manual FG starts or on live VSync toggle.
+        let sync_interval = HOST_SYNC_INTERVAL.load(Ordering::Relaxed);
+        // Dynamic SetMaximumFrameLatency and standalone XeLL auto-pause before manual FG
+        // starts or when half/third/quarter-rate VSync (`sync_interval > 1`) is active.
         let fg_requested = xess_fg
             || streamline
             || crate::dlssfg::asked_count() > 0
             || crate::dlssfg::generated_each() != 0;
-        p.sync_max_latency(desired_max_latency(
-            HOST_SYNC_INTERVAL.load(Ordering::Relaxed),
-            fg_requested,
-        ));
+        if !crate::xefg::standalone_allowed_for(sync_interval, fg_requested) {
+            crate::xefg::standalone_pause();
+        }
+        p.sync_max_latency(desired_max_latency(sync_interval, fg_requested));
         if !streamline
             && !xess_fg
             && crate::dlssfg::present(
@@ -24887,15 +24898,18 @@ impl Host {
             p.note_presented();
             return Some(false);
         }
-        // Re-check max latency after `dlssfg::present` returns false (e.g. live 2x -> off).
+        // Re-check max latency and standalone XeLL after `dlssfg::present` returns false (e.g. live 2x -> off).
+        let sync_interval = HOST_SYNC_INTERVAL.load(Ordering::Relaxed);
         let fg_after_dlss = xess_fg
             || streamline
             || crate::dlssfg::asked_count() > 0
             || crate::dlssfg::generated_each() != 0;
-        p.sync_max_latency(desired_max_latency(
-            HOST_SYNC_INTERVAL.load(Ordering::Relaxed),
-            fg_after_dlss,
-        ));
+        if p.fsr_proxy.is_none() && crate::xefg::standalone_allowed_for(sync_interval, fg_after_dlss) {
+            crate::xefg::standalone_ensure_active(&self.device);
+        } else {
+            crate::xefg::standalone_pause();
+        }
+        p.sync_max_latency(desired_max_latency(sync_interval, fg_after_dlss));
         if let Some(proxy) = p.fsr_proxy.as_mut() {
             proxy.disable(p.swap_chain.as_raw());
         }
@@ -25171,12 +25185,16 @@ impl Host {
             {
                 let _zone = larp_tracy::zone!("Present wall pacing");
                 let pacing_start = std::time::Instant::now();
+                let mut standalone_present = None;
                 if xess_fg {
                     let _before = larp_tracy::zone!("XeFG before_present");
                     crate::xefg::before_present();
                 } else if streamline {
                     let _before = larp_tracy::zone!("SL before_present");
                     crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
+                } else if p.fsr_proxy.is_none() && crate::xefg::standalone_active() {
+                    let _before = larp_tracy::zone!("XeLL standalone before_present");
+                    standalone_present = crate::xefg::standalone_before_present();
                 }
                 // Case B (and any direct Standard present where Case A skipped blocking):
                 // 0 ms non-blocking drain keeps DXGI's latency semaphore 1:1 with Present.
@@ -25217,6 +25235,9 @@ impl Host {
                 } else if streamline {
                     let _after = larp_tracy::zone!("SL after_present");
                     crate::slfg::after_present();
+                } else if let Some(token) = standalone_present {
+                    let _after = larp_tracy::zone!("XeLL standalone after_present");
+                    crate::xefg::standalone_after_present(token, hr);
                 }
                 // All HRESULTs (including failures) reach this point. No
                 // fallible returns between tagging and this queue signal.
@@ -25397,14 +25418,17 @@ impl Host {
             } else {
                 SwapChainOwner::Standard
             };
-            let (swap_chain, fsr_proxy, waitable_created) = match owner {
-                SwapChainOwner::XeFg => match crate::xefg::swap_chain(&factory, &self.device, graphics_queue, hwnd, &desc) {
-                    Some(chain) => (chain, None, false),
-                    None => {
-                        let (chain, waitable) = create_standard(&mut desc)?;
-                        (chain, None, waitable)
+            let (swap_chain, fsr_proxy, waitable_created, final_standard) = match owner {
+                SwapChainOwner::XeFg => {
+                    crate::xefg::destroy_standalone();
+                    match crate::xefg::swap_chain(&factory, &self.device, graphics_queue, hwnd, &desc) {
+                        Some(chain) => (chain, None, false, false),
+                        None => {
+                            let (chain, waitable) = create_standard(&mut desc)?;
+                            (chain, None, waitable, true)
+                        }
                     }
-                },
+                }
                 SwapChainOwner::Streamline => {
                     let proxied = crate::slfg::swap_chain_factory(&factory).map(|(proxy, queue)| {
                         proxy
@@ -25414,36 +25438,44 @@ impl Host {
                     match proxied {
                         Some(Ok(swap_chain)) => {
                             crate::slfg::swap_chain_made(true, None);
-                            (swap_chain, None, false)
+                            (swap_chain, None, false, false)
                         }
                         failed => {
                             if let Some(Err(e)) = failed {
                                 crate::slfg::swap_chain_made(false, Some(&e));
                             }
                             let (chain, waitable) = create_standard(&mut desc)?;
-                            (chain, None, waitable)
+                            (chain, None, waitable, true)
                         }
                     }
                 }
                 SwapChainOwner::FsrProxy => {
                     match crate::fsrfg::Proxy::create(self.is_amd(), &factory, graphics_queue, hwnd, &desc) {
-                        Some((chain, proxy)) => (chain, Some(proxy), false),
+                        Some((chain, proxy)) => (chain, Some(proxy), false, false),
                         None => {
                             let (chain, waitable) = create_standard(&mut desc)?;
-                            (chain, None, waitable)
+                            (chain, None, waitable, true)
                         }
                     }
                 }
                 SwapChainOwner::Standard => {
                     let (chain, waitable) = create_standard(&mut desc)?;
-                    (chain, None, waitable)
+                    (chain, None, waitable, true)
                 }
             };
             WAITABLE_SWAPCHAIN.store(waitable_created, Ordering::Release);
             ACTIVE_SWAP_BUFFERS.store(desc.BufferCount, Ordering::Release);
-            let fg_active = crate::dlssfg::asked_count() > 0 || crate::dlssfg::generated_each() != 0;
-            let initial_max_latency =
-                desired_max_latency(HOST_SYNC_INTERVAL.load(Ordering::Relaxed), fg_active);
+            let sync_interval = HOST_SYNC_INTERVAL.load(Ordering::Relaxed);
+            let fg_active = crate::xefg::presents()
+                || crate::slfg::live()
+                || crate::dlssfg::asked_count() > 0
+                || crate::dlssfg::generated_each() != 0;
+            if final_standard && crate::xefg::standalone_allowed_for(sync_interval, fg_active) {
+                crate::xefg::standalone_ensure_active(&self.device);
+            } else {
+                crate::xefg::standalone_pause();
+            }
+            let initial_max_latency = desired_max_latency(sync_interval, fg_active);
             let (latency_waitable, max_latency) = if waitable_created {
                 if let Err(e) = swap_chain.SetMaximumFrameLatency(initial_max_latency) {
                     tracing::warn!(

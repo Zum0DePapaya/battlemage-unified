@@ -20,21 +20,25 @@
 //! - **Single Swapchain Owner:** When XeFG owns the swap chain, `dlssfg`, `slfg`, and
 //!   `fsrfg::Proxy` stay off; Anti-Lag 2 yields via [`on`].
 
+use std::collections::VecDeque;
 use std::ffi::{CStr, c_char, c_void};
 use std::mem::{offset_of, size_of};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_STATES, ID3D12CommandQueue, ID3D12Device, ID3D12Resource,
 };
-use windows::Win32::Graphics::Dxgi::{DXGI_SWAP_CHAIN_DESC1, IDXGIFactory2, IDXGISwapChain3, IDXGISwapChain4};
-use windows::core::{GUID, Interface};
+use windows::Win32::Graphics::Dxgi::{
+    DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_SWAP_CHAIN_DESC1, IDXGIFactory2,
+    IDXGISwapChain3, IDXGISwapChain4,
+};
+use windows::core::{GUID, HRESULT, Interface};
 
 use crate::dlssfg::XefgInputs;
 use crate::host::HostList;
@@ -135,7 +139,7 @@ struct Properties {
 
 /// `xefg_swapchain_version_t` and `xell_version_t` (identical 8-byte layout).
 #[repr(C)]
-#[derive(Default)]
+#[derive(Clone, Copy, Default, Debug)]
 struct Version {
     major: u16,
     minor: u16,
@@ -200,6 +204,21 @@ const _: () = {
     assert!(offset_of!(SleepParams, bits) == 4);
 };
 
+#[derive(Clone, Copy)]
+struct XellApi {
+    create: unsafe extern "C" fn(*mut c_void, *mut Handle) -> i32,
+    destroy: unsafe extern "C" fn(Handle) -> i32,
+    set_sleep_mode: unsafe extern "C" fn(Handle, *const SleepParams) -> i32,
+    get_sleep_mode: Option<unsafe extern "C" fn(Handle, *mut SleepParams) -> i32>,
+    sleep: unsafe extern "C" fn(Handle, u32) -> i32,
+    marker: unsafe extern "C" fn(Handle, u32, i32) -> i32,
+}
+
+// SAFETY: plain function pointers into DLLs that remain loaded for the process lifetime.
+unsafe impl Send for XellApi {}
+// SAFETY: as above.
+unsafe impl Sync for XellApi {}
+
 struct Api {
     create: unsafe extern "C" fn(*mut c_void, *mut Handle) -> i32,
     destroy: unsafe extern "C" fn(Handle) -> i32,
@@ -227,7 +246,7 @@ struct Api {
     xell_destroy: unsafe extern "C" fn(Handle) -> i32,
     xell_sleep_mode: unsafe extern "C" fn(Handle, *const SleepParams) -> i32,
     xell_sleep: unsafe extern "C" fn(Handle, u32) -> i32,
-    xell_marker: unsafe extern "C" fn(Handle, u32, u32) -> i32,
+    xell_marker: unsafe extern "C" fn(Handle, u32, i32) -> i32,
 }
 
 // SAFETY: plain function pointers into DLLs that remain loaded for the process lifetime.
@@ -236,6 +255,8 @@ unsafe impl Send for Api {}
 unsafe impl Sync for Api {}
 
 static API: OnceLock<Result<Api, String>> = OnceLock::new();
+static XELL_API: OnceLock<Result<XellApi, String>> = OnceLock::new();
+static XELL_LOADED_DIR: OnceLock<PathBuf> = OnceLock::new();
 static VERSION: OnceLock<String> = OnceLock::new();
 static XELL_VERSION: OnceLock<String> = OnceLock::new();
 
@@ -567,70 +588,190 @@ fn version_gate(fg: Option<Version>, xell: Option<Version>) -> Result<(String, S
     Ok((label(&fg), label(&xell)))
 }
 
+fn xell_version_gate(xell: Option<Version>) -> Result<String, String> {
+    let Some(xell) = xell else {
+        return Err("libxell.dll version query missing or failed".to_owned());
+    };
+    let label = format!("{}.{}.{}", xell.major, xell.minor, xell.patch);
+    if xell.major != 1 || xell.minor < 3 {
+        return Err(format!("libxell.dll {label} requires ABI major 1, minor >= 3"));
+    }
+    Ok(label)
+}
+
 fn sleep_mode_ok(code: i32) -> bool {
     code == SUCCESS
 }
 
-fn load_from_dir(dir: &Path) -> Result<Api, String> {
-    use windows_sys::Win32::System::LibraryLoader::{
-        GetProcAddress, LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW,
-    };
-    // Unload rejected candidates before the next directory resolves its XeLL dependency.
-    struct Library(Handle);
-    impl Drop for Library {
-        fn drop(&mut self) {
-            // SAFETY: each guard owns one successful LoadLibraryExW reference.
-            unsafe { windows_sys::Win32::Foundation::FreeLibrary(self.0) };
-        }
+// Unload rejected candidates before the next directory resolves its XeLL dependency.
+struct Library(Handle);
+
+impl Drop for Library {
+    fn drop(&mut self) {
+        // SAFETY: each guard owns one successful LoadLibraryExW reference.
+        unsafe { windows_sys::Win32::Foundation::FreeLibrary(self.0) };
     }
-    let open = |name: &str| -> Result<Library, String> {
-        let path = dir.join(name);
-        if !path.is_file() {
-            return Err(format!("no {}", path.display()));
-        }
-        let w = wide(&path);
-        // SAFETY: NUL-terminated absolute path.
-        let module = unsafe { LoadLibraryExW(w.as_ptr(), null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH) };
-        if module.is_null() {
-            Err(format!("{} did not load ({})", path.display(), std::io::Error::last_os_error()))
-        } else {
-            Ok(Library(module))
-        }
+}
+
+fn open_dll(dir: &Path, name: &str) -> Result<Library, String> {
+    use windows_sys::Win32::System::LibraryLoader::{
+        LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW,
     };
-    // Always load `libxell.dll` BEFORE `libxess_fg.dll` so XeFG resolves its XeLL dependency
-    // from the exact same folder.
-    let xell = open("libxell.dll")?;
-    let fg = open("libxess_fg.dll")?;
-    let find = |m: &Library, name: &CStr| -> Result<usize, String> {
-        // SAFETY: a loaded module and a NUL-terminated export name.
-        unsafe { GetProcAddress(m.0, name.as_ptr().cast()) }
-            .map(|f| f as usize)
-            .ok_or_else(|| format!("missing export {}", name.to_string_lossy()))
-    };
+    let path = dir.join(name);
+    if !path.is_file() {
+        return Err(format!("no {}", path.display()));
+    }
+    let w = wide(&path);
+    // SAFETY: NUL-terminated absolute path.
+    let module = unsafe { LoadLibraryExW(w.as_ptr(), null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH) };
+    if module.is_null() {
+        Err(format!("{} did not load ({})", path.display(), std::io::Error::last_os_error()))
+    } else {
+        Ok(Library(module))
+    }
+}
+
+fn find_export(m: &Library, name: &CStr) -> Result<usize, String> {
+    // SAFETY: a loaded module and a NUL-terminated export name.
+    unsafe { windows_sys::Win32::System::LibraryLoader::GetProcAddress(m.0, name.as_ptr().cast()) }
+        .map(|f| f as usize)
+        .ok_or_else(|| format!("missing export {}", name.to_string_lossy()))
+}
+
+fn query_version(m: &Library, name: &CStr) -> Option<Version> {
+    let addr = find_export(m, name).ok()?;
+    // SAFETY: both version exports take the same 8-byte stack output.
+    let get: unsafe extern "C" fn(*mut Version) -> i32 = unsafe { std::mem::transmute(addr) };
+    let mut version = Version::default();
+    // SAFETY: stack out-pointer matches `xell_version_t` / `xefg_swapchain_version_t`.
+    (unsafe { get(&mut version) } == SUCCESS).then_some(version)
+}
+
+fn resolve_xell_api(xell: &Library) -> Result<XellApi, String> {
     macro_rules! f {
-        ($m:expr, $n:literal) => {
+        ($n:literal) => {
             // SAFETY: the SDK's export signature matches the field type.
-            unsafe { std::mem::transmute::<usize, _>(find(&$m, $n)?) }
+            unsafe { std::mem::transmute::<usize, _>(find_export(xell, $n)?) }
         };
     }
     macro_rules! opt_f {
-        ($m:expr, $n:literal) => {
-            find(&$m, $n).ok().map(|addr| {
+        ($n:literal) => {
+            find_export(xell, $n).ok().map(|addr| {
                 // SAFETY: the SDK's export signature matches the field type.
                 unsafe { std::mem::transmute::<usize, _>(addr) }
             })
         };
     }
-    let query = |get: Option<unsafe extern "C" fn(*mut Version) -> i32>| {
-        let get = get?;
-        let mut version = Version::default();
-        // SAFETY: both version exports take the same 8-byte stack output.
-        (unsafe { get(&mut version) } == SUCCESS).then_some(version)
+    Ok(XellApi {
+        create: f!(c"xellD3D12CreateContext"),
+        destroy: f!(c"xellDestroyContext"),
+        set_sleep_mode: f!(c"xellSetSleepMode"),
+        get_sleep_mode: opt_f!(c"xellGetSleepMode"),
+        sleep: f!(c"xellSleep"),
+        marker: f!(c"xellAddMarkerData"),
+    })
+}
+
+fn load_xell_from_dir(dir: &Path, require_paired_fg: bool) -> Result<XellApi, String> {
+    let xell = open_dll(dir, "libxell.dll")?;
+    let xell_ver = query_version(&xell, c"xellGetVersion");
+    let xell_version = if require_paired_fg {
+        let fg = open_dll(dir, "libxess_fg.dll")?;
+        let fg_ver = query_version(&fg, c"xefgSwapChainGetVersion");
+        let (_, xell_label) = version_gate(fg_ver, xell_ver)?;
+        // `fg` drops here, unloading the temporary version probe while keeping `xell`.
+        xell_label
+    } else {
+        xell_version_gate(xell_ver)?
     };
+    let api = resolve_xell_api(&xell)?;
+    std::mem::forget(xell);
+    let _ = XELL_LOADED_DIR.set(dir.to_path_buf());
+    let _ = XELL_VERSION.set(xell_version);
+    tracing::info!(
+        dir = %dir.display(),
+        xell = XELL_VERSION.get().map_or("?", String::as_str),
+        paired = require_paired_fg,
+        get_sleep_mode = api.get_sleep_mode.is_some(),
+        "XeLL: library loaded"
+    );
+    Ok(api)
+}
+
+fn load_xell() -> Result<XellApi, String> {
+    if !supported() {
+        return Err("unsupported GPU vendor or Wine/Proton runtime".to_owned());
+    }
+    if let Some(dir) = XELL_LOADED_DIR.get() {
+        return load_xell_from_dir(dir, false);
+    }
+    let dirs = crate::xess::search_dirs();
+    let mut errors = Vec::new();
+    // Pass 1 (Preferred): directory containing BOTH `libxell.dll` and `libxess_fg.dll` passing 1.3+ gate.
+    for dir in &dirs {
+        if dir.join("libxell.dll").is_file() && dir.join("libxess_fg.dll").is_file() {
+            match load_xell_from_dir(dir, true) {
+                Ok(api) => return Ok(api),
+                Err(e) => errors.push(e),
+            }
+        }
+    }
+    // Pass 2 (Fallback): standalone `libxell.dll` passing 1.3+ gate.
+    for dir in &dirs {
+        if dir.join("libxell.dll").is_file() {
+            match load_xell_from_dir(dir, false) {
+                Ok(api) => return Ok(api),
+                Err(e) => errors.push(e),
+            }
+        }
+    }
+    Err(if errors.is_empty() {
+        "no libxell.dll found in search directories".to_owned()
+    } else {
+        errors.join("; ")
+    })
+}
+
+fn xell_api() -> Option<&'static XellApi> {
+    if !supported() {
+        return None;
+    }
+    match XELL_API.get_or_init(load_xell) {
+        Ok(api) => Some(api),
+        Err(why) => {
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Relaxed) {
+                tracing::info!(why, "XeLL standalone: library not loaded; presenting without it");
+            }
+            None
+        }
+    }
+}
+
+fn load_from_dir(dir: &Path) -> Result<Api, String> {
+    // Always load `libxell.dll` BEFORE `libxess_fg.dll` so XeFG resolves its XeLL dependency
+    // from the exact same folder.
+    let xell = open_dll(dir, "libxell.dll")?;
+    let fg = open_dll(dir, "libxess_fg.dll")?;
+    macro_rules! f {
+        ($m:expr, $n:literal) => {
+            // SAFETY: the SDK's export signature matches the field type.
+            unsafe { std::mem::transmute::<usize, _>(find_export(&$m, $n)?) }
+        };
+    }
+    macro_rules! opt_f {
+        ($m:expr, $n:literal) => {
+            find_export(&$m, $n).ok().map(|addr| {
+                // SAFETY: the SDK's export signature matches the field type.
+                unsafe { std::mem::transmute::<usize, _>(addr) }
+            })
+        };
+    }
     let (fg_version, xell_version) = version_gate(
-        query(opt_f!(fg, c"xefgSwapChainGetVersion")),
-        query(opt_f!(xell, c"xellGetVersion")),
+        query_version(&fg, c"xefgSwapChainGetVersion"),
+        query_version(&xell, c"xellGetVersion"),
     )?;
+    let xell_api = resolve_xell_api(&xell)?;
     let api = Api {
         create: f!(fg, c"xefgSwapChainD3D12CreateContext"),
         destroy: f!(fg, c"xefgSwapChainDestroy"),
@@ -646,14 +787,16 @@ fn load_from_dir(dir: &Path) -> Result<Api, String> {
         tag_constants: f!(fg, c"xefgSwapChainTagFrameConstants"),
         set_present_id: f!(fg, c"xefgSwapChainSetPresentId"),
         last_status: f!(fg, c"xefgSwapChainGetLastPresentStatus"),
-        xell_create: f!(xell, c"xellD3D12CreateContext"),
-        xell_destroy: f!(xell, c"xellDestroyContext"),
-        xell_sleep_mode: f!(xell, c"xellSetSleepMode"),
-        xell_sleep: f!(xell, c"xellSleep"),
-        xell_marker: f!(xell, c"xellAddMarkerData"),
+        xell_create: xell_api.create,
+        xell_destroy: xell_api.destroy,
+        xell_sleep_mode: xell_api.set_sleep_mode,
+        xell_sleep: xell_api.sleep,
+        xell_marker: xell_api.marker,
     };
     // Only a complete pair may back the process-lifetime API and version strings.
     std::mem::forget((fg, xell));
+    let _ = XELL_LOADED_DIR.set(dir.to_path_buf());
+    let _ = XELL_API.set(Ok(xell_api));
     let _ = VERSION.set(fg_version);
     let _ = XELL_VERSION.set(xell_version);
     tracing::info!(
@@ -669,6 +812,9 @@ fn load_from_dir(dir: &Path) -> Result<Api, String> {
 fn load() -> Result<Api, String> {
     if !supported() {
         return Err("unsupported GPU vendor or Wine/Proton runtime".to_owned());
+    }
+    if let Some(dir) = XELL_LOADED_DIR.get() {
+        return load_from_dir(dir);
     }
     let mut errors = Vec::new();
     for dir in crate::xess::search_dirs() {
@@ -1006,12 +1152,15 @@ pub(crate) fn swap_chain(
         ui_mode = if params.ui_mode == UI_MODE_BACKBUFFER_HUDLESS { "backbuffer_hudless" } else { "auto" },
         "XeSS frame generation: its swap chain presents"
     );
-    let next_id = presenter();
+    let mut next_id = presenter();
+    let start = (*next_id).max(NEXT_XELL_ID.load(Relaxed)).max(1);
+    NEXT_XELL_ID.fetch_max(start.saturating_add(1), Relaxed);
+    *next_id = start;
     let mut running = held();
     *running = Some(Running {
         fg,
         xell,
-        cycle: MarkerCycle::new(*next_id),
+        cycle: MarkerCycle::new(start),
         flags,
         ui_mode: params.ui_mode,
         interpolated: active_interpolated,
@@ -1058,7 +1207,16 @@ pub(crate) fn destroy() {
     drop(running);
     LAST_SHOWN_PER_FRAME.store(1, Relaxed);
     let Some(mut r) = taken else { return };
-    *next_id = r.cycle.next_unused_id();
+    let next = r.cycle.next_unused_id().max(1);
+    let prev = *next_id;
+    *next_id = next;
+    if next < prev {
+        // u32 wrapped while XeFG ran: store directly and bump generation so tokens never collide.
+        NEXT_XELL_ID.store(next, Relaxed);
+        NEXT_GENERATION.fetch_add(1, Relaxed);
+    } else {
+        NEXT_XELL_ID.fetch_max(next, Relaxed);
+    }
     let Some(api) = api() else { return };
     set_enabled(api, &mut r, false);
     // SAFETY: swap chain COM references have been released and GPU settled by caller.
@@ -1405,7 +1563,7 @@ impl Running {
     fn mark_id(&mut self, api: &Api, id: u32, marker: u32, close_submit: bool) -> bool {
         tracing::trace!(id, marker, generation = self.cycle.generation, "XeLL marker");
         // SAFETY: RUNNING pins XeLL and serializes each transition with its SDK call.
-        if unsafe { (api.xell_marker)(self.xell, id, marker) } != SUCCESS {
+        if unsafe { (api.xell_marker)(self.xell, id, marker as i32) } != SUCCESS {
             if marker == XELL_PRESENT_START || marker == XELL_PRESENT_END {
                 self.cycle.present_marked = false;
             }
@@ -1449,19 +1607,674 @@ fn try_marker_id(
     None
 }
 
+/// Shared monotonic XeLL frame ID across Standalone XeLL <-> XeFG (skips `0`).
+static NEXT_XELL_ID: AtomicU32 = AtomicU32::new(1);
+
+fn alloc_xell_id_from(counter: &AtomicU32) -> u32 {
+    loop {
+        let cur = counter.load(Relaxed);
+        let id = if cur == 0 { 1 } else { cur };
+        let next = if id == u32::MAX { 1 } else { id + 1 };
+        if counter.compare_exchange_weak(cur, next, Relaxed, Relaxed).is_ok() {
+            return id;
+        }
+    }
+}
+
+fn alloc_xell_id() -> u32 {
+    alloc_xell_id_from(&NEXT_XELL_ID)
+}
+
+/// 16-slot evidence ring tracking confirmed XeLL marker emissions per frame ID.
+#[derive(Default)]
+struct EvidenceRing([Option<(u32, u8)>; 16]);
+
+impl EvidenceRing {
+    /// Unconditionally overwrites slot `id & 15`, clearing any stale bits from `id - 16`.
+    fn record_sim_start(&mut self, id: u32) {
+        self.0[(id as usize) & 15] = Some((id, 1u8 << XELL_SIMULATION_START));
+    }
+
+    /// Sets marker bit `m` ONLY if slot `id & 15` currently belongs to `id`.
+    fn record_marker(&mut self, id: u32, marker: u32) {
+        if let Some((seen, mask)) = &mut self.0[(id as usize) & 15]
+            && *seen == id
+        {
+            *mask |= 1u8 << marker;
+        }
+    }
+
+    /// Returns the confirmed marker bitmask for `id` (or `0` on collision/miss).
+    fn mask(&self, id: u32) -> u8 {
+        self.0[(id as usize) & 15]
+            .filter(|(seen, _)| *seen == id)
+            .map_or(0, |(_, mask)| mask)
+    }
+
+    fn clear(&mut self) {
+        self.0 = [None; 16];
+    }
+}
+
+/// 3-stage pipeline linking update tick -> frameheap flip -> render post -> submit -> present.
+#[derive(Default)]
+struct StandalonePipeline {
+    tick: Option<u32>,
+    flipped: Option<u32>,
+    staged: Option<u32>,
+    posted: VecDeque<Option<u32>>,
+    rendering: Option<u32>,
+}
+
+impl StandalonePipeline {
+    fn on_sim_start(&mut self, id: u32) {
+        self.tick = Some(id);
+        self.flipped = None;
+    }
+
+    fn on_sim_start_failed(&mut self, id: u32) {
+        if self.tick == Some(id) {
+            self.tick = None;
+        }
+    }
+
+    fn on_sim_end(&mut self, id: u32) -> bool {
+        if self.tick == Some(id) {
+            self.tick = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn on_frame_built(&mut self) {
+        if let Some(id) = self.tick
+            && self.flipped != Some(id)
+        {
+            self.flipped = Some(id);
+            self.staged = Some(id);
+        }
+    }
+
+    fn on_frame_posted(&mut self, token: u64) {
+        let s = self.staged.take();
+        if token != 0 {
+            return;
+        }
+        if self.posted.len() >= 8 {
+            self.posted.clear();
+        }
+        self.posted.push_back(s);
+    }
+
+    fn on_render_submit_start(&mut self) -> Option<u32> {
+        let id = self.posted.pop_front().flatten();
+        self.rendering = id;
+        id
+    }
+
+    fn clear_for_resize(&mut self) {
+        self.posted.clear();
+        self.rendering = None;
+    }
+
+    fn clear_all(&mut self) {
+        self.tick = None;
+        self.flipped = None;
+        self.staged = None;
+        self.posted.clear();
+        self.rendering = None;
+    }
+}
+
+/// Unwind-safe RAII guard tracking in-flight lock-free `xellSleep` calls.
+struct SleepGuard<'a>(&'a AtomicU32);
+
+impl<'a> SleepGuard<'a> {
+    fn enter(counter: &'a AtomicU32) -> Self {
+        counter.fetch_add(1, Acquire);
+        Self(counter)
+    }
+}
+
+impl Drop for SleepGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Release);
+    }
+}
+
+struct StandaloneXell {
+    api: &'static XellApi,
+    handle: Handle,
+    generation: u64,
+    pipeline: Mutex<StandalonePipeline>,
+    evidence: Mutex<EvidenceRing>,
+    ffi_lock: Mutex<()>,
+    sleep_failures: AtomicU32,
+    low_latency_on: AtomicBool,
+    device_lost: AtomicBool,
+}
+
+// SAFETY: `StandaloneXell` coordinates access to `handle` via `ffi_lock` (markers & sleep mode),
+// `STANDALONE_IN_FLIGHT_SLEEP` (lock-free `xellSleep` excluded from `xellSetSleepMode` & `Drop`),
+// and `Arc` refcounting so `Drop` only runs with sole ownership.
+unsafe impl Send for StandaloneXell {}
+// SAFETY: as above.
+unsafe impl Sync for StandaloneXell {}
+
+impl Drop for StandaloneXell {
+    fn drop(&mut self) {
+        if !self.device_lost.load(Acquire) && !crate::host::ending_latched() {
+            // SAFETY: sole remaining owner (`Arc::strong_count == 0`), device alive, not ending.
+            let code = unsafe { (self.api.destroy)(self.handle) };
+            if code != SUCCESS {
+                tracing::warn!(code, "XeLL standalone: xellDestroyContext returned non-zero status");
+            }
+        }
+    }
+}
+
+impl StandaloneXell {
+    fn try_mark(&self, id: u32, marker: u32) -> bool {
+        if crate::host::ending_latched() || self.device_lost.load(Acquire) {
+            return false;
+        }
+        let Some(_ffi) = marker_lock(&self.ffi_lock, &STANDALONE_MARKER_BUSY) else {
+            return false;
+        };
+        tracing::trace!(id, marker, generation = self.generation, "XeLL standalone marker");
+        // SAFETY: live XeLL context, device alive, and `ffi_lock` serializes marker FFI.
+        let code = unsafe { (self.api.marker)(self.handle, id, marker as i32) };
+        if code != SUCCESS {
+            MARKER_ERRORS.fetch_add(1, Relaxed);
+            return false;
+        }
+        true
+    }
+}
+
+// Lock order: `STANDALONE` (leaf clone/take ONLY, never held across FFI) ->
+// `StandaloneXell::pipeline` / `evidence` / `ffi_lock` (each strictly leaf; never nested).
+// Zero locks are held across `xellSleep` or `host::settle_for_suspend()`.
+static STANDALONE: Mutex<Option<Arc<StandaloneXell>>> = Mutex::new(None);
+static STANDALONE_ACTIVE: AtomicBool = AtomicBool::new(false);
+static STANDALONE_UNAVAILABLE: AtomicBool = AtomicBool::new(false);
+static STANDALONE_NEEDS_DISABLE: AtomicBool = AtomicBool::new(false);
+static STANDALONE_IN_FLIGHT_SLEEP: AtomicU32 = AtomicU32::new(0);
+static STANDALONE_MARKER_BUSY: AtomicU64 = AtomicU64::new(0);
+
+/// Pure policy gate: standalone XeLL is allowed ONLY on VRR (`0`) or full-rate VSync (`1`)
+/// with no frame generation backend active. Half/third/quarter-rate VSync (`2..=4`) auto-pauses
+/// standalone XeLL so `Present(sync_interval, 0)` + Waitable SwapChain `MaxFrameLatency(1)` +
+/// `vsync_owns_flip` own the multi-VBlank cadence without XeLL estimator conflict.
+pub(crate) fn standalone_allowed_for(sync_interval: u32, fg_active: bool) -> bool {
+    sync_interval <= 1 && !fg_active
+}
+
+/// Whether standalone Intel XeLL low-latency pacing is active.
+pub(crate) fn standalone_active() -> bool {
+    STANDALONE_ACTIVE.load(Acquire)
+}
+
+/// Whether any Intel XeLL backend (XeFG-integrated or standalone) is active.
+pub(crate) fn xell_active() -> bool {
+    presents() || standalone_active()
+}
+
+fn verify_sleep_mode_enabled(api: &XellApi, handle: Handle) -> bool {
+    let Some(get_mode) = api.get_sleep_mode else {
+        return true;
+    };
+    let mut actual = SleepParams { minimum_interval_us: 0, bits: 0 };
+    // SAFETY: live XeLL handle and stack out-pointer.
+    let code = unsafe { get_mode(handle, &mut actual) };
+    if code != SUCCESS || (actual.bits & 1) == 0 {
+        tracing::warn!(
+            code,
+            bits = format_args!("{:#x}", actual.bits),
+            "XeLL standalone: xellGetSleepMode did not confirm low-latency bit 0; disabling"
+        );
+        return false;
+    }
+    true
+}
+
+fn detach_standalone(unavailable: bool) {
+    STANDALONE_ACTIVE.store(false, Release);
+    STANDALONE_NEEDS_DISABLE.store(false, Release);
+    if unavailable {
+        STANDALONE_UNAVAILABLE.store(true, Release);
+    }
+    let taken = STANDALONE.lock().unwrap_or_else(|e| e.into_inner()).take();
+    drop(taken);
+}
+
+/// Initializes or resumes standalone Intel XeLL on a native Windows Intel `Standard` swapchain
+/// when `standalone_allowed_for(sync_interval, fg_active)` holds.
+pub(crate) fn standalone_ensure_active(device: &ID3D12Device) {
+    if !supported()
+        || STANDALONE_UNAVAILABLE.load(Acquire)
+        || STANDALONE_ACTIVE.load(Acquire)
+        || presents()
+        || crate::host::ending_latched()
+    {
+        return;
+    }
+    standalone_ensure_active_slow(device);
+}
+
+#[cold]
+fn standalone_ensure_active_slow(device: &ID3D12Device) {
+    let existing = STANDALONE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(ll) = existing {
+        if STANDALONE_IN_FLIGHT_SLEEP.load(Acquire) != 0 {
+            return;
+        }
+        if !ll.low_latency_on.load(Acquire) {
+            // Intel XeLL SDK 1.3 Dev Guide: drain GPU queues before xellSetSleepMode (outside ffi_lock).
+            crate::host::settle_for_suspend();
+            let _ffi = ll.ffi_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if crate::host::ending_latched() || presents() || STANDALONE_UNAVAILABLE.load(Acquire) {
+                return;
+            }
+            if STANDALONE_IN_FLIGHT_SLEEP.load(Acquire) != 0 {
+                return;
+            }
+            if !ll.low_latency_on.load(Acquire) {
+                // SAFETY: live handle, GPU drained, zero in-flight sleep, ffi_lock held.
+                let code = unsafe {
+                    (ll.api.set_sleep_mode)(
+                        ll.handle,
+                        &SleepParams { minimum_interval_us: 0, bits: 1 },
+                    )
+                };
+                if !sleep_mode_ok(code) {
+                    tracing::warn!(code, "XeLL standalone: resume xellSetSleepMode(on) failed; disabling");
+                    drop(_ffi);
+                    detach_standalone(true);
+                    return;
+                }
+                if !verify_sleep_mode_enabled(ll.api, ll.handle) {
+                    drop(_ffi);
+                    detach_standalone(true);
+                    return;
+                }
+                ll.low_latency_on.store(true, Release);
+            }
+        }
+        ll.pipeline.lock().unwrap_or_else(|e| e.into_inner()).clear_all();
+        ll.evidence.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        ll.sleep_failures.store(0, Relaxed);
+        STANDALONE_NEEDS_DISABLE.store(false, Release);
+        STANDALONE_ACTIVE.store(true, Release);
+        tracing::info!("XeLL standalone: resumed (low-latency mode on)");
+        return;
+    }
+
+    if STANDALONE_IN_FLIGHT_SLEEP.load(Acquire) != 0 {
+        return;
+    }
+    let Some(api) = xell_api() else {
+        STANDALONE_UNAVAILABLE.store(true, Release);
+        return;
+    };
+    // Intel XeLL SDK 1.3 Dev Guide: drain GPU queues before xellSetSleepMode (outside ffi_lock).
+    crate::host::settle_for_suspend();
+    if crate::host::ending_latched()
+        || presents()
+        || STANDALONE_UNAVAILABLE.load(Acquire)
+        || STANDALONE_IN_FLIGHT_SLEEP.load(Acquire) != 0
+    {
+        return;
+    }
+    let mut handle = null_mut();
+    // SAFETY: live host D3D12 device and stack out-pointer.
+    let create_code = unsafe { (api.create)(device.as_raw(), &mut handle) };
+    if create_code != SUCCESS || handle.is_null() {
+        STANDALONE_UNAVAILABLE.store(true, Release);
+        tracing::warn!(code = create_code, "XeLL standalone: xellD3D12CreateContext failed; disabling");
+        return;
+    }
+    // SAFETY: newly created XeLL handle, GPU drained above.
+    let sleep_code = unsafe {
+        (api.set_sleep_mode)(handle, &SleepParams { minimum_interval_us: 0, bits: 1 })
+    };
+    if !sleep_mode_ok(sleep_code) {
+        if !crate::host::ending_latched() {
+            // SAFETY: unpublished handle.
+            unsafe { (api.destroy)(handle) };
+        }
+        STANDALONE_UNAVAILABLE.store(true, Release);
+        tracing::warn!(code = sleep_code, "XeLL standalone: xellSetSleepMode refused; disabling");
+        return;
+    }
+    if !verify_sleep_mode_enabled(api, handle) {
+        if !crate::host::ending_latched() {
+            // SAFETY: unpublished handle.
+            unsafe { (api.destroy)(handle) };
+        }
+        STANDALONE_UNAVAILABLE.store(true, Release);
+        return;
+    }
+    let ll = Arc::new(StandaloneXell {
+        api,
+        handle,
+        generation: NEXT_GENERATION.fetch_add(1, Relaxed),
+        pipeline: Mutex::new(StandalonePipeline::default()),
+        evidence: Mutex::new(EvidenceRing::default()),
+        ffi_lock: Mutex::new(()),
+        sleep_failures: AtomicU32::new(0),
+        low_latency_on: AtomicBool::new(true),
+        device_lost: AtomicBool::new(false),
+    });
+    let mut slot = STANDALONE.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.is_some()
+        || presents()
+        || STANDALONE_UNAVAILABLE.load(Acquire)
+        || crate::host::ending_latched()
+    {
+        drop(slot);
+        drop(ll);
+        return;
+    }
+    *slot = Some(ll);
+    drop(slot);
+    STANDALONE_NEEDS_DISABLE.store(false, Release);
+    STANDALONE_ACTIVE.store(true, Release);
+    tracing::info!(
+        version = XELL_VERSION.get().map_or("?", String::as_str),
+        get_sleep_mode_verified = api.get_sleep_mode.is_some(),
+        "XeLL standalone: initialized and low-latency mode enabled"
+    );
+}
+
+/// Non-blocking, deadlock-free pause for standalone XeLL (when `sync_interval > 1` or any FG
+/// backend activates). Clears active state immediately without waiting for an in-flight
+/// `xellSleep` before `Present`, and disables `xellSetSleepMode` once `IN_FLIGHT_SLEEP == 0`.
+pub(crate) fn standalone_pause() {
+    if !STANDALONE_ACTIVE.load(Acquire) && !STANDALONE_NEEDS_DISABLE.load(Acquire) {
+        return;
+    }
+    if STANDALONE_ACTIVE.swap(false, Release) {
+        STANDALONE_NEEDS_DISABLE.store(true, Release);
+        if let Some(ll) = STANDALONE.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            ll.pipeline.lock().unwrap_or_else(|e| e.into_inner()).clear_all();
+            ll.evidence.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+    }
+    if crate::host::ending_latched() {
+        STANDALONE_NEEDS_DISABLE.store(false, Release);
+        return;
+    }
+    if STANDALONE_IN_FLIGHT_SLEEP.load(Acquire) != 0 {
+        return;
+    }
+    let Some(ll) = STANDALONE.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+        STANDALONE_NEEDS_DISABLE.store(false, Release);
+        return;
+    };
+    if !ll.low_latency_on.load(Acquire) {
+        STANDALONE_NEEDS_DISABLE.store(false, Release);
+        return;
+    }
+    // Intel XeLL SDK 1.3 Dev Guide: drain GPU queues before xellSetSleepMode (outside ffi_lock).
+    crate::host::settle_for_suspend();
+    let _ffi = ll.ffi_lock.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::host::ending_latched() {
+        STANDALONE_NEEDS_DISABLE.store(false, Release);
+        return;
+    }
+    if STANDALONE_IN_FLIGHT_SLEEP.load(Acquire) != 0 {
+        return;
+    }
+    if STANDALONE_ACTIVE.load(Acquire) || !ll.low_latency_on.load(Acquire) {
+        STANDALONE_NEEDS_DISABLE.store(false, Release);
+        return;
+    }
+    // SAFETY: live handle, GPU drained, zero in-flight sleep, ffi_lock held.
+    let code = unsafe {
+        (ll.api.set_sleep_mode)(ll.handle, &SleepParams { minimum_interval_us: 0, bits: 0 })
+    };
+    if !sleep_mode_ok(code) {
+        tracing::warn!(code, "XeLL standalone: pause xellSetSleepMode(off) failed");
+    } else {
+        tracing::info!("XeLL standalone: paused (low-latency mode off)");
+    }
+    ll.low_latency_on.store(false, Release);
+    STANDALONE_NEEDS_DISABLE.store(false, Release);
+}
+
+/// Clears pending standalone pipeline entries across `ResizeBuffers` / dead-window teardown
+/// without destroying the device-bound XeLL context.
+pub(crate) fn standalone_on_resize() {
+    let Some(ll) = STANDALONE.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+        return;
+    };
+    ll.pipeline.lock().unwrap_or_else(|e| e.into_inner()).clear_for_resize();
+}
+
+/// Destroys the standalone XeLL context (before `xefg::swap_chain` and during `Host::drop`,
+/// strictly before `self.device` drops). Bounded 200 ms wait for any in-flight `xellSleep`
+/// and outstanding `Arc` clones; safely `mem::forget`s if a rogue thread remains wedged.
+pub(crate) fn destroy_standalone() {
+    STANDALONE_ACTIVE.store(false, Release);
+    STANDALONE_NEEDS_DISABLE.store(false, Release);
+    let taken = STANDALONE.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let Some(ll) = taken else { return };
+    if crate::host::ending_latched() {
+        ll.device_lost.store(true, Release);
+        return;
+    }
+    let deadline = Instant::now() + Duration::from_millis(200);
+    while STANDALONE_IN_FLIGHT_SLEEP.load(Acquire) != 0 || Arc::strong_count(&ll) > 1 {
+        if Instant::now() >= deadline {
+            tracing::warn!(
+                in_flight_sleep = STANDALONE_IN_FLIGHT_SLEEP.load(Acquire),
+                refs = Arc::strong_count(&ll),
+                "XeLL standalone: teardown timed out after 200 ms; leaking handle to avoid UAF"
+            );
+            ll.device_lost.store(true, Release);
+            std::mem::forget(ll);
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    drop(ll);
+}
+
+fn standalone_simulation_start() -> Option<FrameToken> {
+    if !STANDALONE_ACTIVE.load(Acquire) || crate::host::ending_latched() {
+        return None;
+    }
+    let ll = STANDALONE.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
+    if !STANDALONE_ACTIVE.load(Acquire) || crate::host::ending_latched() {
+        return None;
+    }
+    let id = alloc_xell_id();
+    ll.pipeline.lock().unwrap_or_else(|e| e.into_inner()).on_sim_start(id);
+    let code = {
+        let _zone = larp_tracy::zone!("xellSleep (standalone)");
+        let _guard = SleepGuard::enter(&STANDALONE_IN_FLIGHT_SLEEP);
+        // SAFETY: `ll` keeps the handle alive; `SleepGuard` excludes `xellSetSleepMode` & `Drop`;
+        // zero locks are held so `Present` on the presenter thread can wake `xellSleep`.
+        unsafe { (ll.api.sleep)(ll.handle, id) }
+    };
+    if crate::host::ending_latched() {
+        return None;
+    }
+    if code == SUCCESS {
+        ll.sleep_failures.store(0, Relaxed);
+        if !STANDALONE_ACTIVE.load(Acquire) {
+            ll.pipeline.lock().unwrap_or_else(|e| e.into_inner()).on_sim_start_failed(id);
+            return None;
+        }
+        if ll.try_mark(id, XELL_SIMULATION_START) {
+            ll.evidence.lock().unwrap_or_else(|e| e.into_inner()).record_sim_start(id);
+            return Some(FrameToken { generation: ll.generation, id });
+        }
+        ll.pipeline.lock().unwrap_or_else(|e| e.into_inner()).on_sim_start_failed(id);
+        return None;
+    }
+    ll.pipeline.lock().unwrap_or_else(|e| e.into_inner()).on_sim_start_failed(id);
+    SLEEP_ERRORS.fetch_add(1, Relaxed);
+    let fails = ll.sleep_failures.fetch_add(1, Relaxed) + 1;
+    if fails == 1 {
+        tracing::warn!(id, code, "XeLL standalone: xellSleep failed");
+    }
+    if fails >= 4 {
+        tracing::warn!(
+            id,
+            code,
+            fails,
+            "XeLL standalone: consecutive xellSleep failures; disabling standalone XeLL"
+        );
+        detach_standalone(true);
+    }
+    None
+}
+
+fn standalone_simulation_end(frame: FrameToken) {
+    if !STANDALONE_ACTIVE.load(Acquire) || crate::host::ending_latched() {
+        return;
+    }
+    let Some(ll) = STANDALONE.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+        return;
+    };
+    if ll.generation != frame.generation {
+        return;
+    }
+    let matched = ll.pipeline.lock().unwrap_or_else(|e| e.into_inner()).on_sim_end(frame.id);
+    if !matched {
+        return;
+    }
+    if ll.try_mark(frame.id, XELL_SIMULATION_END) {
+        ll.evidence
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_marker(frame.id, XELL_SIMULATION_END);
+    }
+}
+
+/// Update thread: the frame heaps flipped during a tick — stage the active
+/// standalone XeLL frame id for the render thread.
+pub fn frame_built() {
+    if !STANDALONE_ACTIVE.load(Acquire) {
+        return;
+    }
+    let Some(ll) = STANDALONE.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+        return;
+    };
+    ll.pipeline.lock().unwrap_or_else(|e| e.into_inner()).on_frame_built();
+}
+
+/// Render thread: a frame's token item was posted — move any staged standalone
+/// XeLL id (or `None` hole for an unticked frame) into the submit queue.
+pub fn frame_posted(token: u64) {
+    if !STANDALONE_ACTIVE.load(Acquire) {
+        return;
+    }
+    let Some(ll) = STANDALONE.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+        return;
+    };
+    ll.pipeline.lock().unwrap_or_else(|e| e.into_inner()).on_frame_posted(token);
+}
+
+fn standalone_render_submit_start() {
+    if !STANDALONE_ACTIVE.load(Acquire) || crate::host::ending_latched() {
+        return;
+    }
+    let Some(ll) = STANDALONE.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+        return;
+    };
+    let Some(id) = ll.pipeline.lock().unwrap_or_else(|e| e.into_inner()).on_render_submit_start() else {
+        return;
+    };
+    let has_sim_start = (ll.evidence.lock().unwrap_or_else(|e| e.into_inner()).mask(id)
+        & (1u8 << XELL_SIMULATION_START))
+        != 0;
+    if !has_sim_start {
+        return;
+    }
+    if ll.try_mark(id, XELL_RENDERSUBMIT_START) {
+        ll.evidence
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_marker(id, XELL_RENDERSUBMIT_START);
+    }
+}
+
+/// Live standalone XeLL token bridging pre-`Present` and post-`Present` markers.
+pub(crate) struct StandalonePresentToken {
+    ll: Arc<StandaloneXell>,
+    id: u32,
+}
+
+/// Presenter thread: right before a direct `Standard` `Present`, emit `RENDERSUBMIT_END`
+/// and `PRESENT_START` when the frame has confirmed `SIM_START | SIM_END | RENDERSUBMIT_START`.
+pub(crate) fn standalone_before_present() -> Option<StandalonePresentToken> {
+    if !STANDALONE_ACTIVE.load(Acquire) || crate::host::ending_latched() {
+        return None;
+    }
+    let ll = STANDALONE.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
+    let id = ll.pipeline.lock().unwrap_or_else(|e| e.into_inner()).rendering.take()?;
+    if ll.evidence.lock().unwrap_or_else(|e| e.into_inner()).mask(id) != 0b111 {
+        return None;
+    }
+    if ll.try_mark(id, XELL_RENDERSUBMIT_END) {
+        ll.evidence
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_marker(id, XELL_RENDERSUBMIT_END);
+    }
+    if ll.try_mark(id, XELL_PRESENT_START) {
+        ll.evidence
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_marker(id, XELL_PRESENT_START);
+        Some(StandalonePresentToken { ll, id })
+    } else {
+        None
+    }
+}
+
+/// Presenter thread: right after `Present`, emit `PRESENT_END` (or detach silently without
+/// FFI on device removal / reset / run-ending latch).
+pub(crate) fn standalone_after_present(token: StandalonePresentToken, hr: HRESULT) {
+    if hr == DXGI_ERROR_DEVICE_REMOVED
+        || hr == DXGI_ERROR_DEVICE_RESET
+        || crate::host::ending_latched()
+    {
+        token.ll.device_lost.store(true, Release);
+        detach_standalone(true);
+        return;
+    }
+    if token.ll.try_mark(token.id, XELL_PRESENT_END) {
+        token
+            .ll
+            .evidence
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_marker(token.id, XELL_PRESENT_END);
+    }
+}
+
 /// Stamp the tick that actually started this simulation, even if Present overtakes it.
 pub fn simulation_start() -> Option<FrameToken> {
-    try_marker_id(
-        XELL_SIMULATION_START,
-        &SIM_START_SKIPS,
-        false,
-        |c| c.simulation_start(Instant::now()),
-        MarkerCycle::cancel_simulation_start,
-    )
+    if presents() {
+        return try_marker_id(
+            XELL_SIMULATION_START,
+            &SIM_START_SKIPS,
+            false,
+            |c| c.simulation_start(Instant::now()),
+            MarkerCycle::cancel_simulation_start,
+        );
+    }
+    standalone_simulation_start()
 }
 
 pub fn simulation_end(frame: Option<FrameToken>) {
-    if let Some(frame) = frame {
+    let Some(frame) = frame else { return };
+    if presents() {
         try_marker_id(
             XELL_SIMULATION_END,
             &SIM_END_SKIPS,
@@ -1473,16 +2286,14 @@ pub fn simulation_end(frame: Option<FrameToken>) {
                 }
             },
         );
+        return;
     }
-}
-
-/// Whether standalone Intel XeLL low-latency pacing is active (wired in W5G-3).
-pub(crate) fn standalone_active() -> bool {
-    false
+    standalone_simulation_end(frame);
 }
 
 pub(crate) fn render_submit_start() {
     if !presents() {
+        standalone_render_submit_start();
         return;
     }
     // Ownership is published after API initialization. Never load libraries or wait here.
@@ -2398,5 +3209,145 @@ mod tests {
         }
         assert_eq!(h.effective_interpolated(3, Some(22.0)), 3);
         assert!(!h.throttled);
+    }
+
+    #[test]
+    fn xell_standalone_allowed_for_sync_interval_and_fg_matrix() {
+        // VRR (0) and full-rate VSync (1) allow standalone XeLL when no FG is active.
+        assert!(standalone_allowed_for(0, false));
+        assert!(standalone_allowed_for(1, false));
+        // Half/third/quarter-rate VSync (2..=4) MUST auto-pause standalone XeLL.
+        for sync in 2..=4 {
+            assert!(!standalone_allowed_for(sync, false), "sync_interval={sync} must pause XeLL");
+        }
+        // Any active FG backend excludes standalone XeLL regardless of sync_interval.
+        for sync in 0..=4 {
+            assert!(!standalone_allowed_for(sync, true), "fg_active with sync={sync} must pause XeLL");
+        }
+    }
+
+    #[test]
+    fn xell_alloc_id_wraps_and_skips_zero() {
+        let counter = AtomicU32::new(u32::MAX - 1);
+        assert_eq!(alloc_xell_id_from(&counter), u32::MAX - 1);
+        assert_eq!(alloc_xell_id_from(&counter), u32::MAX);
+        // Must wrap directly to 1, never returning 0.
+        assert_eq!(alloc_xell_id_from(&counter), 1);
+        assert_eq!(alloc_xell_id_from(&counter), 2);
+
+        // Even if counter starts at 0, 0 is skipped.
+        let zeroed = AtomicU32::new(0);
+        assert_eq!(alloc_xell_id_from(&zeroed), 1);
+        assert_eq!(alloc_xell_id_from(&zeroed), 2);
+    }
+
+    #[test]
+    fn xell_evidence_ring_overwrite_and_collision_filtering() {
+        let mut ring = EvidenceRing::default();
+        assert_eq!(ring.mask(5), 0);
+
+        // Record full 0b111 evidence for id 5.
+        ring.record_sim_start(5);
+        assert_eq!(ring.mask(5), 0b001);
+        ring.record_marker(5, XELL_SIMULATION_END);
+        ring.record_marker(5, XELL_RENDERSUBMIT_START);
+        assert_eq!(ring.mask(5), 0b111);
+
+        // Colliding slot (id = 5 + 16 = 21) must read 0 and cannot mutate slot 5.
+        assert_eq!(ring.mask(21), 0);
+        ring.record_marker(21, XELL_SIMULATION_END);
+        assert_eq!(ring.mask(5), 0b111);
+        assert_eq!(ring.mask(21), 0);
+
+        // New SIM_START for id 21 unconditionally overwrites slot 5, clearing stale bits.
+        ring.record_sim_start(21);
+        assert_eq!(ring.mask(5), 0);
+        assert_eq!(ring.mask(21), 0b001);
+        ring.record_marker(21, XELL_SIMULATION_END);
+        assert_eq!(ring.mask(21), 0b011);
+    }
+
+    #[test]
+    fn xell_standalone_pipeline_preserves_none_holes_and_clears_overflow() {
+        let mut p = StandalonePipeline::default();
+
+        // Ticked frame 10 -> built -> posted (token 0).
+        p.on_sim_start(10);
+        p.on_frame_built();
+        // Second flip in the same tick is ignored.
+        p.on_frame_built();
+        assert!(p.on_sim_end(10));
+        assert!(!p.on_sim_end(10));
+        p.on_frame_posted(0);
+
+        // Unticked loading/menu frame posts a `None` hole (must be preserved).
+        p.on_frame_posted(0);
+
+        // Re-posted frame with non-zero token consumes staged without enqueuing.
+        p.on_sim_start(11);
+        p.on_frame_built();
+        assert!(p.on_sim_end(11));
+        p.on_frame_posted(99);
+        assert_eq!(p.staged, None);
+
+        // Ticked frame 12 -> posted.
+        p.on_sim_start(12);
+        p.on_frame_built();
+        assert!(p.on_sim_end(12));
+        p.on_frame_posted(0);
+
+        assert_eq!(p.posted.len(), 3);
+        assert_eq!(p.on_render_submit_start(), Some(10));
+        assert_eq!(p.rendering, Some(10));
+        assert_eq!(p.on_render_submit_start(), None);
+        assert_eq!(p.rendering, None);
+        assert_eq!(p.on_render_submit_start(), Some(12));
+        assert_eq!(p.rendering, Some(12));
+
+        // 8-entry overflow clears stale backlog and pushes the newest entry.
+        for id in 1..=8 {
+            p.on_sim_start(id);
+            p.on_frame_built();
+            assert!(p.on_sim_end(id));
+            p.on_frame_posted(0);
+        }
+        assert_eq!(p.posted.len(), 8);
+        p.on_sim_start(99);
+        p.on_frame_built();
+        assert!(p.on_sim_end(99));
+        p.on_frame_posted(0);
+        assert_eq!(p.posted.len(), 1);
+        assert_eq!(p.on_render_submit_start(), Some(99));
+    }
+
+    #[test]
+    fn xell_standalone_version_gate_requires_major_1_minor_ge_3() {
+        let v = |major, minor, patch| Some(Version { major, minor, patch, reserved: 0 });
+        assert_eq!(xell_version_gate(v(1, 3, 0)).unwrap(), "1.3.0");
+        assert_eq!(xell_version_gate(v(1, 3, 2)).unwrap(), "1.3.2");
+        assert_eq!(xell_version_gate(v(1, 4, 0)).unwrap(), "1.4.0");
+        for bad in [None, v(1, 2, 9), v(1, 0, 0), v(0, 9, 0), v(2, 0, 0), v(2, 3, 0)] {
+            assert!(xell_version_gate(bad).is_err(), "expected {bad:?} to be rejected");
+        }
+    }
+
+    #[test]
+    fn xell_sleep_guard_decrements_on_normal_drop_and_unwind() {
+        let counter = AtomicU32::new(0);
+        {
+            let _g1 = SleepGuard::enter(&counter);
+            assert_eq!(counter.load(Acquire), 1);
+            let _g2 = SleepGuard::enter(&counter);
+            assert_eq!(counter.load(Acquire), 2);
+        }
+        assert_eq!(counter.load(Acquire), 0);
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _g = SleepGuard::enter(&counter);
+            assert_eq!(counter.load(Acquire), 1);
+            panic!("simulated unwind inside xellSleep");
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(counter.load(Acquire), 0);
     }
 }

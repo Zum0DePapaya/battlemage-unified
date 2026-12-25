@@ -174,7 +174,7 @@ fn fg_enabled() -> bool {
     fg_enabled_for(
         crate::dlssfg::generated_each(),
         crate::slfg::live() && crate::dlssfg::asked_count() != 0,
-        crate::xefg::on(),
+        crate::xefg::on() || crate::xefg::standalone_active(),
     )
 }
 
