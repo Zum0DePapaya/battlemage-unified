@@ -50,6 +50,10 @@ static ENHANCED_BARRIERS_SUPPORTED: std::sync::atomic::AtomicBool =
 static HOST_NATIVE_16BIT: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// Whether the selected host device reported `D3D12_OPTIONS19.AnisoFilterWithPointMipSupported`.
+static ANISO_POINT_MIP_SUPPORTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// Whether the selected host device reported `D3D12_OPTIONS3.BarycentricsSupported == FALSE`
 /// (hardware capability, independent of `LARP_BARYCENTRICS`).
 static HOST_RAW_BARYCENTRICS_FALSE: std::sync::atomic::AtomicBool =
@@ -195,6 +199,11 @@ pub(crate) fn enhanced_barriers_supported() -> bool {
 #[allow(dead_code)]
 pub(crate) fn host_native_16bit() -> bool {
     HOST_NATIVE_16BIT.load(Ordering::Relaxed)
+}
+
+/// Whether the host device confirmed `D3D12_OPTIONS19.AnisoFilterWithPointMipSupported`.
+pub(crate) fn aniso_point_mip_supported() -> bool {
+    ANISO_POINT_MIP_SUPPORTED.load(Ordering::Relaxed)
 }
 
 /// Whether the host is an Intel GPU on Windows' own D3D12 (`VendorId == 0x8086`, not under
@@ -4785,6 +4794,16 @@ fn create() -> windows::core::Result<Host> {
             && o4.Native16BitShaderOpsSupported.as_bool();
         HOST_NATIVE_16BIT.store(native_16bit, Ordering::Relaxed);
         larp_shader::emit::set_host_native_f16(native_16bit);
+        let mut o19 = D3D12_FEATURE_DATA_D3D12_OPTIONS19::default();
+        let aniso_point_mip = device
+            .CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS19,
+                (&raw mut o19).cast(),
+                size_of_val(&o19) as u32,
+            )
+            .is_ok()
+            && o19.AnisoFilterWithPointMipSupported.as_bool();
+        ANISO_POINT_MIP_SUPPORTED.store(aniso_point_mip, Ordering::Relaxed);
         // The driver package's version, for a report of a device removal or a compiler
         // crash (under Wine the value is not the Vulkan driver's: not asked).
         let driver_opt = native

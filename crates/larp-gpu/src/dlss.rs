@@ -1483,6 +1483,12 @@ fn halton(index: i32, base: i32) -> f32 {
     result
 }
 
+/// FSR / XeSS Halton jitter phase count: `ceil(8 * (display / render)^2)`.
+fn jitter_phase_count(render: u32, display: u32) -> i32 {
+    let scale = display as f32 / render as f32;
+    (8.0f32 * scale * scale).ceil() as i32
+}
+
 /// `ffxQuery(context, description)`: on an FSR context the runtime's
 /// answer ([`crate::fsr::query`]), else answered here.
 pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
@@ -1517,8 +1523,8 @@ pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
             if render == 0 || out.is_null() {
                 return FFX_PARAMETER;
             }
-            // As FSR: 8 times the ratio of pixel areas.
-            let count = (8.0f32 * (display as f32 / render as f32).powf(2.0)) as i32;
+            // As FSR / XeSS: ceil(8 * scale^2) so non-integer ratios use the full phase count.
+            let count = jitter_phase_count(render, display);
             // SAFETY: the title's out pointer.
             unsafe { out.write(count) };
             FFX_OK
@@ -2227,6 +2233,16 @@ mod tests {
         assert_eq!(super::render_size_for(3440, 1440, 0.58, false), (2000, 832));
         assert_eq!(super::render_size_for(1920, 1080, 2.0 / 3.0, false), (1280, 720));
         assert_eq!(super::render_size_for(1920, 1080, 0.5, false), (960, 544));
+    }
+
+    #[test]
+    fn jitter_phase_count_ceils_non_integer_ratios() {
+        assert_eq!(super::jitter_phase_count(1712, 2560), 18); // 1440p Quality: 17.89 -> 18
+        assert_eq!(super::jitter_phase_count(1136, 1920), 23); // 1080p Balanced: 22.85 -> 23
+        assert_eq!(super::jitter_phase_count(1280, 1920), 18); // 1080p Quality: exact 18
+        assert_eq!(super::jitter_phase_count(1920, 1920), 8);  // Native: exact 8
+        assert_eq!(super::jitter_phase_count(960, 1920), 32);  // 1080p Performance: exact 32
+        assert_eq!(super::jitter_phase_count(1920, 0), 0);
     }
 }
 

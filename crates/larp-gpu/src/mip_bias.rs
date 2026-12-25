@@ -283,19 +283,34 @@ fn console_desc(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
     crate::sampler::console(words)
 }
 
+/// [`offset`] for one sampler. `biased`: `words[12]` already carried the
+/// title's negative upscaler bias, which `auto` and `auto-soft` would add a
+/// second time.
+fn offset_beside(mode: Mode, ratio: Option<f32>, biased: bool) -> f32 {
+    match mode {
+        Mode::Auto | Mode::AutoSoft if biased => 0.0,
+        _ => offset(mode, ratio),
+    }
+}
+
 pub(crate) fn adjust_console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
-    adjust(console_desc(words))
+    adjust_with(console_desc(words), crate::sampler::takes_upscaler_bias(words))
 }
 
 /// The dynamic sampler the title made, with the switch's offset on its bias.
 /// Off (the default): `desc` as it came, at the cost of one `OnceLock` read.
 pub(crate) fn adjust(desc: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
+    adjust_with(desc, false)
+}
+
+fn adjust_with(desc: D3D12_SAMPLER_DESC, biased: bool) -> D3D12_SAMPLER_DESC {
     let mode = mode();
     if mode == Mode::Off {
         return desc;
     }
     let ratio = render_ratio();
-    let (out, verdict) = apply(desc, offset(mode, ratio));
+    let delta = offset_beside(mode, ratio, biased);
+    let (out, verdict) = apply(desc, delta);
     if SUMMARISED.load(Relaxed) {
         return out;
     }
@@ -306,7 +321,7 @@ pub(crate) fn adjust(desc: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
         tracing::info!(
             "LARP_MIP_BIAS: {}; offset now {:+.3} (render/display {})",
             describe(mode),
-            offset(mode, ratio),
+            delta,
             ratio.map_or("n/a, upscaler off/native".to_string(), |r| format!("{r:.3}"))
         );
     }
@@ -366,6 +381,19 @@ mod tests {
         assert_eq!(offset(Mode::Offset(0.5), None), 0.5);
         assert_eq!(offset(Mode::Offset(f32::NAN), None), 0.0);
         assert_eq!(offset(Mode::Off, r(720.0, 1080.0)), 0.0);
+    }
+
+    #[test]
+    fn offset_beside_skips_double_bias_for_auto_modes_only() {
+        let close = |a: f32, b: f32| (a - b).abs() < 1e-3;
+        let r = Some(720.0f32 / 1080.0);
+        assert_eq!(offset_beside(Mode::Auto, r, true), 0.0);
+        assert_eq!(offset_beside(Mode::AutoSoft, r, true), 0.0);
+        assert!(close(offset_beside(Mode::Auto, r, false), -1.585));
+        assert!(close(offset_beside(Mode::AutoSoft, r, false), -0.585));
+        // Explicit user numeric offset still applies alongside words[12].
+        assert_eq!(offset_beside(Mode::Offset(-0.5), r, true), -0.5);
+        assert_eq!(offset_beside(Mode::Off, r, false), 0.0);
     }
 
     #[test]

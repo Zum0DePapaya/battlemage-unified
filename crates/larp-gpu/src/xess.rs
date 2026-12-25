@@ -42,9 +42,10 @@ use windows::Win32::Graphics::Direct3D12::{
     ID3D12PipelineLibrary, ID3D12PipelineState, ID3D12Resource, ID3D12RootSignature,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT, DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT,
-    DXGI_FORMAT_R16G16B16A16_TYPELESS, DXGI_FORMAT_R32G32B32A32_FLOAT,
-    DXGI_FORMAT_R32G32B32A32_TYPELESS, DXGI_SAMPLE_DESC,
+    DXGI_FORMAT, DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_R16_SNORM,
+    DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_TYPELESS,
+    DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R32G32B32A32_TYPELESS,
+    DXGI_FORMAT_R8_SNORM, DXGI_FORMAT_R8_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED;
 use windows::core::{Interface, s};
@@ -177,8 +178,9 @@ const DEPTH: usize = 1;
 const MOTION: usize = 2;
 const EXPOSURE: usize = 3;
 const REACTIVE: usize = 4;
+const COMPOSITION: usize = 5;
 const OUTPUT: usize = 6;
-const USED_SLOTS: [usize; 6] = [COLOR, DEPTH, MOTION, EXPOSURE, REACTIVE, OUTPUT];
+const USED_SLOTS: [usize; 5] = [COLOR, DEPTH, MOTION, EXPOSURE, OUTPUT];
 const REQUIRED: [usize; 4] = [COLOR, DEPTH, MOTION, OUTPUT];
 
 type CreateContextFn = unsafe extern "C" fn(device: *mut c_void, context: *mut XessContext) -> XessResult;
@@ -629,6 +631,54 @@ fn save_pipeline_library(lib: &ID3D12PipelineLibrary, path: &Path, loaded_len: u
 }
 
 /// Maps FidelityFX upscale create flags and optional textures to XeSS init flags.
+fn is_responsive_mask_format(format: DXGI_FORMAT) -> bool {
+    matches!(
+        format,
+        DXGI_FORMAT_R8_UNORM
+            | DXGI_FORMAT_R8_SNORM
+            | DXGI_FORMAT_R16_UNORM
+            | DXGI_FORMAT_R16_SNORM
+            | DXGI_FORMAT_R16_FLOAT
+            | DXGI_FORMAT_R32_FLOAT
+    )
+}
+
+fn is_valid_responsive_mask_desc(desc: &D3D12_RESOURCE_DESC, render: Size2) -> bool {
+    render.x > 0
+        && render.y > 0
+        && desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && desc.Width >= u64::from(render.x)
+        && desc.Height >= render.y
+        && desc.DepthOrArraySize == 1
+        && desc.SampleDesc.Count == 1
+        && is_responsive_mask_format(desc.Format)
+}
+
+/// Picks the first valid render-sized single-channel mask across `[0xD8, 0x108]`
+/// (`REACTIVE`, falling back to `COMPOSITION` when reactive is null or invalid).
+fn select_responsive_mask<T>(
+    use_reactive: bool,
+    render: Size2,
+    candidates: [(usize, ffx::Resource, Option<T>); 2],
+    mut is_valid: impl FnMut(&T, Size2) -> bool,
+) -> Option<(usize, T)> {
+    if !use_reactive || render.x == 0 || render.y == 0 {
+        return None;
+    }
+    candidates.into_iter().find_map(|(slot, res, host)| {
+        let host = host?;
+        if res.resource.is_null() {
+            return None;
+        }
+        if (res.description.width != 0 || res.description.height != 0)
+            && (res.description.width < render.x || res.description.height < render.y)
+        {
+            return None;
+        }
+        is_valid(&host, render).then_some((slot, host))
+    })
+}
+
 fn flags_of(ctx_flags: u32, has_exposure: bool, has_reactive: bool) -> u32 {
     let mut flags = 0;
     if ctx_flags & FFX_DEPTH_INVERTED != 0 {
@@ -1781,10 +1831,25 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         ran = true;
         let use_reactive = reactive_enabled();
         let named = title.resources.map(|r| r.resource as This);
+        let render = Size2 { x: title.render[0], y: title.render[1] };
+        let selected_mask_slot = select_responsive_mask(
+            use_reactive,
+            render,
+            [
+                (REACTIVE, title.resources[REACTIVE], crate::resource::host_resource(named[REACTIVE])),
+                (COMPOSITION, title.resources[COMPOSITION], crate::resource::host_resource(named[COMPOSITION])),
+            ],
+            |res, render| {
+                // SAFETY: `res` is a live host D3D12 resource returned by `host_resource`.
+                let desc = unsafe { res.GetDesc() };
+                is_valid_responsive_mask_desc(&desc, render)
+            },
+        )
+        .map(|(slot, _)| slot);
         let needs = |i: usize| if i == OUTPUT { ffx::STATE_UNORDERED_ACCESS } else { ffx::STATE_COMPUTE_READ };
         let moved: Vec<(usize, u32, u32)> = USED_SLOTS
             .into_iter()
-            .filter(|&i| i != REACTIVE || use_reactive)
+            .chain(selected_mask_slot)
             .filter(|&i| !named[i].is_null() && crate::resource::host_side(named[i]).is_some())
             .filter(|&i| title.resources[i].state & needs(i) == 0)
             .map(|i| (i, legacy_state(title.resources[i].state), legacy_state(needs(i))))
@@ -1795,27 +1860,29 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         let host: [Option<&ID3D12Resource>; 7] = std::array::from_fn(|i| match i {
             OUTPUT => crate::dlss::output_resource(list, named[i]),
             COLOR | DEPTH | MOTION | EXPOSURE => crate::dlss::input_resource(list, named[i]),
-            REACTIVE if use_reactive => crate::dlss::input_resource(list, named[i]),
+            REACTIVE | COMPOSITION if selected_mask_slot == Some(i) => crate::dlss::input_resource(list, named[i]),
             _ => None,
         });
+        let responsive_mask = selected_mask_slot.and_then(|slot| host[slot]);
         let missing: Vec<usize> = REQUIRED.into_iter().filter(|&i| host[i].is_none()).collect();
         let mut exec_result: Option<(i32, Arc<Runtime>, *mut c_void)> = None;
         if missing.is_empty() && title.render[0] > 0 && title.render[1] > 0 && title.upscale[0] > 0 && title.upscale[1] > 0 {
             let output = Size2 { x: title.upscale[0], y: title.upscale[1] };
-            let render = Size2 { x: title.render[0], y: title.render[1] };
             crate::mip_bias::set_scale(render.x, render.y, output.x, output.y);
             crate::mip_bias::set_xess_upscaling(
                 crate::mip_bias::ratio_from_dims(render.x, render.y, output.x, output.y).is_some(),
             );
             let has_exposure = host[EXPOSURE].is_some() && (ctx_flags & FFX_AUTO_EXPOSURE == 0);
-            let has_reactive = use_reactive && host[REACTIVE].is_some();
+            let has_reactive = use_reactive && responsive_mask.is_some();
             let flags = flags_of(ctx_flags, has_exposure, has_reactive);
             static LOGGED_REACTIVE: AtomicBool = AtomicBool::new(false);
             if !LOGGED_REACTIVE.swap(true, Relaxed) {
                 tracing::info!(
                     reactive_enabled = use_reactive,
                     reactive_title_null = named[REACTIVE].is_null(),
-                    reactive_has_host = host[REACTIVE].is_some(),
+                    composition_title_null = named[COMPOSITION].is_null(),
+                    reactive_slot = ?selected_mask_slot,
+                    reactive_has_host = responsive_mask.is_some(),
                     flags = format_args!("{flags:#x}"),
                     "XeSS: first dispatch input flags"
                 );
@@ -1922,7 +1989,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                     velocity: raw(MOTION),
                     depth: raw(DEPTH),
                     exposure_scale: if runtime.flags & FLAG_EXPOSURE_SCALE_TEXTURE != 0 { raw(EXPOSURE) } else { null_mut() },
-                    responsive_mask: if has_reactive { raw(REACTIVE) } else { null_mut() },
+                    responsive_mask: responsive_mask.map_or(null_mut(), ID3D12Resource::as_raw),
                     output: out_raw,
                     jitter_x: title.jitter[0],
                     jitter_y: title.jitter[1],
@@ -2598,6 +2665,124 @@ mod tests {
         // Unrelated flag changes (HDR/exposure) still force a rebuild.
         assert!(!flags_compatible(with_reactive, base | FLAG_LDR_INPUT_COLOR));
         assert!(!flags_compatible(with_reactive, with_reactive ^ FLAG_ENABLE_AUTOEXPOSURE));
+    }
+
+    #[test]
+    fn responsive_mask_selects_composition_fallback_and_rejects_invalid_extent_or_format() {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R8_TYPELESS,
+            DXGI_FORMAT_R8_UINT, DXGI_FORMAT_R8G8B8A8_UNORM,
+        };
+
+        let render = Size2 { x: 1280, y: 720 };
+        let res_with = |id: usize, width: u32, height: u32| {
+            let mut r = ffx::Resource::NONE;
+            r.resource = id as *mut c_void;
+            r.description.width = width;
+            r.description.height = height;
+            r
+        };
+        let desc = |dim, w: u64, h: u32, format, array: u16, samples: u32| D3D12_RESOURCE_DESC {
+            Dimension: dim,
+            Width: w,
+            Height: h,
+            DepthOrArraySize: array,
+            MipLevels: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: samples, Quality: 0 },
+            ..Default::default()
+        };
+
+        // `0xD8 == NULL` falls back to valid render-sized `0x108` composition mask.
+        let picked = select_responsive_mask(
+            true,
+            render,
+            [
+                (REACTIVE, ffx::Resource::NONE, None),
+                (COMPOSITION, res_with(2, 1280, 720), Some(desc(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1280, 720, DXGI_FORMAT_R8_UNORM, 1, 1))),
+            ],
+            is_valid_responsive_mask_desc,
+        );
+        assert_eq!(picked.map(|(s, _)| s), Some(COMPOSITION));
+
+        // Valid `0xD8` wins over valid `0x108`.
+        let picked = select_responsive_mask(
+            true,
+            render,
+            [
+                (REACTIVE, res_with(1, 1280, 720), Some(desc(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1280, 720, DXGI_FORMAT_R16_FLOAT, 1, 1))),
+                (COMPOSITION, res_with(2, 1280, 720), Some(desc(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1280, 720, DXGI_FORMAT_R8_UNORM, 1, 1))),
+            ],
+            is_valid_responsive_mask_desc,
+        );
+        assert_eq!(picked.map(|(s, _)| s), Some(REACTIVE));
+
+        // Undersized title descriptor on `0xD8` (e.g. 1x1 dummy) falls back to `0x108`.
+        let picked = select_responsive_mask(
+            true,
+            render,
+            [
+                (REACTIVE, res_with(1, 1, 1), Some(desc(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1280, 720, DXGI_FORMAT_R8_UNORM, 1, 1))),
+                (COMPOSITION, res_with(2, 1280, 720), Some(desc(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1920, 1080, DXGI_FORMAT_R32_FLOAT, 1, 1))),
+            ],
+            is_valid_responsive_mask_desc,
+        );
+        assert_eq!(picked.map(|(s, _)| s), Some(COMPOSITION));
+
+        // Disabled reactive flag or zero render size skips both slots.
+        assert!(select_responsive_mask(
+            false,
+            render,
+            [
+                (REACTIVE, res_with(1, 1280, 720), Some(desc(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1280, 720, DXGI_FORMAT_R8_UNORM, 1, 1))),
+                (COMPOSITION, res_with(2, 1280, 720), Some(desc(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1280, 720, DXGI_FORMAT_R8_UNORM, 1, 1))),
+            ],
+            is_valid_responsive_mask_desc,
+        ).is_none());
+        assert!(select_responsive_mask(
+            true,
+            Size2 { x: 0, y: 720 },
+            [
+                (REACTIVE, res_with(1, 1280, 720), Some(desc(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1280, 720, DXGI_FORMAT_R8_UNORM, 1, 1))),
+                (COMPOSITION, ffx::Resource::NONE, None),
+            ],
+            is_valid_responsive_mask_desc,
+        ).is_none());
+
+        // Reject invalid dimensions, array/MSAA textures, and non-single-channel/typeless/uint/depth formats.
+        for bad in [
+            desc(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1279, 720, DXGI_FORMAT_R8_UNORM, 1, 1),
+            desc(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1280, 719, DXGI_FORMAT_R8_UNORM, 1, 1),
+            desc(D3D12_RESOURCE_DIMENSION_BUFFER, 1280, 720, DXGI_FORMAT_R8_UNORM, 1, 1),
+            desc(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1280, 720, DXGI_FORMAT_R8_UNORM, 2, 1),
+            desc(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1280, 720, DXGI_FORMAT_R8_UNORM, 1, 4),
+            desc(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1280, 720, DXGI_FORMAT_R8G8B8A8_UNORM, 1, 1),
+            desc(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1280, 720, DXGI_FORMAT_R16G16_FLOAT, 1, 1),
+            desc(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1280, 720, DXGI_FORMAT_R8_TYPELESS, 1, 1),
+            desc(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1280, 720, DXGI_FORMAT_R8_UINT, 1, 1),
+            desc(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1280, 720, DXGI_FORMAT_D32_FLOAT, 1, 1),
+        ] {
+            assert!(!is_valid_responsive_mask_desc(&bad, render), "expected rejection for {bad:?}");
+        }
+        for good in [
+            DXGI_FORMAT_R8_UNORM,
+            DXGI_FORMAT_R8_SNORM,
+            DXGI_FORMAT_R16_UNORM,
+            DXGI_FORMAT_R16_SNORM,
+            DXGI_FORMAT_R16_FLOAT,
+            DXGI_FORMAT_R32_FLOAT,
+        ] {
+            assert!(
+                is_valid_responsive_mask_desc(
+                    &desc(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1280, 720, good, 1, 1),
+                    render
+                ),
+                "expected acceptance for {good:?}"
+            );
+        }
     }
 
     #[test]

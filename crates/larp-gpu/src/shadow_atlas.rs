@@ -9,7 +9,7 @@ use std::sync::{
 };
 use windows::Win32::Graphics::{Direct3D12::*, Dxgi::Common::*};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Role {
     Denoise,
     Tracer,
@@ -20,7 +20,7 @@ impl Role {
         match hash {
             "b1eb5db361c10621" | "c07823591d4c66c0" => Some(Self::Denoise),
             "96ccb14ef981fd85" | "0e64f14fae060d04" | "002e93a6cc2aa355" | "dbdbf36298727135"
-            | "07c93bfb77fecebb" => Some(Self::Tracer),
+            | "07c93bfb77fecebb" | "eb9a057a81d18c42" | "e6ac855a4cddb16d" => Some(Self::Tracer),
             _ => None,
         }
     }
@@ -67,7 +67,7 @@ struct History {
 impl History {
     fn visit(&mut self, role: Role) -> bool {
         let denoise = role == Role::Denoise;
-        std::mem::replace(&mut self.owed, denoise) != denoise
+        std::mem::replace(&mut self.owed, denoise) || denoise
     }
 }
 
@@ -469,10 +469,25 @@ mod tests {
         assert!(!h.visit(Role::Tracer));
         for _ in 0..2 {
             assert!(h.visit(Role::Denoise));
-            assert!(!h.visit(Role::Denoise));
+            // Consecutive or unpaired denoise passes must still unpack instead
+            // of latching `owed = true` and skipping unpack on Frame 2+.
+            assert!(h.visit(Role::Denoise));
             assert!(h.visit(Role::Tracer));
             assert!(!h.visit(Role::Tracer));
         }
+    }
+
+    #[test]
+    fn low_preset_tracers_are_registered_and_transition_history() {
+        assert_eq!(Role::of("eb9a057a81d18c42"), Some(Role::Tracer));
+        assert_eq!(Role::of("e6ac855a4cddb16d"), Some(Role::Tracer));
+        let mut h = History::default();
+        assert!(h.visit(Role::Denoise));
+        assert!(h.visit(Role::of("eb9a057a81d18c42").unwrap()));
+        assert!(!h.visit(Role::of("e6ac855a4cddb16d").unwrap()));
+        assert!(h.visit(Role::Denoise));
+        assert!(h.visit(Role::Denoise));
+        assert!(h.visit(Role::of("e6ac855a4cddb16d").unwrap()));
     }
 
     #[test]

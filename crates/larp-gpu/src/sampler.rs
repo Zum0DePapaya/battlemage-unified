@@ -31,8 +31,15 @@ struct Fields {
 
 impl Fields {
     fn host(&self) -> D3D12_SAMPLER_DESC {
+        self.host_with(crate::host::aniso_point_mip_supported())
+    }
+
+    fn host_with(&self, aniso_point_mip: bool) -> D3D12_SAMPLER_DESC {
         let linear = |f: u32| u32::from(f == 1 || f == 3);
-        let aniso = self.mag >= 2 || self.min >= 2;
+        // Anisotropic point with one tap reads one texel: a point sampler.
+        // As an anisotropic one the host would smooth it.
+        let one_tap = self.mag == 2 && self.min == 2 && self.anisotropy <= 1;
+        let aniso = !one_tap && (self.mag >= 2 || self.min >= 2);
         // The console compares when the instruction says so, with the
         // sampler's function; the host needs a comparison sampler for that.
         // A sampler given a real test (less ... greater-or-equal) is one;
@@ -46,9 +53,26 @@ impl Fields {
             _ => u32::from(compares),
         };
         let filter = if aniso {
-            0x55
+            // D3D12_FILTER_MIN_MAG_ANISOTROPIC_MIP_POINT (0x54) when supported
+            // via D3D12_OPTIONS19, else D3D12_FILTER_ANISOTROPIC (0x55).
+            if aniso_point_mip && self.mip == 1 {
+                0x54
+            } else {
+                0x55
+            }
         } else {
             linear(self.min) << 4 | linear(self.mag) << 2 | u32::from(self.mip == 2)
+        };
+        // Promote dynamic anisotropic material samplers to 16x (static root
+        // samplers and PR #376 PSO blobs are unaffected).
+        let max_anisotropy = if aniso {
+            if reduction == 0 && self.anisotropy > 1 {
+                16
+            } else {
+                self.anisotropy.clamp(1, 16)
+            }
+        } else {
+            1
         };
         D3D12_SAMPLER_DESC {
             Filter: D3D12_FILTER((reduction << 7 | filter) as i32),
@@ -56,11 +80,7 @@ impl Fields {
             AddressV: D3D12_TEXTURE_ADDRESS_MODE(self.address[1] as i32),
             AddressW: D3D12_TEXTURE_ADDRESS_MODE(self.address[2] as i32),
             MipLODBias: self.bias,
-            MaxAnisotropy: if aniso {
-                self.anisotropy.clamp(1, 16)
-            } else {
-                1
-            },
+            MaxAnisotropy: max_anisotropy,
             ComparisonFunc: D3D12_COMPARISON_FUNC(self.compare.max(1) as i32),
             BorderColor: self.border,
             MinLOD: self.min_lod,
@@ -143,13 +163,28 @@ fn level_bias(first: f32, second: f32, add: f32) -> f32 {
     /// `LOD_BIAS_SEC`'s range: six bits, four of them fraction.
     const SECOND: (f32, f32) = (-2.0, 31.0 / 16.0);
     let number = |v: f32| if v.is_finite() { v } else { 0.0 };
-    let second = number(second).clamp(SECOND.0, SECOND.1);
+    let second = number(second);
+    // Apply `add` before clamping to `SECOND` so scales below 0.5 (e.g.
+    // Ultra Performance -2.585 + 1.0 -> -1.585) do not clamp to -1.0.
     let second = if second < 0.0 {
         (second + add).min(0.0)
     } else {
         second
-    };
+    }
+    .clamp(SECOND.0, SECOND.1);
     (number(first) + second).clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX)
+}
+
+/// Whether [`console`] applies the title's negative secondary LOD bias
+/// (`words[12] < 0.0`), so `crate::mip_bias` avoids double-biasing under
+/// `LARP_MIP_BIAS=auto` / `auto-soft`.
+fn takes_upscaler_bias_with(words: &[u32; 27], enabled: bool) -> bool {
+    let second = f32::from_bits(words[12]);
+    enabled && second.is_finite() && second < 0.0
+}
+
+pub(crate) fn takes_upscaler_bias(words: &[u32; 27]) -> bool {
+    takes_upscaler_bias_with(words, secondary_bias_on())
 }
 
 /// Applies [`level_bias`] when `enabled`, or returns `first` bit-for-bit when
@@ -242,7 +277,82 @@ mod tests {
         assert_eq!(level_bias(0.0, -2.0, 1.0), -1.0);
         assert_eq!(level_bias(0.0, -0.5, 1.0), 0.0);
         assert_eq!(level_bias(0.25, 0.5, 1.0), 0.75);
-        assert_eq!(level_bias(0.5, -5.0, 1.0), -0.5);
+        // `+ add` happens before clamping to SECOND (-2.0, 31/16):
+        // -5.0 + 1.0 = -4.0 -> clamped to -2.0; 0.5 + (-2.0) = -1.5.
+        assert_eq!(level_bias(0.5, -5.0, 1.0), -1.5);
+        // Ultra Performance (-2.585 + 1.0 = -1.585, not clamped to -1.0).
+        assert!((level_bias(0.0, -2.585, 1.0) - -1.585).abs() < 1e-6);
+    }
+
+    #[test]
+    fn takes_upscaler_bias_checks_enabled_and_negative_finite_word_12() {
+        let mut words = [0u32; 27];
+        words[12] = (-1.585f32).to_bits();
+        assert!(takes_upscaler_bias_with(&words, true));
+        assert!(!takes_upscaler_bias_with(&words, false));
+        for non_upscaler in [0.0f32, 0.5, f32::NAN, f32::NEG_INFINITY, f32::INFINITY] {
+            words[12] = non_upscaler.to_bits();
+            assert!(!takes_upscaler_bias_with(&words, true), "{non_upscaler:?}");
+        }
+    }
+
+    #[test]
+    fn one_tap_options19_and_aniso16_material_sampler_decoding() {
+        let fields = |mag, min, mip, anisotropy, compare, mode| Fields {
+            mag,
+            min,
+            mip,
+            mode,
+            address: [1, 1, 1],
+            anisotropy,
+            compare,
+            min_lod: 0.0,
+            max_lod: 12.0,
+            bias: 0.0,
+            border: [0.0; 4],
+        };
+
+        // `one_tap`: mag==2 && min==2 && anisotropy<=1 decodes to point (not 0x55).
+        for aniso in [0, 1] {
+            let p = fields(2, 2, 1, aniso, 1, 0).host_with(true);
+            assert_eq!(p.Filter, D3D12_FILTER_MIN_MAG_MIP_POINT);
+            assert_eq!(p.MaxAnisotropy, 1);
+            let p_lin_mip = fields(2, 2, 2, aniso, 1, 0).host_with(false);
+            assert_eq!(p_lin_mip.Filter.0, 0x01);
+            assert_eq!(p_lin_mip.MaxAnisotropy, 1);
+        }
+
+        // `D3D12_OPTIONS19` selects 0x54 for point-mip anisotropic samplers when supported.
+        let aniso_point = fields(3, 3, 1, 4, 1, 0).host_with(true);
+        assert_eq!(aniso_point.Filter, D3D12_FILTER_MIN_MAG_ANISOTROPIC_MIP_POINT);
+        assert_eq!(aniso_point.MaxAnisotropy, 16);
+
+        let aniso_point_fallback = fields(3, 3, 1, 4, 1, 0).host_with(false);
+        assert_eq!(aniso_point_fallback.Filter, D3D12_FILTER_ANISOTROPIC);
+        assert_eq!(aniso_point_fallback.MaxAnisotropy, 16);
+
+        // Linear mip always stays 0x55 and promotes dynamic material aniso > 1 to 16x.
+        let aniso_lin = fields(3, 3, 2, 2, 1, 0).host_with(true);
+        assert_eq!(aniso_lin.Filter, D3D12_FILTER_ANISOTROPIC);
+        assert_eq!(aniso_lin.MaxAnisotropy, 16);
+
+        // Aniso with anisotropy == 1 (e.g. mag=3, min=3, aniso=1) stays 1x.
+        let aniso_one = fields(3, 3, 2, 1, 1, 0).host_with(false);
+        assert_eq!(aniso_one.Filter, D3D12_FILTER_ANISOTROPIC);
+        assert_eq!(aniso_one.MaxAnisotropy, 1);
+
+        // Comparison and min/max reduction anisotropic samplers keep title anisotropy.
+        let cmp = fields(3, 3, 2, 4, 4, 0).host_with(true);
+        assert_eq!(cmp.Filter, D3D12_FILTER_COMPARISON_ANISOTROPIC);
+        assert_eq!(cmp.MaxAnisotropy, 4);
+        let red = fields(3, 3, 1, 4, 1, 1).host_with(true);
+        assert_eq!(red.Filter, D3D12_FILTER_MINIMUM_MIN_MAG_ANISOTROPIC_MIP_POINT);
+        assert_eq!(red.MaxAnisotropy, 4);
+
+        // Non-anisotropic bilinear stays untouched with MaxAnisotropy = 1.
+        let bilin = fields(1, 1, 2, 8, 1, 0).host_with(true);
+        assert_eq!(bilin.Filter, D3D12_FILTER_MIN_MAG_MIP_LINEAR);
+        assert_eq!(bilin.MaxAnisotropy, 1);
     }
 
     #[test]
