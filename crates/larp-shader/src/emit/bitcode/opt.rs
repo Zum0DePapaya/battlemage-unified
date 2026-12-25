@@ -90,6 +90,11 @@ pub const HOST_TABLE_LCA: u32 = 1 << 14;
 /// and Tier-1 `SignZeroObs` elimination of nonzero normal constant `-0.0` scrubbers.
 /// Intentionally excluded from [`MODULE`] and [`ALL`] so non-Intel hosts have 0-byte DXIL delta.
 pub const LEGACY_MUL_CLEAN: u32 = 1 << 15;
+/// Intel-gated post-`fuse_raw_loads()` folding of nested `UMin(UMin(x, a), b)` and
+/// proven-bounded `UMin(x, limit)` (`known_u32_max(x, 8) <= limit`). Runs strictly after
+/// `fuse_raw_loads()` so `raw_bias_max()`'s `capped_at()` matches stay intact, and stays
+/// outside [`MODULE`] and [`ALL`] so non-Intel hosts have 0-byte DXIL and cache-key delta.
+pub const UMIN_FOLD: u32 = 1 << 16;
 
 /// A scalar load's guarded byte address, with the proof specific to its raw SRV.
 struct BiasProof {
@@ -633,6 +638,9 @@ impl Module {
             if self.fuse_raw_loads(effects, limits) {
                 dead_clean = false;
             }
+        }
+        if passes & UMIN_FOLD != 0 && self.fold_bounded_umins() {
+            dead_clean = false;
         }
         if passes & LEGACY_MUL_CLEAN != 0 && self.clean_legacy_mul() {
             dead_clean = false;
@@ -4981,6 +4989,102 @@ impl Module {
         }
         changed
     }
+
+    /// [`UMIN_FOLD`]: post-`fuse_raw_loads()` folding of nested `UMin(UMin(x, a), b)`
+    /// (`UMin(x, min(a, b))`) and proven-bounded `UMin(x, limit)` (`known_u32_max(x, 8) <= limit`).
+    /// Runs strictly AFTER `fuse_raw_loads()` so `raw_bias_max()`'s exact `capped_at()` checks
+    /// stay untouched during raw-load fusion.
+    fn fold_bounded_umins(&mut self) -> bool {
+        let reached = self.reached();
+        let mut any_changed = false;
+
+        for _ in 0..2 {
+            let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
+            let mut round_changed = false;
+            let mut any_repl = false;
+
+            for (b, blk) in self.blocks.iter().enumerate() {
+                if !reached[b] {
+                    continue;
+                }
+                for &id in &blk.body {
+                    let (f, args) = match &self.insts[id as usize].op {
+                        Op::Call(f, args) => (*f, args.as_slice()),
+                        _ => continue,
+                    };
+                    let Some((raw_x, limit)) = self.match_umin_const(f, args) else {
+                        continue;
+                    };
+                    let const_is_lhs = self.int_k(args[1]) == Some((32, u64::from(limit)));
+                    let limit_v = if const_is_lhs { args[1] } else { args[2] };
+
+                    let mut x = resolve(&repl, raw_x);
+                    let mut peeled = x != raw_x;
+                    // Peel inner constant UMin clamps with `limit <= inner_limit`:
+                    // `UMin(UMin(y, a), b) == UMin(y, b)` whenever `b <= a`.
+                    for _ in 0..8 {
+                        let V::Inst(inner_id) = x else { break };
+                        let Op::Call(fi, iargs) = &self.insts[inner_id as usize].op else {
+                            break;
+                        };
+                        let Some((iy, inner_limit)) = self.match_umin_const(*fi, iargs) else {
+                            break;
+                        };
+                        if limit <= inner_limit {
+                            x = resolve(&repl, iy);
+                            peeled = true;
+                        } else {
+                            break;
+                        }
+                    }
+
+                    if let Some((32, cx)) = self.int_k(x) {
+                        let target = if (cx as u32) <= limit { x } else { limit_v };
+                        repl[id as usize] = Some(target);
+                        any_repl = true;
+                        round_changed = true;
+                    } else if self.known_u32_max(x, 8).is_some_and(|m| m <= limit) {
+                        // Also catches `UMin(UMin(y, a), b)` with `a <= b` since
+                        // `known_u32_max(UMin(y, a), 8) <= a <= b`.
+                        repl[id as usize] = Some(x);
+                        any_repl = true;
+                        round_changed = true;
+                    } else if peeled {
+                        if let Op::Call(_, args) = &mut self.insts[id as usize].op {
+                            if const_is_lhs {
+                                args[2] = x;
+                            } else {
+                                args[1] = x;
+                            }
+                            round_changed = true;
+                        }
+                    }
+                }
+            }
+
+            if any_repl {
+                for (b, blk) in self.blocks.iter().enumerate() {
+                    if !reached[b] {
+                        continue;
+                    }
+                    for &id in blk.phis.iter().chain(&blk.body) {
+                        map_operands(&mut self.insts[id as usize].op, |v| resolve(&repl, v));
+                    }
+                }
+                for md in &mut self.mds {
+                    if let MdDef::Value(_, v) = md {
+                        *v = resolve(&repl, *v);
+                    }
+                }
+            }
+
+            if !round_changed {
+                break;
+            }
+            any_changed = true;
+        }
+        any_changed
+    }
 }
 
 /// Bitwise/range uniformity abstract value for [`Module::reduce_uniform_atomic_adds`].
@@ -8575,6 +8679,168 @@ mod tests {
             assert_eq!(loads.len(), 1, "shrunk mask=15 -> 1 must fuse with adjacent off=4 mask=1");
             assert_eq!(loads[0].1, 3, "fused rawBufferLoad must have mask 3");
             assert_eq!(loads[0].2, 4, "fused rawBufferLoad must have align 4");
+        }
+    }
+
+    fn count_umin_calls(m: &Module) -> usize {
+        let mut n = 0usize;
+        for blk in &m.blocks {
+            for &id in &blk.body {
+                if let Op::Call(f, args) = &m.insts[id as usize].op
+                    && m.match_umin_args(*f, args).is_some()
+                {
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+
+    #[test]
+    fn umin_fold_eliminates_nested_and_bounded_umins_post_raw_fuse() {
+        assert_eq!((MODULE | ALL) & UMIN_FOLD, 0, "UMIN_FOLD must stay outside MODULE and ALL");
+
+        let build = || {
+            let mut k = raw_fuse_kit();
+            let uav_h = k.h_b;
+            let zero = k.m.i32(0);
+            let raw_in = k.raw_i32(uav_h, zero, 1);
+            let x = k.m.extract(k.b, raw_in, 0);
+
+            // 1. Nested UMin(UMin(x, 2_097_151), 1_703_934) -> single UMin(x, 1_703_934).
+            let c_heap = k.m.i32(2_097_151);
+            let c_title = k.m.i32(1_703_934);
+            let u1_in = k.m.call(k.b, k.f_bin_i32, vec![k.op_umin, x, c_heap]);
+            let u1_out = k.m.call(k.b, k.f_bin_i32, vec![k.op_umin, u1_in, c_title]);
+
+            // 2. Reverse nested UMin(UMin(x, 1_703_934), 2_097_151) -> UMin(x, 1_703_934) (outer dropped).
+            let u2_in = k.m.call(k.b, k.f_bin_i32, vec![k.op_umin, x, c_title]);
+            let u2_out = k.m.call(k.b, k.f_bin_i32, vec![k.op_umin, u2_in, c_heap]);
+
+            // 3. Bounded metadata shift: UMin(shl(UMin(x, 2_097_151), 2), 0x7FFF_FFC0) -> shl(...) (outer dropped).
+            let k2 = k.m.i32(2);
+            let c_raw = k.m.i32(0x7FFF_FFC0);
+            let u3_slot = k.m.call(k.b, k.f_bin_i32, vec![k.op_umin, x, c_heap]);
+            let u3_shl = k.m.bin(k.b, Bin::Shl, u3_slot, k2);
+            let u3_out = k.m.call(k.b, k.f_bin_i32, vec![k.op_umin, u3_shl, c_raw]);
+
+            // 4. Active clamp UMin(x, 100) must remain intact.
+            let c100 = k.m.i32(100);
+            let u4_active = k.m.call(k.b, k.f_bin_i32, vec![k.op_umin, x, c100]);
+
+            let s1 = k.m.bin(k.b, Bin::Xor, u1_out, u2_out);
+            let s2 = k.m.bin(k.b, Bin::Xor, u3_out, u4_active);
+            let tot = k.m.bin(k.b, Bin::Xor, s1, s2);
+            k.m.call(k.b, k.f_sink, vec![tot]);
+            k.m.terminate(k.b, Term::Ret);
+            k
+        };
+
+        let mut baseline = build();
+        baseline.m.optimise(ALL);
+        let base_umins = count_umin_calls(&baseline.m);
+
+        let mut k = build();
+        k.m.optimise(ALL | UMIN_FOLD);
+        let folded_umins = count_umin_calls(&k.m);
+        // Remaining UMin calls: UMin(x, 1_703_934) (2 copies or CSE'd to 1), UMin(x, 2_097_151) for shl, UMin(x, 100).
+        assert!(
+            folded_umins < base_umins,
+            "UMIN_FOLD must remove nested and bounded UMin clamps: base={base_umins} folded={folded_umins}"
+        );
+        // Specifically verify the 0x7FFF_FFC0 clamp on `shl(UMin(x, 2_097_151), 2)` is gone.
+        let has_raw_clamp = k.m.blocks.iter().flat_map(|b| &b.body).any(|&id| {
+            matches!(&k.m.insts[id as usize].op, Op::Call(f, args) if k.m.match_umin_const(*f, args).is_some_and(|(_, lim)| lim == 0x7FFF_FFC0))
+        });
+        assert!(!has_raw_clamp, "bounded 0x7FFF_FFC0 clamp on shl(UMin(x, 2097151), 2) must be folded away");
+        // Active UMin(x, 100) must still be present.
+        let has_active_100 = k.m.blocks.iter().flat_map(|b| &b.body).any(|&id| {
+            matches!(&k.m.insts[id as usize].op, Op::Call(f, args) if k.m.match_umin_const(*f, args).is_some_and(|(_, lim)| lim == 100))
+        });
+        assert!(has_active_100, "active UMin(x, 100) clamp must be preserved");
+        k.m.write();
+    }
+
+    #[test]
+    fn umin_fold_preserves_raw_bias_max_capped_at_during_raw_fuse() {
+        // `shifted_reads(mixed, 4)` relies on `raw_bias_max()` matching `capped_at()`
+        // on the heap handle index (including nested `UMin(UMin(x, title), heap)` when
+        // `mixed == false`) and the `SLOT_SHIFTS` `t253` index during `fuse_raw_loads()`.
+        // Enabling `UMIN_FOLD` alongside `RAW_FUSE | BOUNDED_BIAS` must STILL fuse all 4
+        // shifted raw loads into 1 mask=15 load AND fold redundant nested/bounded UMin
+        // clamps strictly AFTER `fuse_raw_loads()` completes.
+        let prev_title = crate::emit::view_title_limit();
+        let prev_heap = crate::emit::view_heap_limit();
+        for mixed in [false, true] {
+            // `biased_view` emits its own explicit `LIMITS` clamps assuming global limits are 0.
+            crate::emit::set_view_title_limit(0);
+            crate::emit::set_view_heap_limit(0);
+            let mut without_fold = shifted_reads(mixed, 4);
+            let mut with_fold = shifted_reads(mixed, 4);
+
+            crate::emit::set_view_title_limit(LIMITS.title);
+            crate::emit::set_view_heap_limit(LIMITS.heap);
+            without_fold.optimise(ALL | RAW_FUSE | BOUNDED_BIAS);
+            with_fold.optimise(ALL | RAW_FUSE | BOUNDED_BIAS | UMIN_FOLD);
+
+            // Both must fuse the 4 shifted reads into 1 mask=15 load (+ root + t253 = 3 loads total).
+            assert_eq!(raw_loads_in(&without_fold, 0).len(), 3, "mixed={mixed}");
+            assert_eq!(raw_loads_in(&with_fold, 0).len(), 3, "mixed={mixed}");
+            assert_eq!(raw_loads_in(&with_fold, 0)[2].1, 15, "mixed={mixed}: 4 shifted reads must still fuse to mask=15");
+            assert!(
+                count_umin_calls(&with_fold) < count_umin_calls(&without_fold),
+                "mixed={mixed}: post-RAW_FUSE UMIN_FOLD must drop redundant nested/t253 UMin: without={} with={}",
+                count_umin_calls(&without_fold),
+                count_umin_calls(&with_fold)
+            );
+            with_fold.write();
+        }
+        crate::emit::set_view_title_limit(prev_title);
+        crate::emit::set_view_heap_limit(prev_heap);
+    }
+
+    #[test]
+    fn umin_fold_non_intel_immunity() {
+        // Non-Intel (`intel_forms() == 0`) must NEVER trigger `UMIN_FOLD`:
+        // `Shader::finish()` under `TEST_INTEL_FORMS = Some(0)` must produce 0-byte DXIL delta vs `ALL`.
+        let build = |forms: u32| -> Vec<u8> {
+            let prev_forms = crate::emit::lower::TEST_INTEL_FORMS.replace(Some(forms));
+            let mut s = Shader::new(false);
+            let b = s.entry;
+            let h = s.root_srv_handle(SLOT_TABLES);
+            let uav = s.root_uav_handle(0);
+            let zero = s.m.i32(0);
+            let undef = s.m.undef(s.t.i32);
+            let k4 = s.m.i32(4);
+            let m1 = s.m.i8(1);
+            let r = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[h, zero, undef, m1, k4]);
+            let xf = s.m.extract(b, r, 0);
+            let x = s.m.cast(b, Cast::Bitcast, xf, s.t.i32);
+            let c_heap = s.m.i32(2_097_151);
+            let c_raw = s.m.i32(0x7FFF_FFC0);
+            let k2 = s.m.i32(2);
+            let u1 = s.op(b, "binary.i32", Attr::ReadNone, s.t.i32, 40, &[x, c_heap]);
+            let sh = s.m.bin(b, Bin::Shl, u1, k2);
+            let u2 = s.op(b, "binary.i32", Attr::ReadNone, s.t.i32, 40, &[sh, c_raw]);
+            s.op(b, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140, &[uav, zero, undef, u2, undef, undef, undef, m1, k4]);
+            s.m.terminate(b, Term::Ret);
+            let dxil = s.finish();
+            crate::emit::lower::TEST_INTEL_FORMS.set(prev_forms);
+            dxil
+        };
+
+        let non_intel_dxil = build(0);
+        let non_intel_other = build(crate::emit::INTEL_COMMITTED_GUARD);
+        assert_eq!(
+            non_intel_dxil, non_intel_other,
+            "without INTEL_BOUNDED_BIAS, UMIN_FOLD must stay inactive (0-byte DXIL delta)"
+        );
+        if cfg!(windows) {
+            let intel_dxil = build(crate::emit::INTEL_BOUNDED_BIAS);
+            assert_ne!(
+                non_intel_dxil, intel_dxil,
+                "native Windows Intel with INTEL_BOUNDED_BIAS must activate UMIN_FOLD"
+            );
         }
     }
 }
