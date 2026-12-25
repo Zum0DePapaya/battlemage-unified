@@ -228,7 +228,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -552,8 +552,84 @@ unsafe impl Send for Op {}
 
 static OPS: Mutex<Vec<Op>> = Mutex::new(Vec::new());
 
-fn queue(ops: impl IntoIterator<Item = Op>) {
-    OPS.lock().unwrap_or_else(|e| e.into_inner()).extend(ops);
+const AHEAD_MAX_QUEUE: usize = 16_384;
+
+fn ahead_pool() -> Option<&'static crate::texevents::WorkerPool<Weak<Hosted>>> {
+    static POOL: OnceLock<Option<crate::texevents::WorkerPool<Weak<Hosted>>>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let count = crate::texevents::texevent_threads_for(logical).min(4);
+        match crate::texevents::WorkerPool::start(
+            count,
+            "larp-mips-ahead",
+            Some(AHEAD_MAX_QUEUE),
+            crate::host::frame_thread,
+            |weak: Weak<Hosted>| {
+                if !ahead_allowed_under(crate::commit_pressure::current()) || crate::host::ending_latched() {
+                    return;
+                }
+                if let Some(hosted) = weak.upgrade() {
+                    hosted.make_ahead();
+                }
+            },
+        ) {
+            Ok(pool) => {
+                tracing::info!(workers = pool.worker_count(), "mips: ahead texture worker pool started");
+                Some(pool)
+            }
+            Err(e) => {
+                tracing::warn!("mips: no ahead texture workers, drains create mip textures inline: {e}");
+                None
+            }
+        }
+    })
+    .as_ref()
+}
+
+fn push_unique_ahead(hosted: &Arc<Hosted>, out: &mut Vec<Weak<Hosted>>) {
+    if hosted.made().is_some() {
+        return;
+    }
+    let ptr = Arc::as_ptr(hosted);
+    if !out.iter().any(|w| Weak::as_ptr(w) == ptr) {
+        out.push(Arc::downgrade(hosted));
+    }
+}
+
+fn collect_ahead_op(op: &Op, out: &mut Vec<Weak<Hosted>>) {
+    match op {
+        Op::Upload { into, .. } | Op::Copy { into, .. } => push_unique_ahead(into, out),
+        Op::Shows { hosted, .. } => push_unique_ahead(hosted, out),
+    }
+}
+
+fn collect_ahead_targets(ops: &[Op], out: &mut Vec<Weak<Hosted>>) {
+    for op in ops {
+        collect_ahead_op(op, out);
+    }
+}
+
+fn push_ahead(targets: Vec<Weak<Hosted>>) {
+    if targets.is_empty()
+        || crate::host::ending_latched()
+        || !ahead_allowed_under(crate::commit_pressure::current())
+    {
+        return;
+    }
+    let Some(pool) = ahead_pool() else { return };
+    for target in targets {
+        if !pool.push(target) {
+            break;
+        }
+    }
+}
+
+fn queue(ops: impl IntoIterator<Item = Op>, ahead: &mut Vec<Weak<Hosted>>) {
+    let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
+    for op in ops {
+        collect_ahead_op(&op, ahead);
+        queued.push(op);
+    }
 }
 
 /// What waits for the submission about to start, in order.
@@ -916,6 +992,7 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
 /// ([`read_into`]): the change is complete when they have all landed, at
 /// once if there is none.
 pub fn issued(handle: u64) {
+    let mut ahead = Vec::new();
     with_mips(|m| {
         if let Err(kind) = mip_record(m, handle).map(|_| ()) {
             return premise(kind, || format!("issued({handle:#x})"));
@@ -925,8 +1002,9 @@ pub fn issued(handle: u64) {
             Some(c) => c.issued = true,
             None => return premise(NO_CHANGE, || format!("issued({handle:#x}) with no change open")),
         }
-        advance(&mut m.store, handle, r);
+        advance(&mut m.store, handle, r, &mut ahead);
     });
+    push_ahead(ahead);
 }
 
 /// Whether a read into the handle is still to land (the title's question
@@ -1110,6 +1188,7 @@ pub fn landed(into: Destination, ok: bool) {
         Check(Box<Check>, Image),
     }
     type Image = Option<(Option<larp_formats::texture::Layout>, u32)>;
+    let mut ahead_early = Vec::new();
     let complete = with_mips(|m| {
         // The hold keeps the memory, so no other buffer starts at its
         // address: the entry there, if any, is the hold's buffer. None: every
@@ -1173,9 +1252,10 @@ pub fn landed(into: Destination, ok: bool) {
         }
         // (Nothing to detile: the change goes on without it.)
         c.open -= 1;
-        advance(&mut m.store, handle, r);
+        advance(&mut m.store, handle, r, &mut ahead_early);
         None
     });
+    push_ahead(ahead_early);
     let Some((b, work)) = complete else { return };
     let handle = b.handle;
     let shifted_image = |image: Image| match image {
@@ -1229,11 +1309,12 @@ pub fn landed(into: Destination, ok: bool) {
     // to its memory with it, which the memory outlives while a request still
     // holds it.
     drop(b);
+    let mut ahead = Vec::new();
     with_mips(|m| {
         let Ok(r) = record_in(&mut m.slots, handle) else { return };
         // Queued under the handles' lock, before a completion it allows.
         if let Some(upload) = d.upload {
-            queue([upload]);
+            queue([upload], &mut ahead);
         }
         for (slice, image) in d.cpu {
             r.cpu_slices.insert(slice, image);
@@ -1247,8 +1328,9 @@ pub fn landed(into: Destination, ok: bool) {
         mark_pieces(&mut c.done, d.done.into_iter().filter(|&(_, slice)| slice < slices));
         c.hashes.extend(d.hashes.into_iter().map(|(piece, hash)| (piece, (hash, origin.0, origin.1))));
         c.open -= 1;
-        advance(&mut m.store, handle, r);
+        advance(&mut m.store, handle, r, &mut ahead);
     });
+    push_ahead(ahead);
 }
 
 /// `D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT`.
@@ -1597,10 +1679,10 @@ fn cpu_image_of(r: &mut Record, shape: &Shape) -> Option<CpuImage> {
 
 /// Completes `r`'s changes that are complete, oldest first: each only once
 /// the one before it is.
-fn advance(store: &mut Store, handle: u64, r: &mut Record) {
+fn advance(store: &mut Store, handle: u64, r: &mut Record, ahead: &mut Vec<Weak<Hosted>>) {
     while r.changes.front().is_some_and(|c| c.issued && c.open == 0) {
         let Some(c) = r.changes.pop_front() else { break };
-        complete(store, handle, r, c);
+        complete(store, handle, r, c, ahead);
     }
 }
 
@@ -1611,7 +1693,7 @@ fn advance(store: &mut Store, handle: u64, r: &mut Record) {
 /// holds every piece of its levels; the texture shown before is let go
 /// ([`Store::release`]). A change found in the store shows its texture with
 /// no copy (module comment, "Kept textures": the order).
-fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
+fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change, ahead: &mut Vec<Weak<Hosted>>) {
     let (Some(shape), Some(hosted)) = (c.shape, c.hosted) else { return };
     if c.found {
         let Some(name) = c.name else { return };
@@ -1620,7 +1702,7 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
             store.release(name, &hosted);
             return;
         }
-        exchange(handle, r, c.first, shape.clone(), hosted.clone(), Vec::new());
+        exchange(handle, r, c.first, shape.clone(), hosted.clone(), Vec::new(), ahead);
         release_shown(store, r);
         r.shown = Some((c.first, shape, hosted));
         (r.shown_name, r.shown_whole, r.shown_hashes) = (Some(name), true, c.found_hashes);
@@ -1686,7 +1768,7 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
             }
         }
     }
-    exchange(handle, r, c.first, shape.clone(), hosted.clone(), ops);
+    exchange(handle, r, c.first, shape.clone(), hosted.clone(), ops, ahead);
     let hashes = kept_check().then(|| Arc::new(hashes));
     let indexed = match c.name {
         Some(name) if whole => store.enter(name, r.key, &hosted, hashes.clone()).then_some(name),
@@ -1721,8 +1803,17 @@ fn notify_unstored_release(r: &Record) {
 /// behind the handle's entry until the drain that takes these ops has
 /// sent them (`crate::texevents::handle_shows`, `handle_sent`): that drain
 /// finds it waiting, as the registry has it before the ops are queued.
-fn exchange(handle: u64, r: &Record, first: u32, shape: Arc<Shape>, hosted: Arc<Hosted>, mut ops: Vec<Op>) {
+fn exchange(
+    handle: u64,
+    r: &Record,
+    first: u32,
+    shape: Arc<Shape>,
+    hosted: Arc<Hosted>,
+    mut ops: Vec<Op>,
+    ahead: &mut Vec<Weak<Hosted>>,
+) {
     ops.push(Op::Shows { handle, hosted: hosted.clone() });
+    collect_ahead_targets(&ops, ahead);
     add(EXCHANGED, 1);
     let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
     crate::texevents::handle_shows(handle, r.key, first, shape, hosted);
@@ -2437,19 +2528,23 @@ fn check_places(frame: u64) {
     let Some(plan) = places_plan(change, small_card, over_target, frame, last_aside) else {
         return;
     };
-    let Ok(mut guard) = MIPS.try_lock() else { return };
-    let Some(m) = guard.as_mut() else { return };
-    let _zone = larp_tracy::zone!("mips: change places card/aside");
-    let moved = change_places(m, plan);
-    NEXT_FRAME.store(frame.saturating_add(plan.next_every), Relaxed);
-    if plan.aside && moved > 0 {
-        LAST_ASIDE_FRAME.store(frame, Relaxed);
+    let mut ahead = Vec::new();
+    {
+        let Ok(mut guard) = MIPS.try_lock() else { return };
+        let Some(m) = guard.as_mut() else { return };
+        let _zone = larp_tracy::zone!("mips: change places card/aside");
+        let moved = change_places(m, plan, &mut ahead);
+        NEXT_FRAME.store(frame.saturating_add(plan.next_every), Relaxed);
+        if plan.aside && moved > 0 {
+            LAST_ASIDE_FRAME.store(frame, Relaxed);
+        }
     }
+    push_ahead(ahead);
 }
 
 /// Moves settled sampled-only textures between Card and L0 `ASIDE` via `texheap::move_to`,
 /// sharing `compact()`'s exact GPU copy + barrier + descriptor-rebind + fenced release path.
-fn change_places(m: &mut Mips, plan: PlacesPlan) -> usize {
+fn change_places(m: &mut Mips, plan: PlacesPlan, ahead: &mut Vec<Weak<Hosted>>) -> usize {
     let Some(host) = crate::host::host() else { return 0 };
     struct Group {
         hosted: Arc<Hosted>,
@@ -2527,7 +2622,7 @@ fn change_places(m: &mut Mips, plan: PlacesPlan) -> usize {
         for &handle in &g.handles {
             let Ok(r) = record_in(&mut m.slots, handle) else { continue };
             let Some((first, shape, _)) = r.shown.clone() else { continue };
-            exchange(handle, r, first, shape.clone(), new.clone(), std::mem::take(&mut ops));
+            exchange(handle, r, first, shape.clone(), new.clone(), std::mem::take(&mut ops), ahead);
             r.shown = Some((first, shape, new.clone()));
         }
         if let Some(s) = g.name.and_then(|name| m.store.by_name.get_mut(&name))
@@ -2703,16 +2798,20 @@ fn check_compaction(frame: u64) {
     }
     // Under pressure we can retry on the next frame if a worker is
     // publishing a change. Never stall a submission for optional upkeep.
-    if let Ok(mut guard) = MIPS.try_lock()
-        && let Some(m) = guard.as_mut()
+    let mut ahead = Vec::new();
     {
-        let _zone = larp_tracy::zone!("mips: compact sparse heaps");
-        let moved = compact(m, &sparse, card_over);
-        gate.scanned(frame, flight, moved);
+        if let Ok(mut guard) = MIPS.try_lock()
+            && let Some(m) = guard.as_mut()
+        {
+            let _zone = larp_tracy::zone!("mips: compact sparse heaps");
+            let moved = compact(m, &sparse, card_over, &mut ahead);
+            gate.scanned(frame, flight, moved);
+        }
     }
+    push_ahead(ahead);
 }
 
-fn compact(m: &mut Mips, sparse: &[u64], card_over: bool) -> usize {
+fn compact(m: &mut Mips, sparse: &[u64], card_over: bool, ahead: &mut Vec<Weak<Hosted>>) -> usize {
     let Some(host) = crate::host::host() else { return 0 };
     let rank = |heap: u64| sparse.iter().position(|&h| h == heap);
     // Kept textures there go first: nothing shows them.
@@ -2786,7 +2885,7 @@ fn compact(m: &mut Mips, sparse: &[u64], card_over: bool) -> usize {
         for &handle in &g.handles {
             let Ok(r) = record_in(&mut m.slots, handle) else { continue };
             let Some((first, shape, _)) = r.shown.clone() else { continue };
-            exchange(handle, r, first, shape.clone(), new.clone(), std::mem::take(&mut ops));
+            exchange(handle, r, first, shape.clone(), new.clone(), std::mem::take(&mut ops), ahead);
             r.shown = Some((first, shape, new.clone()));
         }
         if let Some(s) = g.name.and_then(|name| m.store.by_name.get_mut(&name))
@@ -2997,6 +3096,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             )
         }),
     }
+    let mut ahead = Vec::new();
     let handle = with_mips(|m| {
         let handle = insert(m, record);
         if handle == HANDLE {
@@ -3008,12 +3108,14 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             && let Some(Op::Shows { handle: h, .. }) = ops.last_mut()
         {
             *h = handle;
+            collect_ahead_targets(&ops, &mut ahead);
             let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
             crate::texevents::handle_shows(handle, key, 0, shape.clone(), hosted.clone());
             queued.extend(ops);
         }
         handle
     });
+    push_ahead(ahead);
     if handle != HANDLE {
         NOTES.with(|n| n.borrow_mut().push((handle, l.memory, l.size as usize)));
     }
@@ -4203,5 +4305,29 @@ mod bare_object_tests {
     #[test]
     fn a_mip_handle_still_has_no_object() {
         assert!(matches!(object_asked(HANDLE, &[0; 14], 0), AtHandle::Mip));
+    }
+
+    #[test]
+    fn collect_ahead_targets_deduplicates_across_ops_and_respects_critical_pressure_gate() {
+        use crate::commit_pressure::CommitPressure::{Critical, Normal, Tight};
+
+        let a = Arc::new(Hosted::described(Default::default(), [0; 14], 0));
+        let b = Arc::new(Hosted::described(Default::default(), [0; 14], 0));
+        let ops = vec![
+            Op::Copy { from: a.clone(), into: b.clone(), subresources: vec![(0, 0)] },
+            Op::Shows { handle: HANDLE, hosted: b.clone() },
+            Op::Shows { handle: HANDLE + 1, hosted: a.clone() },
+            Op::Shows { handle: HANDLE + 2, hosted: b.clone() },
+        ];
+        let mut ahead = Vec::new();
+        collect_ahead_targets(&ops, &mut ahead);
+        assert_eq!(ahead.len(), 2, "duplicate targets across Copy/Shows ops must deduplicate");
+        assert!(Arc::ptr_eq(&ahead[0].upgrade().unwrap(), &b));
+        assert!(Arc::ptr_eq(&ahead[1].upgrade().unwrap(), &a));
+
+        // Critical commit pressure pauses speculative mip pre-creation.
+        assert!(ahead_allowed_under(Normal));
+        assert!(ahead_allowed_under(Tight));
+        assert!(!ahead_allowed_under(Critical));
     }
 }

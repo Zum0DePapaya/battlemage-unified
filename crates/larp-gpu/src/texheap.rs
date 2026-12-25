@@ -265,6 +265,16 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
         .as_ref()
 }
 
+/// True only when D3D12MA allocator has been initialized AND succeeded.
+pub(crate) fn allocator_ready() -> bool {
+    matches!(ALLOCATOR.get(), Some(Some(_)))
+}
+
+/// Initializes D3D12MA allocator on demand (safe from worker threads).
+pub(crate) fn ensure_allocator(host: &crate::host::Host) -> bool {
+    allocator(host).is_some()
+}
+
 /// A host texture of `desc` (the host's layout) in `state`, placed in a
 /// piece of a heap of the allocator's (module comment: whether one may be
 /// made for it). `None`, said once, if the allocator or the host refuses

@@ -1315,6 +1315,11 @@ impl Spans {
 mod copy_stream;
 mod ending;
 mod retirement;
+
+/// Whether the fatal run-ending latch has been raised (`host::ending::latched`).
+pub(crate) fn ending_latched() -> bool {
+    ending::latched()
+}
 mod neutral;
 mod scopes;
 pub(crate) use neutral::{make_neutral_texture, neutral_srv_desc};

@@ -432,6 +432,109 @@ const MIP_HANDLE: usize = 3;
 /// they come first, the drain that sends the upload or a bind or copy that
 /// makes a slot showing it. Nothing of the title's call needs it: the call
 /// writes a record, and the levels' footprints follow from the
+/// Serializes speculative (`make_ahead`) and authoritative (`texture`) host
+/// resource creation for one [`Hosted`] without ever holding the mutex across
+/// D3D12MA or D3D12 calls.
+#[derive(Default)]
+struct HostedMaking {
+    busy: Mutex<bool>,
+    ended: std::sync::Condvar,
+}
+
+struct HostedMakingGuard<'a> {
+    making: &'a HostedMaking,
+}
+
+impl Drop for HostedMakingGuard<'_> {
+    fn drop(&mut self) {
+        {
+            let mut busy = self.making.busy.lock().unwrap_or_else(|e| e.into_inner());
+            *busy = false;
+        }
+        self.making.ended.notify_all();
+    }
+}
+
+impl HostedMaking {
+    fn try_turn(&self) -> Option<HostedMakingGuard<'_>> {
+        let mut busy = self.busy.lock().unwrap_or_else(|e| e.into_inner());
+        if *busy {
+            return None;
+        }
+        *busy = true;
+        Some(HostedMakingGuard { making: self })
+    }
+
+    fn turn<'a, T>(&'a self, mut done: impl FnMut() -> Option<T>) -> Result<T, HostedMakingGuard<'a>> {
+        let mut busy = self.busy.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(v) = done() {
+                return Ok(v);
+            }
+            if !*busy {
+                *busy = true;
+                return Err(HostedMakingGuard { making: self });
+            }
+            busy = self.ended.wait(busy).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn try_make_ahead<T>(
+        &self,
+        slot: &OnceLock<Option<T>>,
+        make: impl FnOnce() -> Option<T>,
+        on_made: impl FnOnce(),
+    ) -> bool {
+        if slot.get().is_some() {
+            return false;
+        }
+        let Some(_guard) = self.try_turn() else { return false };
+        if slot.get().is_some() {
+            return false;
+        }
+        let Some(made) = make() else {
+            return false;
+        };
+        on_made();
+        let _ = slot.set(Some(made));
+        true
+    }
+
+    fn get_or_make<'a, T>(
+        &self,
+        slot: &'a OnceLock<Option<T>>,
+        mut allocator_ready: impl FnMut() -> bool,
+        make: impl FnOnce() -> Option<T>,
+        on_made: impl FnOnce(),
+        on_not_made: impl FnOnce(),
+    ) -> Option<&'a T> {
+        if let Some(m) = slot.get() {
+            return m.as_ref();
+        }
+        let _guard = match self.turn(|| slot.get()) {
+            Ok(m) => return m.as_ref(),
+            Err(guard) => guard,
+        };
+        let ready_before = allocator_ready();
+        let made = make();
+        let ready_after = allocator_ready();
+        match made {
+            Some(v) => {
+                on_made();
+                let _ = slot.set(Some(v));
+                slot.get()?.as_ref()
+            }
+            None => {
+                if ready_before && ready_after {
+                    on_not_made();
+                    let _ = slot.set(None);
+                }
+                None
+            }
+        }
+    }
+}
+
 /// description. Placing a texture in a heap in the title's call took 3.5
 /// ms of a 20 ms stretch of the title's serial thread where many views
 /// were written (a kernel trace).
@@ -443,6 +546,8 @@ pub(crate) struct Hosted {
     /// The texture and its bytes on the card, once made; `None` inside:
     /// the host had no memory for it.
     made: OnceLock<Option<(ID3D12Resource, u64)>>,
+    /// Coordinates speculative `make_ahead` and authoritative `texture`.
+    making: HostedMaking,
     /// The kind of event that made it (not [`AGAIN`]), or [`MIP_HANDLE`].
     kind: usize,
     /// It has had a drain: it is in the shader-read state.
@@ -530,6 +635,7 @@ impl Hosted {
             desc,
             title: shape.desc,
             made: OnceLock::new(),
+            making: HostedMaking::default(),
             kind,
             ready: AtomicBool::new(false),
             sent: AtomicU64::new(0),
@@ -571,11 +677,12 @@ impl Hosted {
     }
 
     #[cfg(test)]
-    fn described(desc: D3D12_RESOURCE_DESC, title: [u32; 14], kind: usize) -> Hosted {
+    pub(crate) fn described(desc: D3D12_RESOURCE_DESC, title: [u32; 14], kind: usize) -> Hosted {
         Hosted {
             desc,
             title,
             made: OnceLock::new(),
+            making: HostedMaking::default(),
             kind,
             ready: AtomicBool::new(false),
             sent: AtomicU64::new(0),
@@ -620,6 +727,7 @@ impl Hosted {
             desc: self.desc,
             title: self.title,
             made,
+            making: HostedMaking::default(),
             kind: self.kind,
             ready: AtomicBool::new(false),
             sent: AtomicU64::new(0),
@@ -664,52 +772,88 @@ impl Hosted {
         self.present.store(present, Relaxed);
     }
 
+    fn make_texture(&self, host: &crate::host::Host) -> Option<(ID3D12Resource, u64)> {
+        let _zone = larp_tracy::zone!("texture events: a host texture for the placement");
+        let texture = crate::resource::placed_host_texture_in_state(
+            &self.title,
+            if self.initial_common { 0 } else { 0x400 },
+        )?;
+        // SAFETY: plain queries on a live resource and device.
+        let (made, bytes) = unsafe {
+            let made = texture.GetDesc();
+            (made, host.device.GetResourceAllocationInfo(0, &[made]).SizeInBytes)
+        };
+        // What the footprints go by ([`footprints`]).
+        let d = &self.desc;
+        let unlike = (made.Dimension, made.Width, made.Height, made.DepthOrArraySize, made.MipLevels)
+            != (d.Dimension, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels)
+            || (made.Format, made.SampleDesc.Count) != (d.Format, d.SampleDesc.Count);
+        if unlike && MADE_UNLIKE.fetch_add(1, Relaxed) == 0 {
+            tracing::error!(
+                ?made,
+                described = ?d,
+                "texture events: a host texture was made with another description than the one its levels' \
+                 footprints were worked out from (said once; counted)"
+            );
+        }
+        ALIVE[0].fetch_add(1, Relaxed);
+        ALIVE[1].fetch_add(bytes, Relaxed);
+        let sized = &ALIVE_BY[size_class(bytes)];
+        sized[0].fetch_add(1, Relaxed);
+        sized[1].fetch_add(bytes, Relaxed);
+        MADE[self.kind].fetch_add(1, Relaxed);
+        // For the heaps' compaction (`crate::mips` `compact`).
+        // (LarpCity PR #5691.)
+        self.heap.store(crate::texheap::heap_of(&texture).unwrap_or(0), Relaxed);
+        Some((texture, bytes))
+    }
+
+    /// Speculatively creates the host texture off the submit thread. On any
+    /// transient failure, leaves `self.made` unset so authoritative
+    /// [`Hosted::texture`] retries cleanly.
+    pub(crate) fn make_ahead(&self) {
+        if self.made.get().is_some() || crate::host::ending_latched() {
+            return;
+        }
+        let Some(host) = crate::host::host() else { return };
+        if !crate::texheap::ensure_allocator(host) {
+            return;
+        }
+        self.making.try_make_ahead(
+            &self.made,
+            || {
+                if crate::host::ending_latched() {
+                    return None;
+                }
+                self.make_texture(host)
+            },
+            || {
+                MADE_BY[Maker::Thread as usize].fetch_add(1, Relaxed);
+            },
+        );
+    }
+
     /// The texture, made now if none needed it before (`by`: who asks; one
     /// that asks while another makes it waits for that one's). `None`:
-    /// the host had no memory for it, and has none at any later ask.
+    /// the host had no memory for it, and has none at any later ask once the
+    /// allocator is confirmed ready.
     pub(crate) fn texture(&self, by: Maker) -> Option<&ID3D12Resource> {
-        self.made
-            .get_or_init(|| {
-                let _zone = larp_tracy::zone!("texture events: a host texture for the placement");
-                let host = crate::host::host()?;
-                let Some(texture) = crate::resource::placed_host_texture_in_state(
-                    &self.title,
-                    if self.initial_common { 0 } else { 0x400 },
-                ) else {
+        if let Some(m) = self.made.get() {
+            return m.as_ref().map(|(texture, _)| texture);
+        }
+        let host = crate::host::host()?;
+        self.making
+            .get_or_make(
+                &self.made,
+                crate::texheap::allocator_ready,
+                || self.make_texture(host),
+                || {
+                    MADE_BY[by as usize].fetch_add(1, Relaxed);
+                },
+                || {
                     NOT_MADE.fetch_add(1, Relaxed);
-                    return None;
-                };
-                // SAFETY: plain queries on a live resource and device.
-                let (made, bytes) = unsafe {
-                    let made = texture.GetDesc();
-                    (made, host.device.GetResourceAllocationInfo(0, &[made]).SizeInBytes)
-                };
-                // What the footprints go by ([`footprints`]).
-                let d = &self.desc;
-                let unlike = (made.Dimension, made.Width, made.Height, made.DepthOrArraySize, made.MipLevels)
-                    != (d.Dimension, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels)
-                    || (made.Format, made.SampleDesc.Count) != (d.Format, d.SampleDesc.Count);
-                if unlike && MADE_UNLIKE.fetch_add(1, Relaxed) == 0 {
-                    tracing::error!(
-                        ?made,
-                        described = ?d,
-                        "texture events: a host texture was made with another description than the one its levels' \
-                         footprints were worked out from (said once; counted)"
-                    );
-                }
-                ALIVE[0].fetch_add(1, Relaxed);
-                ALIVE[1].fetch_add(bytes, Relaxed);
-                let sized = &ALIVE_BY[size_class(bytes)];
-                sized[0].fetch_add(1, Relaxed);
-                sized[1].fetch_add(bytes, Relaxed);
-                MADE[self.kind].fetch_add(1, Relaxed);
-                MADE_BY[by as usize].fetch_add(1, Relaxed);
-                // For the heaps' compaction (`crate::mips` `compact`).
-                // (LarpCity PR #5691.)
-                self.heap.store(crate::texheap::heap_of(&texture).unwrap_or(0), Relaxed);
-                Some((texture, bytes))
-            })
-            .as_ref()
+                },
+            )
             .map(|(texture, _)| texture)
     }
 
@@ -1336,7 +1480,7 @@ fn read_late(late: &Late, by_drain: bool) {
     }
 }
 
-fn texevent_threads_for(logical: usize) -> usize {
+pub(crate) fn texevent_threads_for(logical: usize) -> usize {
     if logical >= 8 {
         4
     } else if logical >= 4 {
@@ -1356,15 +1500,17 @@ struct WorkerPoolShared<T> {
     more: std::sync::Condvar,
 }
 
-struct WorkerPool<T> {
+pub(crate) struct WorkerPool<T> {
     shared: Arc<WorkerPoolShared<T>>,
+    max_queue: Option<usize>,
     workers: Vec<std::thread::JoinHandle<()>>,
 }
 
 impl<T: Send + 'static> WorkerPool<T> {
-    fn start(
+    pub(crate) fn start(
         count: usize,
         name_prefix: &str,
+        max_queue: Option<usize>,
         on_start: impl Fn() + Send + Sync + 'static,
         handle: impl Fn(T) + Send + Sync + 'static,
     ) -> Result<Self, std::io::Error> {
@@ -1407,15 +1553,28 @@ impl<T: Send + 'static> WorkerPool<T> {
                 Err(_) => break,
             }
         }
-        Ok(Self { shared, workers })
+        Ok(Self { shared, max_queue, workers })
     }
 
-    fn push(&self, item: T) {
+    pub(crate) fn worker_count(&self) -> usize {
+        self.workers.len()
+    }
+
+    pub(crate) fn push(&self, item: T) -> bool {
         {
             let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.closed {
+                return false;
+            }
+            if let Some(max) = self.max_queue
+                && st.queue.len() >= max
+            {
+                return false;
+            }
             st.queue.push_back(item);
         }
         self.shared.more.notify_one();
+        true
     }
 }
 
@@ -1440,11 +1599,11 @@ fn send_late(late: &Arc<Late>) {
     let pool = POOL.get_or_init(|| {
         let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
         let count = texevent_threads_for(logical);
-        match WorkerPool::start(count, "larp-textures", crate::host::frame_thread, |next: Arc<Late>| {
+        match WorkerPool::start(count, "larp-textures", None, crate::host::frame_thread, |next: Arc<Late>| {
             read_late(&next, false);
         }) {
             Ok(pool) => {
-                tracing::info!(workers = pool.workers.len(), "texture events: texture worker pool started");
+                tracing::info!(workers = pool.worker_count(), "texture events: texture worker pool started");
                 Some(pool)
             }
             Err(e) => {
@@ -1454,7 +1613,7 @@ fn send_late(late: &Arc<Late>) {
         }
     });
     if let Some(pool) = pool {
-        pool.push(late.clone());
+        let _ = pool.push(late.clone());
     }
 }
 
@@ -5555,10 +5714,10 @@ mod slots_showing_batch_tests {
 
 #[cfg(test)]
 mod worker_pool_tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier, Mutex, OnceLock};
 
-    use super::{WorkerPool, texevent_threads_for};
+    use super::{HostedMaking, WorkerPool, texevent_threads_for};
 
     #[test]
     fn texevent_threads_scale_with_logical_cores() {
@@ -5582,6 +5741,7 @@ mod worker_pool_tests {
             let pool = WorkerPool::start(
                 4,
                 "larp-textures-test",
+                None,
                 move || {
                     started_init.fetch_add(1, Ordering::Relaxed);
                 },
@@ -5590,9 +5750,9 @@ mod worker_pool_tests {
                 },
             )
             .expect("test worker pool should start");
-            assert_eq!(pool.workers.len(), 4);
+            assert_eq!(pool.worker_count(), 4);
             for i in 0..64 {
-                pool.push(i);
+                assert!(pool.push(i));
             }
             // Drop closes the queue, drains all queued items, and joins all 4 workers.
         }
@@ -5600,6 +5760,235 @@ mod worker_pool_tests {
         let mut got = seen.lock().unwrap().clone();
         got.sort_unstable();
         assert_eq!(got, (0..64).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn bounded_worker_pool_drops_excess_nonblocking() {
+        let release = Arc::new(Barrier::new(2));
+        let entered = Arc::new(Barrier::new(2));
+        let seen = Arc::new(Mutex::new(Vec::<usize>::new()));
+        let accepted;
+        let dropped;
+        {
+            let entered_w = entered.clone();
+            let release_w = release.clone();
+            let seen_w = seen.clone();
+            let first = Arc::new(AtomicBool::new(true));
+            let pool = WorkerPool::start(
+                1,
+                "larp-bounded-test",
+                Some(2),
+                || {},
+                move |item: usize| {
+                    if first.swap(false, Ordering::SeqCst) {
+                        entered_w.wait();
+                        release_w.wait();
+                    }
+                    seen_w.lock().unwrap().push(item);
+                },
+            )
+            .expect("bounded worker pool should start");
+            // Push item 0 and wait until the sole worker pops it and blocks inside handler.
+            assert!(pool.push(0));
+            entered.wait();
+            // Queue is now empty with capacity 2: items 1 and 2 fit, item 3+ drop non-blockingly.
+            let mut ok = 1usize;
+            let mut drop_count = 0usize;
+            for i in 1..10 {
+                if pool.push(i) {
+                    ok += 1;
+                } else {
+                    drop_count += 1;
+                }
+            }
+            accepted = ok;
+            dropped = drop_count;
+            release.wait();
+        }
+        assert_eq!(accepted, 3);
+        assert_eq!(dropped, 7);
+        let got = seen.lock().unwrap().clone();
+        assert_eq!(got, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn hosted_making_concurrent_make_ahead_vs_texture_has_zero_duplicate_creation() {
+        let slot = Arc::new(OnceLock::<Option<u64>>::new());
+        let making = Arc::new(HostedMaking::default());
+        let creations = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+
+        let slot_w = slot.clone();
+        let making_w = making.clone();
+        let creations_w = creations.clone();
+        let entered_w = entered.clone();
+        let release_w = release.clone();
+        let ahead_thread = std::thread::spawn(move || {
+            making_w.try_make_ahead(
+                &slot_w,
+                || {
+                    entered_w.wait();
+                    release_w.wait();
+                    let n = creations_w.fetch_add(1, Ordering::SeqCst) + 1;
+                    Some(n as u64 * 100)
+                },
+                || {},
+            )
+        });
+
+        // Wait until make_ahead owns the creation turn.
+        entered.wait();
+
+        // A second concurrent make_ahead must return immediately without blocking or creating.
+        assert!(!making.try_make_ahead(
+            &slot,
+            || {
+                creations.fetch_add(1, Ordering::SeqCst);
+                Some(999)
+            },
+            || {},
+        ));
+
+        // Authoritative texture() blocks until make_ahead finishes and reuses its result.
+        let slot_t = slot.clone();
+        let making_t = making.clone();
+        let creations_t = creations.clone();
+        let texture_thread = std::thread::spawn(move || {
+            making_t
+                .get_or_make(
+                    &slot_t,
+                    || true,
+                    || {
+                        creations_t.fetch_add(1, Ordering::SeqCst);
+                        Some(777)
+                    },
+                    || {},
+                    || {},
+                )
+                .copied()
+        });
+
+        // Give texture_thread a moment to park on the condvar, then release make_ahead.
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        release.wait();
+
+        assert!(ahead_thread.join().unwrap());
+        assert_eq!(texture_thread.join().unwrap(), Some(100));
+        assert_eq!(creations.load(Ordering::SeqCst), 1);
+
+        // Late make_ahead after completion is also a zero-creation no-op.
+        assert!(!making.try_make_ahead(
+            &slot,
+            || {
+                creations.fetch_add(1, Ordering::SeqCst);
+                Some(888)
+            },
+            || {},
+        ));
+        assert_eq!(creations.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn hosted_making_transient_none_stays_unset_until_authoritative_retry() {
+        let slot = OnceLock::<Option<u64>>::new();
+        let making = HostedMaking::default();
+        let ahead_calls = AtomicUsize::new(0);
+        let auth_calls = AtomicUsize::new(0);
+
+        // Speculative make_ahead gets a transient None -> must NOT cache None.
+        assert!(!making.try_make_ahead(
+            &slot,
+            || {
+                ahead_calls.fetch_add(1, Ordering::SeqCst);
+                None
+            },
+            || panic!("on_made must not run on transient None"),
+        ));
+        assert_eq!(ahead_calls.load(Ordering::SeqCst), 1);
+        assert!(slot.get().is_none(), "transient make_ahead None must leave slot unset");
+
+        // Authoritative texture() retries and succeeds.
+        let got = making.get_or_make(
+            &slot,
+            || true,
+            || {
+                auth_calls.fetch_add(1, Ordering::SeqCst);
+                Some(42)
+            },
+            || {},
+            || panic!("on_not_made must not run on success"),
+        );
+        assert_eq!(got, Some(&42));
+        assert_eq!(auth_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn hosted_making_allocator_unavailable_is_not_miscached_as_permanent_none() {
+        let slot = OnceLock::<Option<u64>>::new();
+        let making = HostedMaking::default();
+        let not_made = AtomicUsize::new(0);
+        let ready = AtomicBool::new(false);
+
+        // Allocator is None or Some(None) -> allocator_ready() returns false.
+        let first = making.get_or_make(
+            &slot,
+            || ready.load(Ordering::SeqCst),
+            || None,
+            || panic!("on_made must not run"),
+            || {
+                not_made.fetch_add(1, Ordering::SeqCst);
+            },
+        );
+        assert_eq!(first, None);
+        assert!(slot.get().is_none(), "Some(None) allocator unavailability must not cache permanent None");
+        assert_eq!(not_made.load(Ordering::SeqCst), 0);
+
+        // First-time init where ready_before == false and ready_after == true also stays uncached.
+        let mut checks = 0usize;
+        let transitional = making.get_or_make(
+            &slot,
+            || {
+                checks += 1;
+                checks > 1
+            },
+            || None,
+            || panic!("on_made must not run"),
+            || {
+                not_made.fetch_add(1, Ordering::SeqCst);
+            },
+        );
+        assert_eq!(transitional, None);
+        assert!(slot.get().is_none(), "ready_before == false must not cache permanent None");
+        assert_eq!(not_made.load(Ordering::SeqCst), 0);
+
+        // Once allocator is confirmed ready both before and after, failure caches permanent None once.
+        ready.store(true, Ordering::SeqCst);
+        let perm = making.get_or_make(
+            &slot,
+            || ready.load(Ordering::SeqCst),
+            || None,
+            || panic!("on_made must not run"),
+            || {
+                not_made.fetch_add(1, Ordering::SeqCst);
+            },
+        );
+        assert_eq!(perm, None);
+        assert!(matches!(slot.get(), Some(None)));
+        assert_eq!(not_made.load(Ordering::SeqCst), 1);
+
+        // Subsequent call hits the cached None without invoking make again.
+        let again = making.get_or_make(
+            &slot,
+            || true,
+            || panic!("make must not be called after permanent None"),
+            || {},
+            || {
+                not_made.fetch_add(1, Ordering::SeqCst);
+            },
+        );
+        assert_eq!(again, None);
+        assert_eq!(not_made.load(Ordering::SeqCst), 1);
     }
 }
 
