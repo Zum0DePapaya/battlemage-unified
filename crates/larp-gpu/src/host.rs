@@ -12018,69 +12018,113 @@ impl Host {
     /// behind every compute flight the card may still run: the layer copies
     /// it back behind its writers, and no rule of the title's read so far
     /// orders a CPU write into it against that.
+    /// Pure ordering seam for [`Host::small_and_heap_send`]: captures `pieces`
+    /// before `sparse::send` (so every piece's tile mapping is queued in
+    /// `sparse::to_map`), runs `sparse::send` before this submission's copies
+    /// (so `tiles_behind_copies` waits only on prior `copy_fence <= N-1`),
+    /// submits disjoint `up + heap` ahead of `tiles_fence`, and orders only
+    /// `pieces` behind `Signal(copy_fence, N)` + `copies_behind_tiles`.
+    #[allow(clippy::too_many_arguments)]
+    fn orchestrate_small_and_heap_send<P, U, H>(
+        take_pieces: impl FnOnce() -> P,
+        send_sparse: impl FnOnce(),
+        take_up: impl FnOnce() -> U,
+        take_heap: impl FnOnce() -> H,
+        has_pieces: impl Fn(&P) -> bool,
+        send_non_pieces: impl FnOnce(&U, &H),
+        signal_copies: impl FnOnce(),
+        copies_behind_tiles: impl FnOnce(),
+        send_pieces: impl FnOnce(&P),
+    ) -> (P, U, H) {
+        let pieces = take_pieces();
+        send_sparse();
+        let up = take_up();
+        let heap = take_heap();
+        send_non_pieces(&up, &heap);
+        if has_pieces(&pieces) {
+            signal_copies();
+            copies_behind_tiles();
+            send_pieces(&pieces);
+        }
+        (pieces, up, heap)
+    }
+
     /// Unified path (`LARP_OPT_COPY_BATCH`): drains disjoint `pieces_send`,
-    /// `small_send` (non-readback), and `heapfeed` copies into a single
-    /// `copy_send_refs` submission with zero per-copy COM clones and batched retirement.
+    /// `small_send` (non-readback), and `heapfeed` copies with zero per-copy
+    /// COM clones and batched retirement, keeping `up + heap` ahead of
+    /// `tiles_fence` so sparse tile mappings never stall disjoint uploads.
     fn small_and_heap_send(&self, number: u64) {
         let _zone = larp_tracy::zone!("small_and_heap_send");
-        let pieces = crate::pieces::take();
-        let owned_all = if crate::shadow::owned_sends_waiting() {
-            crate::shadow::owned_sends(number)
-        } else {
-            Vec::new()
-        };
-        let (owned, up): (Vec<_>, Vec<_>) = owned_all
-            .into_iter()
-            .partition(|send| send.copy.readback().is_some());
-        let heap = if crate::heapfeed::queued() {
-            crate::heapfeed::take_for_send(number)
-        } else {
-            None
-        };
-        let total = pieces.len() + up.len() + heap.as_ref().map_or(0, |(q, _)| q.len());
-        if total > 0 {
-            if !pieces.is_empty() {
-                crate::sparse::send(self);
-                self.copies_behind_tiles();
-            }
-            let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(total);
-            for c in &pieces {
-                copies.push(CopyRef {
-                    class: c.class,
-                    to: &c.to,
-                    from: &c.from,
-                    offset: c.offset,
-                    at: c.at,
-                    len: c.len,
-                });
-            }
-            for send in &up {
-                copies.push(CopyRef {
-                    class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
-                    to: &send.copy.buffer,
-                    from: &send.upload,
-                    offset: send.offset,
-                    at: send.dst_offset,
-                    len: send.len,
-                });
-            }
-            if let Some((ref queued, ref buffer)) = heap {
-                for q in queued {
-                    copies.push(CopyRef {
-                        class: CopyClass::Heap,
-                        to: buffer,
-                        from: &q.buffer,
-                        offset: q.offset,
-                        at: q.at,
-                        len: q.len,
+        let (pieces, (owned, up), heap) = Self::orchestrate_small_and_heap_send(
+            crate::pieces::take,
+            || crate::sparse::send(self),
+            || {
+                let owned_all = if crate::shadow::owned_sends_waiting() {
+                    crate::shadow::owned_sends(number)
+                } else {
+                    Vec::new()
+                };
+                owned_all
+                    .into_iter()
+                    .partition::<Vec<_>, _>(|send| send.copy.readback().is_some())
+            },
+            || {
+                if crate::heapfeed::queued() {
+                    crate::heapfeed::take_for_send(number)
+                } else {
+                    None
+                }
+            },
+            |pieces| !pieces.is_empty(),
+            |(_, up), heap| {
+                let non_pieces_len = up.len() + heap.as_ref().map_or(0, |(q, _)| q.len());
+                if non_pieces_len == 0 {
+                    return;
+                }
+                let mut non_pieces: Vec<CopyRef<'_>> = Vec::with_capacity(non_pieces_len);
+                for send in up {
+                    non_pieces.push(CopyRef {
+                        class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
+                        to: &send.copy.buffer,
+                        from: &send.upload,
+                        offset: send.offset,
+                        at: send.dst_offset,
+                        len: send.len,
                     });
                 }
-            }
-            self.copy_send_refs(number, &copies);
-            drop(copies);
-            if !pieces.is_empty() {
-                crate::pieces::sent(&pieces);
-            }
+                if let Some((queued, buffer)) = heap {
+                    for q in queued {
+                        non_pieces.push(CopyRef {
+                            class: CopyClass::Heap,
+                            to: buffer,
+                            from: &q.buffer,
+                            offset: q.offset,
+                            at: q.at,
+                            len: q.len,
+                        });
+                    }
+                }
+                self.copy_send_refs(number, &non_pieces);
+            },
+            || self.signal_copies(),
+            || self.copies_behind_tiles(),
+            |pieces| {
+                let piece_refs: Vec<CopyRef<'_>> = pieces
+                    .iter()
+                    .map(|c| CopyRef {
+                        class: c.class,
+                        to: &c.to,
+                        from: &c.from,
+                        offset: c.offset,
+                        at: c.at,
+                        len: c.len,
+                    })
+                    .collect();
+                self.copy_send_refs(number, &piece_refs);
+                crate::pieces::sent(pieces);
+            },
+        );
+        if !pieces.is_empty() || !up.is_empty() || heap.is_some() {
             let mut retired_bytes: usize = pieces
                 .iter()
                 .fold(0usize, |acc, c| acc.saturating_add(c.len as usize));
@@ -16430,8 +16474,11 @@ impl Host {
         self.signal_copies();
         // Tile mappings of reserved buffers (`crate::sparse`): the memory of
         // what the lists of this submission and later ones use, on the
-        // graphics queue ahead of them.
-        crate::sparse::send(self);
+        // graphics queue ahead of them. When `opt_copy_batch()` is active,
+        // `small_and_heap_send` already ran `sparse::send` ahead of `up + heap`.
+        if !crate::perf_flags::opt_copy_batch() {
+            crate::sparse::send(self);
+        }
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
         let back = declared_writes(runs);
         let card = self.card_before(runs, &back, flown);
@@ -28432,5 +28479,107 @@ mod depth_read_bridge_tests {
         super::return_bury_scratch(&super::BURY_RETIRED_SCRATCH, scratch);
         scratch = super::BURY_RETIRED_SCRATCH.with(|c| c.take());
         assert!(scratch.capacity() <= super::RETIRE_SCRATCH_CAP);
+    }
+}
+
+#[cfg(test)]
+mod small_and_heap_send_order_tests {
+    use super::*;
+
+    #[test]
+    fn up_and_heap_copies_unblock_ahead_of_tiles_fence_and_pieces_wait_after_signal() {
+        let log = std::cell::RefCell::new(Vec::<String>::new());
+        let copy_fence = std::cell::Cell::new(9u64); // prior submission N-1 = 9
+        let tiles_fence = std::cell::Cell::new(0u64);
+
+        Host::orchestrate_small_and_heap_send(
+            || {
+                log.borrow_mut().push("pieces::take".to_owned());
+                vec![1u32, 2u32]
+            },
+            || {
+                // `sparse::send` calls `tiles_behind_copies` (waiting only on
+                // prior copy_fence <= N-1) and signals `tiles_fence = T`.
+                let prior = copy_fence.get();
+                tiles_fence.set(42);
+                log.borrow_mut().push(format!("sparse::send(tiles_behind_copy={prior}, signal_tiles=42)"));
+            },
+            || {
+                log.borrow_mut().push("take_up".to_owned());
+                vec![10u32]
+            },
+            || {
+                log.borrow_mut().push("take_heap".to_owned());
+                Some(vec![20u32])
+            },
+            |p| !p.is_empty(),
+            |up, heap| {
+                assert_eq!(up.len(), 1);
+                assert!(heap.is_some());
+                log.borrow_mut().push("copy_send(up+heap, wait_tiles=none)".to_owned());
+            },
+            || {
+                let next = copy_fence.get() + 1;
+                copy_fence.set(next);
+                log.borrow_mut().push(format!("signal_copies({next})"));
+            },
+            || {
+                let t = tiles_fence.get();
+                log.borrow_mut().push(format!("copies_behind_tiles({t})"));
+            },
+            |p| {
+                assert_eq!(p.len(), 2);
+                log.borrow_mut().push("copy_send(pieces)".to_owned());
+            },
+        );
+
+        assert_eq!(
+            log.into_inner(),
+            vec![
+                "pieces::take",
+                "sparse::send(tiles_behind_copy=9, signal_tiles=42)",
+                "take_up",
+                "take_heap",
+                "copy_send(up+heap, wait_tiles=none)",
+                "signal_copies(10)",
+                "copies_behind_tiles(42)",
+                "copy_send(pieces)",
+            ]
+        );
+    }
+
+    #[test]
+    fn empty_pieces_still_runs_sparse_unmaps_without_signalling_or_waiting_tiles() {
+        let log = std::cell::RefCell::new(Vec::<&'static str>::new());
+        Host::orchestrate_small_and_heap_send(
+            || {
+                log.borrow_mut().push("pieces::take");
+                Vec::<u32>::new()
+            },
+            || log.borrow_mut().push("sparse::send"),
+            || {
+                log.borrow_mut().push("take_up");
+                vec![1u32]
+            },
+            || {
+                log.borrow_mut().push("take_heap");
+                Option::<Vec<u32>>::None
+            },
+            |p| !p.is_empty(),
+            |_, _| log.borrow_mut().push("copy_send(up+heap)"),
+            || log.borrow_mut().push("signal_copies"),
+            || log.borrow_mut().push("copies_behind_tiles"),
+            |_| log.borrow_mut().push("copy_send(pieces)"),
+        );
+        assert_eq!(
+            log.into_inner(),
+            vec![
+                "pieces::take",
+                "sparse::send",
+                "take_up",
+                "take_heap",
+                "copy_send(up+heap)",
+            ]
+        );
     }
 }
