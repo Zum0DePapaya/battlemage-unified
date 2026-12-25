@@ -521,16 +521,22 @@ impl State {
             return Some((slot, 0, None));
         }
         let n = (len / UNIT) as u32;
-        let mut found = None;
-        for (&slot, b) in &mut self.buffers {
-            let Some(free) = b.free.as_mut() else { continue };
-            if let Some(first) = take_units(free, n) {
-                found = Some((slot, first));
-                break;
+        let chosen = choose_free_slot(
+            self.buffers.iter().filter_map(|(&slot, b)| b.free.as_ref().map(|f| (slot, f))),
+            n,
+            |slot, first| {
+                self.buffers
+                    .get(&slot)
+                    .and_then(|b| b.sparse.as_ref())
+                    .is_none_or(|sparse| sparse.all_chunks_present(u64::from(first) * UNIT, len))
+            },
+        );
+        let (slot, first) = match chosen {
+            Some((slot, first)) => {
+                let free = self.buffers.get_mut(&slot)?.free.as_mut()?;
+                take_at(free, first, n)?;
+                (slot, first)
             }
-        }
-        let (slot, first) = match found {
-            Some(found) => found,
             None => {
                 let slot = self.new_buffer(1, LARGE, true)?;
                 let free = self.buffers.get_mut(&slot)?.free.as_mut()?;
@@ -672,12 +678,42 @@ fn upload(len: u64) -> Option<Cut> {
 
 /// `n` units from the first free run that has them.
 fn take_units(free: &mut BTreeMap<u32, u32>, n: u32) -> Option<u32> {
-    let (&first, &len) = free.iter().find(|&(_, &len)| len >= n)?;
-    free.remove(&first);
+    let (&first, _) = free.iter().find(|&(_, &len)| len >= n)?;
+    take_at(free, first, n)
+}
+
+/// Removes `n` units starting at `first` from `free`, leaving any tail.
+fn take_at(free: &mut BTreeMap<u32, u32>, first: u32, n: u32) -> Option<u32> {
+    let len = free.remove(&first)?;
+    debug_assert!(len >= n);
     if len > n {
         free.insert(first + n, len - n);
     }
     Some(first)
+}
+
+/// Picks the first free run of at least `n` units satisfying `ready` (already-mapped
+/// sparse chunks), falling back to the first sufficiently large free run otherwise.
+fn choose_free_slot<'a>(
+    buffers: impl IntoIterator<Item = (u32, &'a BTreeMap<u32, u32>)>,
+    n: u32,
+    mut ready: impl FnMut(u32, u32) -> bool,
+) -> Option<(u32, u32)> {
+    let mut fallback = None;
+    for (slot, free) in buffers {
+        for (&first, &run_len) in free {
+            if run_len < n {
+                continue;
+            }
+            if fallback.is_none() {
+                fallback = Some((slot, first));
+            }
+            if ready(slot, first) {
+                return Some((slot, first));
+            }
+        }
+    }
+    fallback
 }
 
 /// Units `[first, first + n)` free again, joined with their neighbours.
@@ -1618,5 +1654,22 @@ mod small_card_tests {
 
         assert_eq!(upload_sizes(false), (UPLOAD, OWN_UPLOAD));
         assert_eq!(upload_sizes(true), (UPLOAD_SMALL_CARD, OWN_UPLOAD_SMALL_CARD));
+    }
+
+    #[test]
+    fn choose_free_slot_prefers_already_mapped_chunks_with_fallback() {
+        use std::collections::BTreeMap;
+        use super::{choose_free_slot, take_at};
+
+        let mut b0 = BTreeMap::from([(0, 8), (16, 8)]);
+        let b1 = BTreeMap::from([(4, 12)]);
+        // Prefer (1, 4) when only slot 1 offset 4 is already mapped.
+        let picked = choose_free_slot([(0, &b0), (1, &b1)], 6, |slot, first| slot == 1 && first == 4);
+        assert_eq!(picked, Some((1, 4)));
+        // Fall back to the first fitting run when no chunks are pre-mapped.
+        let fallback = choose_free_slot([(0, &b0), (1, &b1)], 6, |_, _| false);
+        assert_eq!(fallback, Some((0, 0)));
+        assert_eq!(take_at(&mut b0, 0, 6), Some(0));
+        assert_eq!(b0.get(&6), Some(&2));
     }
 }

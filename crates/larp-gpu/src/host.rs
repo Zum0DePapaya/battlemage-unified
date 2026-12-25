@@ -3160,14 +3160,28 @@ pub struct AllocatorCommit {
 }
 
 static ALLOCATOR_COMMIT: OnceLock<fn() -> Option<AllocatorCommit>> = OnceLock::new();
+static ALLOCATOR_COLLECT: OnceLock<fn()> = OnceLock::new();
 
 /// Registers the binary's reader of global-allocator commit (`mimalloc`).
 pub fn on_allocator_commit(read: fn() -> Option<AllocatorCommit>) {
     let _ = ALLOCATOR_COMMIT.set(read);
 }
 
+/// Registers the binary's opportunistic allocator collection hook (`mi_collect(false)`).
+pub fn on_allocator_collect(collect: fn()) {
+    let _ = ALLOCATOR_COLLECT.set(collect);
+}
+
 pub(crate) fn allocator_commit() -> Option<AllocatorCommit> {
     ALLOCATOR_COMMIT.get().and_then(|read| read())
+}
+
+/// Triggers `mi_collect(false)` if registered. Call only outside critical locks
+/// and never on the per-frame path.
+pub(crate) fn allocator_collect() {
+    if let Some(collect) = ALLOCATOR_COLLECT.get() {
+        collect();
+    }
 }
 
 /// The memory line's commit fields, appended after its other fields (tools
@@ -10968,6 +10982,7 @@ fn relay_worker() {
         // SAFETY: plain queries on live fences, sampled outside `LINE`.
         host.fences.each_ref().map(|f| classify_fence_value(unsafe { f.GetCompletedValue() }))
     };
+    let mut fences: Vec<Option<(usize, u64)>> = Vec::new();
     loop {
         let next = {
             let mut line = line();
@@ -11000,14 +11015,11 @@ fn relay_worker() {
                 if progress.iter().any(|p| matches!(p, FenceProgress::DeviceRemoved)) {
                     relay_fatal(host, line, ending::CardWait::FenceMax, progress, None);
                 }
-                let fences: Vec<Option<(usize, u64)>> = line
-                    .line
-                    .iter()
-                    .map(|l| match l {
-                        Late::Run(flight) => Some((flight.queue, flight.fence)),
-                        _ => None,
-                    })
-                    .collect();
+                fences.clear();
+                fences.extend(line.line.iter().map(|l| match l {
+                    Late::Run(flight) => Some((flight.queue, flight.fence)),
+                    _ => None,
+                }));
                 let n = landable(&fences, progress);
                 if n == 0 {
                     // The first unretired flight in the line.
@@ -11022,13 +11034,11 @@ fn relay_worker() {
                 line.settling = true;
                 // Keep the owning batch in protected storage BEFORE fallible work (`#2246`).
                 let items = ending::Retain::new(line.line.drain(..n).collect::<Vec<Late>>());
-                line.in_hand = items
-                    .iter()
-                    .filter_map(|l| match l {
-                        Late::Write(at, what, bytes, _) => Some((*at, *what, *bytes)),
-                        _ => None,
-                    })
-                    .collect();
+                line.in_hand.clear();
+                line.in_hand.extend(items.iter().filter_map(|l| match l {
+                    Late::Write(at, what, bytes, _) => Some((*at, *what, *bytes)),
+                    _ => None,
+                }));
                 break Ok(items);
             }
         };
@@ -24864,6 +24874,25 @@ impl Host {
     /// (`crate::hostmem`).
     #[track_caller]
     pub(crate) fn uav_buffer(&self, pool: Pool, size: u64) -> Option<ID3D12Resource> {
+        self.uav_buffer_inner(pool, size, None)
+    }
+
+    #[track_caller]
+    pub(crate) fn uav_buffer_tex(
+        &self,
+        cat: crate::hostmem::TextureCat,
+        size: u64,
+    ) -> Option<ID3D12Resource> {
+        self.uav_buffer_inner(Pool::Textures, size, Some(cat))
+    }
+
+    #[track_caller]
+    fn uav_buffer_inner(
+        &self,
+        pool: Pool,
+        size: u64,
+        tex_cat: Option<crate::hostmem::TextureCat>,
+    ) -> Option<ID3D12Resource> {
         crate::made::at("card buffer", size);
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
@@ -24902,7 +24931,11 @@ impl Host {
         });
         match made {
             Ok(b) => {
-                crate::hostmem::committed(pool, &heap, &b);
+                if let Some(cat) = tex_cat {
+                    crate::hostmem::committed_tex(cat, &heap, &b);
+                } else {
+                    crate::hostmem::committed(pool, &heap, &b);
+                }
                 crate::residency::set_resource(&self.device, &b, crate::residency::Priority::Elevated);
                 note_buffer("unordered access", &b, size);
                 Some(b)

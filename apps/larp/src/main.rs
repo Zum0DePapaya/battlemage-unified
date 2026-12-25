@@ -130,9 +130,18 @@ const MIMALLOC_PURGE_DELAY_MS: std::ffi::c_long = 100;
 unsafe extern "C" {
     fn mi_subproc_main() -> MiSubprocId;
     fn mi_subproc_stats_get_exclusive(subproc_id: MiSubprocId, stats: *mut MiStats) -> bool;
+    fn mi_collect(force: bool);
     #[cfg(test)]
     fn mi_option_get(option: std::ffi::c_int) -> std::ffi::c_long;
     fn mi_option_set_default(option: std::ffi::c_int, value: std::ffi::c_long);
+}
+
+/// Opportunistically returns free mimalloc segments without forcing a global purge.
+/// Invoked only outside critical locks at startup/warmup and pressure transitions.
+pub(crate) fn mimalloc_collect() {
+    // SAFETY: `mi_collect(bool)` is verified against bundled libmimalloc-sys v3
+    // `mimalloc/v3/include/mimalloc.h` line 189 (`mi_decl_export void mi_collect(bool force)`).
+    unsafe { mi_collect(false) };
 }
 
 /// Tunes mimalloc v3's default purge delay before allocations/gameplay begin,

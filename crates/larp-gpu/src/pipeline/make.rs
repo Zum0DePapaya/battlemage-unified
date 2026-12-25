@@ -999,6 +999,7 @@ fn refresh_drawn_commit_guard() {
     };
     if evict {
         super::evict_dxil();
+        crate::host::allocator_collect();
     }
 }
 
@@ -2753,6 +2754,7 @@ pub fn wait_until_all_made() {
     }
     PHASES_DONE.store(true, Ordering::Relaxed);
     super::evict_dxil();
+    crate::host::allocator_collect();
     tracing::info!(
         queued_at_its_start = waiting,
         ms = began.elapsed().as_millis() as u64,
@@ -2854,6 +2856,7 @@ fn progress() {
                 }
                 if evict_dxil {
                     super::evict_dxil();
+                    crate::host::allocator_collect();
                 }
             }
             let finished = FINISHED.load(Ordering::Relaxed);
@@ -2903,6 +2906,7 @@ fn progress() {
                     note_hold_ended();
                     HOLD.store(false, Ordering::Relaxed);
                     super::evict_dxil();
+                    crate::host::allocator_collect();
                     let (shader_cache_hits, shader_cache_misses) = crate::shader_cache::counts();
                     // The `_s` times are thread-seconds summed over every
                     // thread since the start, as in the "host pipelines: all
@@ -3769,6 +3773,7 @@ fn spawn_worker_slot(hold_role: Option<(usize, usize)>) -> bool {
             {
                 QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(slot);
                 WORKERS.fetch_sub(1, Ordering::Relaxed);
+                crate::host::allocator_collect();
                 return;
             }
             let asked = Instant::now();

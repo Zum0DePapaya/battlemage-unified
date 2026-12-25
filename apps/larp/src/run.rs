@@ -274,6 +274,7 @@ pub fn run(
     // Every thread's stack when the title stops for good (the stall observer).
     larp_hle::modules::d3d12x::stacks_at_stall(larp_loader::dump_stacks);
     larp_gpu::on_allocator_commit(crate::mimalloc_commit);
+    larp_gpu::on_allocator_collect(crate::mimalloc_collect);
     larp_gpu::start_memory_report();
     #[cfg(feature = "diagnostics")]
     diagnostics();

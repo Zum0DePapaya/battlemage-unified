@@ -1164,7 +1164,7 @@ impl SanitizeScratch {
             )?;
         }
         let tex = tex.ok_or_else(windows::core::Error::empty)?;
-        crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &tex);
+        crate::hostmem::committed_tex(crate::hostmem::TextureCat::Xess, &heap, &tex);
         crate::residency::set_resource(device, &tex, crate::residency::Priority::Elevated);
         Ok(Self { tex, width, height, format })
     }

@@ -364,9 +364,14 @@ impl Port {
     }
 }
 
+/// Baseline idle workers kept warm; excess idle workers exit after [`POOL_IDLE_TIMEOUT`].
+const POOL_IDLE_FLOOR: usize = 4;
+const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
+
 /// The thread pool behind thread-pool ports: idle workers are reused, and a
 /// new one starts whenever more tasks wait than workers idle, so a callback
-/// that blocks on another never starves it. Workers stay for reuse.
+/// that blocks on another never starves it (never capped). Excess idle workers
+/// above [`POOL_IDLE_FLOOR`] exit cleanly after [`POOL_IDLE_TIMEOUT`].
 struct Pool {
     /// Queued tasks and the number of idle workers.
     state: Mutex<(VecDeque<ScheduledTask>, usize)>,
@@ -379,6 +384,14 @@ static POOL: Pool = Pool {
 };
 
 impl Pool {
+    #[cfg(test)]
+    const fn new() -> Self {
+        Self {
+            state: Mutex::new((VecDeque::new(), 0)),
+            ready: Condvar::new(),
+        }
+    }
+
     fn submit(&'static self, task: ScheduledTask) -> Result<(), ScheduledTask> {
         let mut state = lock(&self.state);
         if task.is_canceled() {
@@ -389,7 +402,7 @@ impl Pool {
             std::thread::spawn(move || {
                 larp_tracy::thread_name("xasync: worker");
                 super::placement::title_thread();
-                self.work()
+                self.work_with(POOL_IDLE_FLOOR, POOL_IDLE_TIMEOUT)
             });
         } else {
             self.ready.notify_one();
@@ -402,21 +415,41 @@ impl Pool {
         drain_queue_tasks(&mut state.0, accounting)
     }
 
-    fn work(&self) {
+    fn next_task(&self, idle_floor: usize, idle_timeout: Duration) -> Option<ScheduledTask> {
         let mut state = lock(&self.state);
-        loop {
-            while state.0.is_empty() {
-                state.1 += 1;
-                state = self.ready.wait(state).unwrap_or_else(|e| e.into_inner());
-                state.1 -= 1;
+        let mut deadline: Option<Instant> = None;
+        while state.0.is_empty() {
+            let now = Instant::now();
+            let end = *deadline.get_or_insert(now + idle_timeout);
+            let wait = end.checked_duration_since(now).unwrap_or(Duration::ZERO);
+            if wait.is_zero() {
+                if state.1 >= idle_floor {
+                    return None;
+                }
+                deadline = Some(now + idle_timeout);
+                continue;
             }
-            let task = state.0.pop_front();
-            drop(state);
-            if let Some(task) = task {
-                let canceled = task.is_canceled();
-                task.run(canceled);
+            state.1 += 1;
+            let (next, timed_out) = self
+                .ready
+                .wait_timeout(state, wait)
+                .unwrap_or_else(|e| e.into_inner());
+            state = next;
+            state.1 -= 1;
+            if timed_out.timed_out() && state.0.is_empty() {
+                if state.1 >= idle_floor {
+                    return None;
+                }
+                deadline = Some(Instant::now() + idle_timeout);
             }
-            state = lock(&self.state);
+        }
+        state.0.pop_front()
+    }
+
+    fn work_with(&self, idle_floor: usize, idle_timeout: Duration) {
+        while let Some(task) = self.next_task(idle_floor, idle_timeout) {
+            let canceled = task.is_canceled();
+            task.run(canceled);
         }
     }
 }
@@ -2322,6 +2355,74 @@ mod tests {
             let hr = XAsyncGetStatus(&mut *block, true);
             completer.join().unwrap();
             assert_eq!(hr, terminal, "round {round}: wait=true must never return E_PENDING");
+        }
+        XTaskQueueCloseHandle(q);
+    }
+
+    #[test]
+    fn pool_idle_workers_expire_above_floor_and_nested_callbacks_never_deadlock() {
+        let pool = Arc::new(Pool::new());
+        let exited = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for _ in 0..5 {
+            let p = Arc::clone(&pool);
+            let e = Arc::clone(&exited);
+            handles.push(std::thread::spawn(move || {
+                p.work_with(2, Duration::from_millis(60));
+                e.fetch_add(1, Ordering::SeqCst);
+            }));
+        }
+        std::thread::sleep(Duration::from_millis(260));
+        // 5 idle workers above floor 2 -> exactly 3 expire, 2 remain parked.
+        assert_eq!(exited.load(Ordering::SeqCst), 3);
+        assert_eq!(lock(&pool.state).1, 2);
+
+        // Nested blocking callbacks on the global unbounded pool must never deadlock
+        // even when more nested waiters run simultaneously than POOL_IDLE_FLOOR.
+        const DEPTH: usize = POOL_IDLE_FLOOR + 4;
+        struct NestedState {
+            done: [AtomicBool; DEPTH],
+        }
+        extern "system" fn nested_cb(context: *mut c_void, _canceled: bool) {
+            // SAFETY: context points to the live NestedState inside the test frame.
+            let (state, idx) = unsafe { &*context.cast::<(&'static NestedState, usize)>() };
+            let idx = *idx;
+            if idx + 1 < DEPTH {
+                while !state.done[idx + 1].load(Ordering::Acquire) {
+                    std::thread::yield_now();
+                }
+            }
+            state.done[idx].store(true, Ordering::Release);
+        }
+        let nested = Box::leak(Box::new(NestedState {
+            done: std::array::from_fn(|_| AtomicBool::new(false)),
+        }));
+        let mut q = std::ptr::null();
+        assert_eq!(XTaskQueueCreate(1, 1, &mut q), S_OK);
+        assert!(!q.is_null());
+        let mut args = Vec::with_capacity(DEPTH);
+        for idx in 0..DEPTH {
+            args.push(Box::new((&*nested, idx)));
+        }
+        for arg in &mut args {
+            assert_eq!(
+                XTaskQueueSubmitDelayedCallback(
+                    q,
+                    WORK,
+                    0,
+                    arg.as_mut() as *mut _ as *mut c_void,
+                    Some(nested_cb),
+                ),
+                S_OK
+            );
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !nested.done.iter().all(|d| d.load(Ordering::Acquire)) {
+            assert!(Instant::now() < deadline, "nested blocking callbacks deadlocked");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        for h in handles {
+            let _ = h;
         }
         XTaskQueueCloseHandle(q);
     }

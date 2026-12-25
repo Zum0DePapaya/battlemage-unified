@@ -575,7 +575,7 @@ fn twin_texture(
         TWINS[1].fetch_add(1, Relaxed);
         return None;
     };
-    crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &texture);
+    crate::hostmem::committed_tex(crate::hostmem::TextureCat::DepthTwin, &heap, &texture);
     crate::residency::set_resource(&host.device, &texture, crate::residency::Priority::Critical);
     crate::host::name(&texture, || {
         format!("depth twin {}x{} f{}", d.width, d.height, d.format)
@@ -603,7 +603,7 @@ fn twin_texture(
                 Some(&mut bytes),
             );
         }
-        let Some(buffer) = host.uav_buffer(crate::hostmem::Pool::Textures, bytes) else {
+        let Some(buffer) = host.uav_buffer_tex(crate::hostmem::TextureCat::DepthTwin, bytes) else {
             TWINS[1].fetch_add(1, Relaxed);
             return None;
         };
@@ -636,7 +636,7 @@ fn twin_texture(
             tracing::warn!(error = %e, desc = ?d, "no twin for a depth plane");
         }
         texture.map(|texture| {
-            crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &texture);
+            crate::hostmem::committed_tex(crate::hostmem::TextureCat::DepthTwin, &heap, &texture);
             crate::residency::set_resource(&host.device, &texture, crate::residency::Priority::Critical);
             crate::host::name(&texture, || {
                 format!("depth plane twin {}x{} f{}", d.width, d.height, d.format)
@@ -1367,6 +1367,8 @@ pub(crate) struct HostTexture {
     cold_evicted: std::sync::atomic::AtomicBool,
     /// Whether an SRV or UAV has ever been created for this texture.
     has_shader_view: std::sync::atomic::AtomicBool,
+    /// Whether the title `Resource` that owned this host texture has already dropped.
+    retired: std::sync::atomic::AtomicBool,
 }
 
 const COLD_EVICT_FRAMES: u64 = 180;
@@ -2313,6 +2315,14 @@ impl HostTexture {
             last_used: std::sync::atomic::AtomicU64::new(crate::frame::current()),
             cold_evicted: std::sync::atomic::AtomicBool::new(false),
             has_shader_view: std::sync::atomic::AtomicBool::new(false),
+            retired: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    fn mark_retired(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if !self.pooled && self.bytes > 0 && !self.retired.swap(true, Relaxed) {
+            crate::hostmem::texture_retired(self.bytes);
         }
     }
 
@@ -2533,6 +2543,7 @@ impl HostTexture {
             last_used: std::sync::atomic::AtomicU64::new(0),
             cold_evicted: std::sync::atomic::AtomicBool::new(false),
             has_shader_view: std::sync::atomic::AtomicBool::new(false),
+            retired: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -2598,6 +2609,9 @@ impl Drop for HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
         HOST_TEXTURES[0].fetch_sub(1, Relaxed);
         HOST_TEXTURES[1].fetch_sub(self.bytes, Relaxed);
+        if self.retired.load(Relaxed) {
+            crate::hostmem::texture_retired_gone(self.bytes);
+        }
         if !self.casts.is_empty() {
             use crate::formatviews::{N, sub};
             sub(N::Alive, 1);
@@ -2943,6 +2957,12 @@ fn host_texture(
             }
         }
         let _zone = larp_tracy::zone!("host texture: CreateCommittedResource3");
+        let est_bytes = host_bytes(plain);
+        if let Some(pressure) = crate::cardmem::last_figures().and_then(|f| {
+            pre_commit_mip_trim_pressure(f.used, f.target(), f.budget, est_bytes)
+        }) {
+            crate::mips::trim_kept_nonblocking(pressure);
+        }
         crate::cardmem::commit::retry_d3d12_oom(&host.device, "committed texture", 0, || {
             let mut tex: Option<ID3D12Resource> = None;
             // SAFETY: a description of the host's layout, a clear value of the
@@ -2989,7 +3009,8 @@ fn host_texture(
         Ok(Some(t)) => {
             // (One placed in the alias pool's heap is counted with the heap.)
             if !pooled.get() {
-                crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &t);
+                let cat = crate::hostmem::classify_texture_cat(in_pool.is_some(), d.flags);
+                crate::hostmem::committed_tex(cat, &heap, &t);
                 if let Some(priority) = crate::residency::for_texture_flags(d.flags) {
                     crate::residency::set_resource(&host.device, &t, priority);
                 }
@@ -3189,8 +3210,13 @@ impl Drop for Resource {
         // A running submission may still read the host copy (and a depth
         // texture's colour twin).
         if let Some((host, twin)) = made {
+            host.mark_retired();
             crate::host::retire(host);
             if let Some(twin) = twin {
+                twin.colour.mark_retired();
+                if let Some(plane) = &twin.plane {
+                    plane.mark_retired();
+                }
                 crate::host::retire(twin);
             }
         }
@@ -5430,5 +5456,35 @@ mod bare_handle_tests {
         assert!(crate::mips::is_loaded(handle));
         assert_eq!(object::release_boxed::<Resource>(out), 0);
         assert!(!crate::mips::is_loaded(handle), "the object's Release lets the handle go");
+    }
+
+    #[test]
+    fn pre_commit_mip_trim_pressure_gates_tight_and_critical() {
+        use crate::commit_pressure::CommitPressure::{Critical, Tight};
+        use super::pre_commit_mip_trim_pressure;
+
+        let target = 900 << 20;
+        let budget = 1000 << 20;
+        assert_eq!(pre_commit_mip_trim_pressure(800 << 20, target, budget, 100 << 20), None);
+        assert_eq!(pre_commit_mip_trim_pressure(800 << 20, target, budget, 101 << 20), Some(Tight));
+        assert_eq!(pre_commit_mip_trim_pressure(950 << 20, target, budget, 50 << 20), Some(Tight));
+        assert_eq!(pre_commit_mip_trim_pressure(950 << 20, target, budget, 51 << 20), Some(Critical));
+        assert_eq!(pre_commit_mip_trim_pressure(u64::MAX - 10, target, budget, 100), Some(Critical));
+    }
+}
+
+fn pre_commit_mip_trim_pressure(
+    used: u64,
+    target: u64,
+    budget: u64,
+    est_bytes: u64,
+) -> Option<crate::commit_pressure::CommitPressure> {
+    let projected = used.saturating_add(est_bytes);
+    if projected > budget {
+        Some(crate::commit_pressure::CommitPressure::Critical)
+    } else if projected > target {
+        Some(crate::commit_pressure::CommitPressure::Tight)
+    } else {
+        None
     }
 }

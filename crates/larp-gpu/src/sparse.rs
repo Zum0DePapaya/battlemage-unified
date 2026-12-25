@@ -351,6 +351,19 @@ impl Sparse {
         &self.resource
     }
 
+    /// Whether every chunk touched by `[at, at + len)` already has backing memory
+    /// (allowing slot reuse without new `UpdateTileMappings` / GPU TLB shootdowns).
+    pub(crate) fn all_chunks_present(&self, at: u64, len: u64) -> bool {
+        let Some((first, last)) = span_chunks(self.width, self.chunk, at, len) else {
+            return false;
+        };
+        let r = registry();
+        let Some(entry) = r.buffers.get(&self.id) else {
+            return false;
+        };
+        chunks_present(&entry.chunks, first, last)
+    }
+
     /// A span of the `len` bytes at `at` (from its start): every chunk they touch counts a user
     /// more, and one with no memory takes a piece of a heap now. `None` (counted, said once)
     /// where a piece cannot be had: nothing is taken. `None` too for bytes past its end (not
@@ -718,6 +731,25 @@ mod tests {
         assert_eq!(super::geometry_tile_heap_kind(false, false), Kind::Card); // B580 12 GB / NV / AMD
         assert_eq!(super::geometry_tile_heap_kind(false, true), Kind::Card); // Non-Alchemist 8 GB
     }
+
+    #[test]
+    fn chunks_present_requires_every_chunk_in_span() {
+        let mut chunks = std::collections::BTreeSet::new();
+        chunks.insert(2u32);
+        chunks.insert(3u32);
+        assert!(super::range_present(2, 3, |c| chunks.contains(&c)));
+        assert!(super::range_present(3, 3, |c| chunks.contains(&c)));
+        assert!(!super::range_present(1, 3, |c| chunks.contains(&c)));
+        assert!(!super::range_present(2, 4, |c| chunks.contains(&c)));
+    }
+}
+
+fn range_present(first: u32, last: u32, mut present: impl FnMut(u32) -> bool) -> bool {
+    (first..=last).all(&mut present)
+}
+
+fn chunks_present(chunks: &BTreeMap<u32, Chunk>, first: u32, last: u32) -> bool {
+    range_present(first, last, |c| chunks.contains_key(&c))
 }
 
 fn geometry_tile_heap_kind(is_xe_hpg: bool, small_card: bool) -> crate::heaps::Kind {

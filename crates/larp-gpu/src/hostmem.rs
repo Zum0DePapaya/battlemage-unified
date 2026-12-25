@@ -158,10 +158,47 @@ pub(crate) fn place_of(heap: &D3D12_HEAP_PROPERTIES) -> Place {
     }
 }
 
+/// Sub-categories of [`Pool::Textures`] for the 30 s memory diagnostic line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum TextureCat {
+    Other = 0,
+    AliasPool = 1,
+    DepthTwin = 2,
+    RtDs = 3,
+    Uav = 4,
+    SrvOnly = 5,
+    Xess = 6,
+}
+
+const TEX_CATS: usize = 7;
+
+/// Classifies a committed `host_texture` into its [`TextureCat`] bucket.
+pub(crate) fn classify_texture_cat(in_pool_fallback: bool, flags: u32) -> TextureCat {
+    if in_pool_fallback {
+        return TextureCat::AliasPool;
+    }
+    const RT_DS: u32 = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 as u32
+        | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 as u32;
+    const UAV: u32 = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 as u32;
+    if flags & RT_DS != 0 {
+        TextureCat::RtDs
+    } else if flags & UAV != 0 {
+        TextureCat::Uav
+    } else {
+        TextureCat::SrvOnly
+    }
+}
+
 /// Bytes alive by pool and place: committed resources, heaps used whole,
 /// pieces of `crate::heaps`' heaps (not `crate::texheap`'s, read at
 /// [`now`]).
 static BYTES: [[AtomicU64; 2]; N] = [const { [const { AtomicU64::new(0) }; 2] }; N];
+/// Bytes and live resource counts for [`Pool::Textures`] by [`TextureCat`].
+static TEX_CAT_BYTES: [AtomicU64; TEX_CATS] = [const { AtomicU64::new(0) }; TEX_CATS];
+static TEX_CAT_COUNT: [AtomicU64; TEX_CATS] = [const { AtomicU64::new(0) }; TEX_CATS];
+/// Title-dropped `HostTexture` objects still alive (retired/outlived): `[count, bytes]`.
+static TEX_RETIRED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// `crate::heaps`' heaps by place, and the bytes of their pieces taken.
 static HEAPS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static IN_HEAPS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -176,9 +213,69 @@ fn sub(pool: usize, place: usize, bytes: u64) {
     BYTES[pool][place].fetch_sub(bytes, Ordering::Relaxed);
 }
 
+fn add_tex_cat(cat: TextureCat, bytes: u64) {
+    let idx = cat as usize;
+    TEX_CAT_BYTES[idx].fetch_add(bytes, Ordering::Relaxed);
+    TEX_CAT_COUNT[idx].fetch_add(1, Ordering::Relaxed);
+}
+
+fn sub_tex_cat(cat: TextureCat, bytes: u64) {
+    let idx = cat as usize;
+    TEX_CAT_BYTES[idx].fetch_sub(bytes, Ordering::Relaxed);
+    TEX_CAT_COUNT[idx].fetch_sub(1, Ordering::Relaxed);
+}
+
+pub(crate) fn texture_retired(bytes: u64) {
+    TEX_RETIRED[0].fetch_add(1, Ordering::Relaxed);
+    TEX_RETIRED[1].fetch_add(bytes, Ordering::Relaxed);
+}
+
+pub(crate) fn texture_retired_gone(bytes: u64) {
+    TEX_RETIRED[0].fetch_sub(1, Ordering::Relaxed);
+    TEX_RETIRED[1].fetch_sub(bytes, Ordering::Relaxed);
+}
+
+fn texture_cats_text(cats: &[(u64, u64); TEX_CATS], retired: (u64, u64)) -> String {
+    let mb = |b: u64| b >> 20;
+    format!(
+        "; tex_cats: alias_pool {} MB ({}), depth_twin {} MB ({}), rt_ds {} MB ({}), uav {} MB ({}), srv_only {} MB ({}), xess {} MB ({}), other {} MB ({}), retired {} MB ({})",
+        mb(cats[TextureCat::AliasPool as usize].0),
+        cats[TextureCat::AliasPool as usize].1,
+        mb(cats[TextureCat::DepthTwin as usize].0),
+        cats[TextureCat::DepthTwin as usize].1,
+        mb(cats[TextureCat::RtDs as usize].0),
+        cats[TextureCat::RtDs as usize].1,
+        mb(cats[TextureCat::Uav as usize].0),
+        cats[TextureCat::Uav as usize].1,
+        mb(cats[TextureCat::SrvOnly as usize].0),
+        cats[TextureCat::SrvOnly as usize].1,
+        mb(cats[TextureCat::Xess as usize].0),
+        cats[TextureCat::Xess as usize].1,
+        mb(cats[TextureCat::Other as usize].0),
+        cats[TextureCat::Other as usize].1,
+        mb(retired.1),
+        retired.0,
+    )
+}
+
 /// `resource`, made committed in a heap of `heap`'s properties, is counted
 /// into `pool` until the host destroys it.
 pub(crate) fn committed(pool: Pool, heap: &D3D12_HEAP_PROPERTIES, resource: &ID3D12Resource) {
+    committed_with_cat(pool, heap, resource, TextureCat::Other);
+}
+
+/// `resource`, made committed in [`Pool::Textures`], is counted into both the
+/// pool and `cat` until the host destroys it.
+pub(crate) fn committed_tex(cat: TextureCat, heap: &D3D12_HEAP_PROPERTIES, resource: &ID3D12Resource) {
+    committed_with_cat(Pool::Textures, heap, resource, cat);
+}
+
+fn committed_with_cat(
+    pool: Pool,
+    heap: &D3D12_HEAP_PROPERTIES,
+    resource: &ID3D12Resource,
+    tex_cat: TextureCat,
+) {
     // SAFETY: a plain query of a live resource.
     let desc = unsafe { resource.GetDesc() };
     let bytes = if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
@@ -188,13 +285,13 @@ pub(crate) fn committed(pool: Pool, heap: &D3D12_HEAP_PROPERTIES, resource: &ID3
         // SAFETY: a plain query on a live device.
         unsafe { host.device.GetResourceAllocationInfo(0, &[desc]).SizeInBytes }
     };
-    tag(resource, pool, place_of(heap), bytes);
+    tag(resource, pool, place_of(heap), bytes, tex_cat);
 }
 
 /// `resource`, made committed at `place` with known allocation size `bytes`,
 /// is counted into `pool` until the host destroys it.
 pub(crate) fn committed_sized(pool: Pool, place: Place, resource: &ID3D12Resource, bytes: u64) {
-    tag(resource, pool, place, bytes);
+    tag(resource, pool, place, bytes, TextureCat::Other);
 }
 
 /// `heap`, made for `pool` and used whole by it, is counted into it until
@@ -202,7 +299,7 @@ pub(crate) fn committed_sized(pool: Pool, place: Place, resource: &ID3D12Resourc
 pub(crate) fn heap(pool: Pool, heap: &ID3D12Heap) {
     // SAFETY: a plain query of a live heap.
     let desc = unsafe { heap.GetDesc() };
-    tag(heap, pool, place_of(&desc.Properties), desc.SizeInBytes);
+    tag(heap, pool, place_of(&desc.Properties), desc.SizeInBytes, TextureCat::Other);
 }
 
 /// A heap of `crate::heaps`' of `bytes` was made at `place`;
@@ -230,13 +327,23 @@ pub(crate) fn piece_back(pool: Pool, place: Place, bytes: u64) {
 }
 
 /// Counts `bytes` at `place` into `pool` until the host destroys `object`.
-fn tag(object: &ID3D12Object, pool: Pool, place: Place, bytes: u64) {
-    let tag = Box::into_raw(Box::new(Tag { methods: &METHODS, refs: AtomicU32::new(1), pool, place, bytes }));
+fn tag(object: &ID3D12Object, pool: Pool, place: Place, bytes: u64, tex_cat: TextureCat) {
+    let tag = Box::into_raw(Box::new(Tag {
+        methods: &METHODS,
+        refs: AtomicU32::new(1),
+        pool,
+        place,
+        bytes,
+        tex_cat,
+    }));
     // SAFETY: a COM object of ours, its first field its method table; the
     // `IUnknown` made here owns the reference it was made with.
     let unknown = unsafe { IUnknown::from_raw(tag.cast()) };
     // Counted first: the host may release the tag at once on a refusal.
     add(pool, place, bytes);
+    if pool == Pool::Textures {
+        add_tex_cat(tex_cat, bytes);
+    }
     // SAFETY: a plain call on a live object; the host takes a reference of
     // its own and releases it when it destroys the object.
     if let Err(e) = unsafe { object.SetPrivateDataInterface(&KEY, &unknown) } {
@@ -257,6 +364,7 @@ struct Tag {
     pool: Pool,
     place: Place,
     bytes: u64,
+    tex_cat: TextureCat,
 }
 
 #[repr(C)]
@@ -300,6 +408,9 @@ impl Tag {
             // SAFETY: the last reference: made by `Box::into_raw` in `tag`.
             let tag = unsafe { Box::from_raw(this.cast::<Tag>()) };
             sub(tag.pool as usize, tag.place as usize, tag.bytes);
+            if tag.pool == Pool::Textures {
+                sub_tex_cat(tag.tex_cat, tag.bytes);
+            }
         }
         left
     }
@@ -441,9 +552,20 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
             )
         },
     );
+    let cats = std::array::from_fn(|i| {
+        (
+            TEX_CAT_BYTES[i].load(Ordering::Relaxed),
+            TEX_CAT_COUNT[i].load(Ordering::Relaxed),
+        )
+    });
+    let retired = (
+        TEX_RETIRED[0].load(Ordering::Relaxed),
+        TEX_RETIRED[1].load(Ordering::Relaxed),
+    );
+    let tex_cats = texture_cats_text(&cats, retired);
     tracing::debug!(
         "the layer's memory on the host device, MB{}: on the card {}: {}; free in the layer's heaps there {} (of it in the \
-         streamed textures' heaps {}); in the PC's memory {}: {}; free in the layer's heaps there {}; {}{}{}{}{}",
+         streamed textures' heaps {}); in the PC's memory {}: {}; free in the layer's heaps there {}; {}{}{}{}{}{}",
         if passed { ", as the card's use passes its budget" } else { "" },
         mb(card),
         list(Place::Card),
@@ -489,6 +611,44 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
             mb(placed_bytes),
             placed_bytes,
             crate::resource::placed_evicted_held(),
-        )
+        ),
+        tex_cats,
     );
+}
+
+#[cfg(test)]
+mod texture_cat_tests {
+    use super::{TEX_CATS, TextureCat, classify_texture_cat, texture_cats_text};
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    };
+
+    #[test]
+    fn classify_texture_cat_and_format_breakdown() {
+        let rt = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 as u32;
+        let ds = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 as u32;
+        let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 as u32;
+        assert_eq!(classify_texture_cat(true, rt | uav), TextureCat::AliasPool);
+        assert_eq!(classify_texture_cat(false, rt), TextureCat::RtDs);
+        assert_eq!(classify_texture_cat(false, ds | uav), TextureCat::RtDs);
+        assert_eq!(classify_texture_cat(false, uav), TextureCat::Uav);
+        assert_eq!(classify_texture_cat(false, 0), TextureCat::SrvOnly);
+
+        let mut cats = [(0u64, 0u64); TEX_CATS];
+        cats[TextureCat::AliasPool as usize] = (16 << 20, 2);
+        cats[TextureCat::DepthTwin as usize] = (32 << 20, 3);
+        cats[TextureCat::RtDs as usize] = (64 << 20, 4);
+        cats[TextureCat::Uav as usize] = (8 << 20, 1);
+        cats[TextureCat::SrvOnly as usize] = (4 << 20, 5);
+        cats[TextureCat::Xess as usize] = (12 << 20, 1);
+        let text = texture_cats_text(&cats, (7, 20 << 20));
+        assert!(text.contains("alias_pool 16 MB (2)"), "{text}");
+        assert!(text.contains("depth_twin 32 MB (3)"), "{text}");
+        assert!(text.contains("rt_ds 64 MB (4)"), "{text}");
+        assert!(text.contains("uav 8 MB (1)"), "{text}");
+        assert!(text.contains("srv_only 4 MB (5)"), "{text}");
+        assert!(text.contains("xess 12 MB (1)"), "{text}");
+        assert!(text.contains("retired 20 MB (7)"), "{text}");
+    }
 }

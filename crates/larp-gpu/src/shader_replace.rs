@@ -977,6 +977,23 @@ fn bindings(c: &Container) -> Result<Vec<Binding>, String> {
         .collect()
 }
 
+/// Auto-declares the layer's view-heap stride table SRV (`t<SLOT_STRIDES> space1`)
+/// when a replacement binds it without the base translation having done so.
+fn auto_declare_strides(host: &mut HostShader, bindings: &[Binding]) -> bool {
+    let wants = bindings.iter().any(|b| {
+        b.kind == 4
+            && !b.structure
+            && b.space == ROOT_CBV_SPACE
+            && b.lower <= u32::from(SLOT_STRIDES)
+            && u32::from(SLOT_STRIDES) <= b.upper
+    });
+    if wants && !host.root_srvs.contains(&SLOT_STRIDES) {
+        host.root_srvs.push(SLOT_STRIDES);
+        return true;
+    }
+    false
+}
+
 /// Whether the host's root signature declares register `register` of
 /// binding `b`'s kind for a stage translated as `host`
 /// (`pipeline::host::HostPipeline::new`): user data as root constants at
@@ -1478,6 +1495,10 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
             return None;
         }
     };
+    // Auto-declare the view-heap stride table SRV (`t<SLOT_STRIDES> space1`) so
+    // replacement shaders using `intel_table_atomics.hlsli` never get refused
+    // when the base translation did not need it.
+    auto_declare_strides(&mut with, &file.bindings);
     let undeclared = file.bindings.iter().find_map(|b| {
         let unbounded = b.upper < b.lower || b.upper - b.lower >= 256;
         (unbounded || (b.lower..=b.upper).any(|r| !declared(&with, b, r))).then_some(b)
@@ -2785,5 +2806,53 @@ mod shadow_ray_tile_sync_tests {
         assert!(wave_range_refusal("compute", Some((64, 64)), Some((16, 32))).is_some());
         assert!(wave_range_refusal("compute", Some((64, 0)), Some((16, 32))).is_some());
         assert!(wave_range_refusal("compute", Some((0, 16)), Some((32, 64))).is_some());
+    }
+
+    #[test]
+    fn auto_declare_strides_only_adds_slot_strides_srv() {
+        use larp_shader::emit::{ROOT_CBV_SPACE, SLOT_STRIDES};
+        use super::{Binding, auto_declare_strides, declared};
+
+        let mut host = super::HostShader {
+            stage: larp_shader::HwStage::Cs,
+            dxil: Vec::new(),
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+        };
+        let stride_binding = Binding {
+            kind: 4,
+            space: ROOT_CBV_SPACE,
+            lower: u32::from(SLOT_STRIDES),
+            upper: u32::from(SLOT_STRIDES),
+            structure: false,
+        };
+        assert!(!declared(&host, &stride_binding, u32::from(SLOT_STRIDES)));
+        assert!(auto_declare_strides(&mut host, &[stride_binding]));
+        assert!(declared(&host, &stride_binding, u32::from(SLOT_STRIDES)));
+        assert!(!auto_declare_strides(&mut host, &[stride_binding]));
+        assert_eq!(host.root_srvs.iter().filter(|&&s| s == SLOT_STRIDES).count(), 1);
+
+        // Unrelated SRV or structure binding must remain undeclared.
+        let other = Binding { kind: 4, space: ROOT_CBV_SPACE, lower: 99, upper: 99, structure: false };
+        let rtas = Binding {
+            kind: 4,
+            space: ROOT_CBV_SPACE,
+            lower: u32::from(SLOT_STRIDES),
+            upper: u32::from(SLOT_STRIDES),
+            structure: true,
+        };
+        assert!(!auto_declare_strides(&mut host, &[other, rtas]));
+        assert!(!declared(&host, &other, 99));
+        assert!(!declared(&host, &rtas, u32::from(SLOT_STRIDES)));
     }
 }
