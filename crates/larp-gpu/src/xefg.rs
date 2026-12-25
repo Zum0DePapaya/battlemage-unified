@@ -1476,6 +1476,11 @@ pub fn simulation_end(frame: Option<FrameToken>) {
     }
 }
 
+/// Whether standalone Intel XeLL low-latency pacing is active (wired in W5G-3).
+pub(crate) fn standalone_active() -> bool {
+    false
+}
+
 pub(crate) fn render_submit_start() {
     if !presents() {
         return;

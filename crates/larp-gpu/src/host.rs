@@ -21464,6 +21464,16 @@ pub(crate) fn swap_buffers() -> u32 {
     ACTIVE_SWAP_BUFFERS.load(Ordering::Acquire)
 }
 
+/// Whether host VSync currently owns `FLIP` cadence for `interval` (wired in W5G-4).
+pub(crate) fn vsync_owns_flip(_interval: std::time::Duration) -> bool {
+    false
+}
+
+/// Whether the present window is currently occluded or minimized (wired in W5G-4).
+pub(crate) fn present_occluded_or_iconic() -> bool {
+    false
+}
+
 /// Whether the swap chain was made to present without waiting for the
 /// screen's refresh and with tearing allowed (the system says it can:
 /// `DXGI_FEATURE_PRESENT_ALLOW_TEARING`). A present that names it goes to the
