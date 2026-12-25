@@ -101,6 +101,9 @@ pub(crate) struct Lowered {
     /// For tests: whether the lowered IR carries the guarded `wave_base` prologue.
     #[cfg(test)]
     pub(super) wave_base_guarded: bool,
+    /// For tests: IR blocks recorded in `Lower::meets` during lowering.
+    #[cfg(test)]
+    pub(super) meets: Vec<usize>,
     /// Bit n: immediate sampler n is used for comparisons.
     pub cmp_samplers: u64,
     pub root_cbvs: Vec<u8>,
@@ -6171,6 +6174,8 @@ impl<'a> Lower<'a> {
             user_rows,
             #[cfg(test)]
             wave_base_guarded,
+            #[cfg(test)]
+            meets: std::mem::take(&mut self.meets),
             wave_size,
             cmp_samplers,
             root_cbvs,
@@ -8139,7 +8144,7 @@ impl<'a> Lower<'a> {
         self.s.m.store(init_blk, ptr, zero);
         self.s.m.terminate(init_blk, Term::Br(sync_blk));
 
-        self.meets.push(0);
+        // Pre-entry prologue barrier runs unconditionally before `self.s.entry` (never inside a guest IR block or `spanned()` load), so it must not be recorded in `self.meets`.
         let mode = self.s.m.i32(MEETING_MODE);
         self.s.op(sync_blk, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
         let first = self.s.op(sync_blk, "waveIsFirstLane", Attr::NoUnwind, i1t, 110, &[]);
@@ -23139,6 +23144,93 @@ mod w3a_lower_tests {
         assert!(dxil_has_op(&lowered.dxil, b"dx.op.barrier"));
         assert!(dxil_has_op(&lowered.dxil, b"dx.op.waveIsFirstLane"));
         assert!(dxil_has_op(&lowered.dxil, b"dx.op.waveReadLaneFirst.i32"));
+    }
+
+    #[test]
+    fn wave_base_prologue_does_not_record_block_zero_in_meets() {
+        use crate::native::ComputeIo;
+
+        let lower_case = |with_s_barrier: bool| {
+            let prev_w32 = TEST_HOST_WAVE32.replace(Some(true));
+            let mut words = vec![
+                0xBE80_0380u32 | (5 << 16),
+                (0x3Du32 << 26) | (0x02 << 18) | (8 << 6) | (4 >> 1),
+                125u32 << 25,
+                0xD765_0000u32,
+                193 | (128 << 9), // v_mbcnt_lo_u32_b32 v0, -1, 0 -> triggers wave_base()
+            ];
+            if with_s_barrier {
+                words.push(0xBF8A_0000); // s_barrier in IR block 0 (positive control)
+            }
+            words.extend_from_slice(&[
+                (0x38u32 << 26) | (0x1Cu32 << 18),
+                (128u32 << 24) | ((8u32 >> 2) << 16),
+                0xBF81_0000u32,
+            ]);
+            let native = NativeProgram {
+                stage: HwStage::Cs,
+                wave64: true,
+                vgprs: 4,
+                layout: vec![RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 0,
+                }],
+                used: vec![UsedResource {
+                    kind: ResourceType::Uav,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 4,
+                    slot: 0,
+                }],
+                io: StageIo::Cs(ComputeIo {
+                    rsrc2: 5 << 1,
+                    threads: [64, 1, 1],
+                }),
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            let p = crate::ir::build_on(&native.code, native.wave64, native.vgprs, true).expect("ir");
+            let st = crate::structure::structure(&p).expect("st");
+            let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st)).expect("res");
+            let io = crate::io::raise(&p, &native).expect("io");
+            let lowered = lower(&Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            })
+            .expect("lower");
+            TEST_HOST_WAVE32.set(prev_w32);
+            lowered
+        };
+
+        let prologue_only = lower_case(false);
+        assert!(prologue_only.wave_base_guarded);
+        assert!(
+            !prologue_only.meets.contains(&0),
+            "pre-entry wave_base prologue must not record IR block 0 in meets: {:?}",
+            prologue_only.meets
+        );
+        assert!(prologue_only.meets.is_empty());
+
+        let with_barrier = lower_case(true);
+        assert!(with_barrier.wave_base_guarded);
+        assert!(
+            with_barrier.meets.contains(&0),
+            "explicit s_barrier in block 0 must still record block 0 in meets: {:?}",
+            with_barrier.meets
+        );
     }
 
     #[test]
