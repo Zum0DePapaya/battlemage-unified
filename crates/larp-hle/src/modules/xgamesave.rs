@@ -419,8 +419,9 @@ fn ensure_legacy_dir_accessible(old: &Path) -> Result<(), HRESULT> {
 
 /// Moves a container of the old layout (blob files named by encoded name,
 /// a `.display` file) into a committed version, then removes it.
-/// Refuses replacement and refuses deleting `old` while any blob is locked
-/// or inaccessible ([`OUT_OF_REACH`]).
+/// Pre-commit (`!done`) fails closed ([`OUT_OF_REACH`]) and keeps `old` intact
+/// if any blob cannot be read. Once committed, legacy cleanup is best-effort
+/// so an AV delete-lock or post-commit share lock never hides the saved container.
 fn migrate_checked(root: &Path, name: &str, old: &Path) -> Result<Option<PathBuf>, HRESULT> {
     let dir = container_dir(root, name);
     let done = current_named(&dir, name)
@@ -464,13 +465,29 @@ fn migrate_checked(root: &Path, name: &str, old: &Path) -> Result<Option<PathBuf
             .map(|(n, d)| (n.as_str(), Source::Data(d)))
             .collect();
         commit(&dir, 1, name, &display, &sources).map_err(|e| classify_io_hr(&e))?;
-    } else {
-        // Even after commit recovery, refuse deleting the legacy directory while
-        // any blob remains locked or inaccessible.
-        ensure_legacy_dir_accessible(old)?;
     }
-    std::fs::remove_dir_all(old).map_err(|e| classify_io_hr(&e))?;
-    tracing::debug!(container = name, "game save: moved to the versioned layout");
+    // Post-commit cleanup is best-effort: the versioned container is already
+    // committed, so an AV delete-lock (`FILE_SHARE_READ`) or post-commit share
+    // lock must never hide it. Leave `old` intact for retry on a future open.
+    if let Err(hr) = ensure_legacy_dir_accessible(old) {
+        tracing::warn!(
+            container = name,
+            dir = %old.display(),
+            hresult = format_args!("0x{hr:08X}"),
+            "game save: legacy directory locked after commit; deferring cleanup"
+        );
+    } else if let Err(e) = std::fs::remove_dir_all(old) {
+        let hr = classify_io_hr(&e);
+        tracing::warn!(
+            container = name,
+            dir = %old.display(),
+            hresult = format_args!("0x{hr:08X}"),
+            %e,
+            "game save: failed to remove legacy directory after commit; deferring cleanup"
+        );
+    } else {
+        tracing::debug!(container = name, "game save: moved to the versioned layout");
+    }
     Ok(Some(dir))
 }
 
@@ -479,13 +496,25 @@ fn migrate(root: &Path, name: &str, old: &Path) -> Option<PathBuf> {
     migrate_checked(root, name, old).ok().flatten()
 }
 
+fn used_bytes_checked(root: &Path) -> Result<u64, HRESULT> {
+    let mut total = 0u64;
+    for (name, dir) in containers_checked(root)? {
+        let Some(v) = (match current_named(&dir, &name) {
+            Ok(v) => v,
+            Err(e) if is_out_of_reach_io(&e) => return Err(OUT_OF_REACH),
+            Err(_) => continue,
+        }) else {
+            continue;
+        };
+        let sizes = v.sizes_checked()?;
+        total = total.saturating_add(sizes.iter().map(|(_, size)| *size).sum::<u64>());
+    }
+    Ok(total)
+}
+
+#[cfg(test)]
 fn used_bytes(root: &Path) -> u64 {
-    containers_checked(root)
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|(name, dir)| current_named(dir, name).ok().flatten())
-        .map(|v| v.sizes().iter().map(|(_, size)| size).sum::<u64>())
-        .sum()
+    used_bytes_checked(root).unwrap_or_default()
 }
 
 struct Provider {
@@ -540,9 +569,10 @@ impl Provider {
         Ok(Provider { root })
     }
 
-    fn remaining(&self) -> u64 {
+    fn remaining(&self) -> Result<u64, HRESULT> {
         let _saves = saves_lock();
-        remaining(used_bytes(&self.root), disk_free(&self.root))
+        let used = used_bytes_checked(&self.root).map_err(public_hr)?;
+        Ok(remaining(used, disk_free(&self.root)))
     }
 
     fn container(&self, name: &str) -> Container {
@@ -600,10 +630,13 @@ fn io_error(op: &str, name: &str, dir: &Path, e: &std::io::Error) -> HRESULT {
 impl Update {
     /// Applies the update as one new version of the container.
     fn submit(&self) -> HRESULT {
-        self.submit_with_space(|root| (used_bytes(root), disk_free(root)))
+        self.submit_with_space(|root| Ok((used_bytes_checked(root)?, disk_free(root))))
     }
 
-    fn submit_with_space(&self, space: impl FnOnce(&Path) -> (u64, Option<u64>)) -> HRESULT {
+    fn submit_with_space(
+        &self,
+        space: impl FnOnce(&Path) -> Result<(u64, Option<u64>), HRESULT>,
+    ) -> HRESULT {
         let _saves = saves_lock();
         let current = match current(&self.dir) {
             Ok(v) => v,
@@ -645,7 +678,17 @@ impl Update {
             changed.map(|(_, size)| size).sum()
         });
         let root = self.dir.parent().unwrap_or(&self.dir);
-        let (used, free) = space(root);
+        let (used, free) = match space(root) {
+            Ok(space) => space,
+            Err(hr) => {
+                return save_status(
+                    "submit",
+                    &self.name,
+                    public_hr(hr),
+                    format_args!("unable to measure save usage under {}", root.display()),
+                );
+            }
+        };
         if let Some(hr) = no_room(written as u64, replaced, used, free) {
             let reason = if hr == QUOTA_EXCEEDED { "provider quota exceeded" } else { "insufficient disk space" };
             return save_status(
@@ -923,7 +966,9 @@ fn sharing_violation_propagates_through_migration_and_enumeration() {
         assert_eq!(hr, NO_ACCESS, "public enumeration must map OUT_OF_REACH to NO_ACCESS");
     }
 
-    // 2. Post-commit recovery ALSO refuses deleting legacy dir while a blob is locked.
+    // 2. Post-commit recovery leaves the legacy directory on disk while locked or
+    //    delete-denied, but STILL returns Ok(Some(dir)) so committed saves stay visible.
+    const FILE_SHARE_READ: u32 = 1;
     let dir = container_dir(&root, "slot");
     commit(&dir, 1, "slot", "", &[("a", Source::Data(b"first")), ("b", Source::Data(b"second"))]).unwrap();
     {
@@ -932,13 +977,71 @@ fn sharing_violation_propagates_through_migration_and_enumeration() {
             .share_mode(0)
             .open(&locked_blob)
             .unwrap();
-        assert_eq!(migrate_checked(&root, "slot", &old), Err(OUT_OF_REACH));
-        assert!(old.is_dir(), "post-commit recovery must not delete legacy directory with locked blob");
+        assert_eq!(migrate_checked(&root, "slot", &old), Ok(Some(dir.clone())));
+        assert!(old.is_dir(), "post-commit recovery must leave legacy directory intact while share_mode(0) locked");
+        assert_eq!(containers_checked(&root), Ok(vec![("slot".to_owned(), dir.clone())]));
+    }
+    {
+        let _held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&locked_blob)
+            .unwrap();
+        assert_eq!(migrate_checked(&root, "slot", &old), Ok(Some(dir.clone())));
+        assert!(old.is_dir(), "post-commit recovery must leave legacy directory on disk while AV delete-locked");
+        assert_eq!(containers_checked(&root), Ok(vec![("slot".to_owned(), dir.clone())]));
     }
 
     // 3. Once unlocked, recovery completes and removes the legacy directory.
     assert_eq!(migrate_checked(&root, "slot", &old), Ok(Some(dir)));
     assert!(!old.exists());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn locked_precommit_container_fails_closed_for_quota_and_submit() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("larp-quota-oor-{}-{unique}", std::process::id()));
+    let good_dir = container_dir(&root, "good");
+    commit(&good_dir, 1, "good", "", &[("blob", Source::Data(b"existing save data"))]).unwrap();
+    assert_eq!(used_bytes_checked(&root), Ok(18));
+
+    let old = root.join(file_name("locked"));
+    std::fs::create_dir_all(&old).unwrap();
+    let locked_blob = old.join(file_name("b"));
+    std::fs::write(&locked_blob, b"pending").unwrap();
+
+    let provider = Provider { root: root.clone() };
+    let new_dir = container_dir(&root, "new_slot");
+    let update = Update {
+        name: "new_slot".into(),
+        dir: new_dir.clone(),
+        display: None,
+        changes: vec![("save".into(), Some(b"payload".to_vec()))],
+    };
+
+    {
+        let _held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&locked_blob)
+            .unwrap();
+        assert_eq!(used_bytes_checked(&root), Err(OUT_OF_REACH));
+        assert_eq!(provider.remaining(), Err(NO_ACCESS));
+        assert_eq!(update.submit(), NO_ACCESS);
+        assert!(!new_dir.exists(), "submit must fail closed before writing when usage cannot be measured");
+    }
+
+    assert_eq!(used_bytes_checked(&root), Ok(18 + 7));
+    assert!(provider.remaining().is_ok());
+    assert_eq!(update.submit(), S_OK);
+    assert!(new_dir.exists());
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -1140,7 +1243,7 @@ extern "system" fn quota_async(
 ) -> HRESULT {
     let result = get(provider)
         .ok_or(E_INVALIDARG)
-        .map(|p| xasync::bytes(p.remaining() as i64));
+        .and_then(|p| p.remaining().map(|bytes| xasync::bytes(bytes as i64)));
     xasync::finished_with(block, (&raw const QUOTA_CALL).cast(), result)
 }
 extern "system" fn quota_result(_: This, block: *mut AsyncBlock, out: *mut i64) -> HRESULT {
@@ -1528,14 +1631,14 @@ mod crash_tests {
             display: None,
             changes: vec![("a".into(), Some(b"save".to_vec()))],
         };
-        assert_eq!(update.submit_with_space(|root| (used_bytes(root), None)), S_OK);
+        assert_eq!(update.submit_with_space(|root| Ok((used_bytes_checked(root)?, None))), S_OK);
         assert_eq!(remaining(used_bytes(&root), None), QUOTA - 4);
         assert_eq!(remaining(used_bytes(&root), Some(3)), 3);
         update.changes = vec![("b".into(), Some(b"more".to_vec()))];
-        assert_eq!(update.submit_with_space(|_| (QUOTA - 3, None)), QUOTA_EXCEEDED);
-        assert_eq!(update.submit_with_space(|_| (4, Some(3))), OUT_OF_LOCAL_STORAGE);
+        assert_eq!(update.submit_with_space(|_| Ok((QUOTA - 3, None))), QUOTA_EXCEEDED);
+        assert_eq!(update.submit_with_space(|_| Ok((4, Some(3)))), OUT_OF_LOCAL_STORAGE);
         update.changes = vec![("b".into(), Some(vec![0; MAX_UPDATE + 1]))];
-        assert_eq!(update.submit_with_space(|_| (4, None)), UPDATE_TOO_BIG);
+        assert_eq!(update.submit_with_space(|_| Ok((4, None))), UPDATE_TOO_BIG);
         assert_eq!(state(&root).unwrap().1, vec![("a".into(), "save".into())]);
         std::fs::remove_dir_all(root).unwrap();
     }

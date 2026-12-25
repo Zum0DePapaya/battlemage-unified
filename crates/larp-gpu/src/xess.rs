@@ -1817,6 +1817,49 @@ fn recover_output_copy(
     res
 }
 
+/// Locks `runtime.state` if the runtime is still valid. If a prior failed
+/// `xessD3D12Execute` invalidated it, drops the lock, evicts `ctx.runtime`
+/// when it still points to this exact `Arc<Runtime>`, increments `SKIPPED`,
+/// and returns `None` so `dispatch` falls through to barrier rollback.
+fn try_lock_valid_runtime<'a>(
+    ctx: &Context,
+    runtime: &'a Arc<Runtime>,
+) -> Option<std::sync::MutexGuard<'a, RuntimeState>> {
+    let xess_state = runtime.state.lock().unwrap_or_else(|e| e.into_inner());
+    if xess_state.invalidated {
+        drop(xess_state);
+        let mut slot = ctx.runtime.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, runtime)) {
+            let _ = slot.take();
+        }
+        SKIPPED.fetch_add(1, Relaxed);
+        None
+    } else {
+        Some(xess_state)
+    }
+}
+
+/// Runs the `exec_result == None` exit path of `dispatch`: executes the copy
+/// fallback when the recovery breaker is tripped and all required inputs exist,
+/// then rolls back every barrier recorded in `moved`.
+fn finish_unexecuted_dispatch(
+    ctx: &Context,
+    missing_empty: bool,
+    moved: &[(usize, u32, u32)],
+    mut copy_fallback: impl FnMut() -> bool,
+    mut transition: impl FnMut(usize, u32, u32),
+) -> u32 {
+    let mut code = ffx::ERROR;
+    let tripped = ctx.recovery.lock().unwrap_or_else(|e| e.into_inner()).is_tripped();
+    if tripped && missing_empty && copy_fallback() {
+        code = ffx::OK;
+    }
+    for &(i, from, to) in moved {
+        transition(i, to, from);
+    }
+    code
+}
+
 /// `ffxDispatch` on a XeSS context: records `xessD3D12Execute` into the title's
 /// host command list, runs optional [`crate::sharpen`], and notifies frame
 /// generation ([`crate::dlssfg::dispatched`]).
@@ -1936,129 +1979,125 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 let sx = if title.vectors_scale[0] == 0.0 { 1.0 } else { title.vectors_scale[0] } * mv_mul[0];
                 let sy = if title.vectors_scale[1] == 0.0 { 1.0 } else { title.vectors_scale[1] } * mv_mul[1];
                 let exp_mul = exposure_multiplier_for(runtime.flags, title.pre_exposure, pre_exposure_override());
-                let mut xess_state = runtime.state.lock().unwrap_or_else(|e| e.into_inner());
-                if xess_state.invalidated {
-                    drop(xess_state);
-                    let mut slot = ctx.runtime.lock().unwrap_or_else(|e| e.into_inner());
-                    if slot.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &runtime)) {
-                        let _ = slot.take();
-                    }
-                    SKIPPED.fetch_add(1, Relaxed);
-                    return;
-                }
-                let mut next_had_nonzero_jitter = xess_state.had_nonzero_jitter;
-                let rule_reset = xess_state
-                    .history_rules
-                    .check(title.jitter, title.reset != 0)
-                    .is_some();
-                let reset_history = compute_reset_history(
-                    title.reset != 0 || rule_reset,
-                    title.jitter,
-                    &mut next_had_nonzero_jitter,
-                );
-                let sanitized = host[COLOR].and_then(|color_tex| {
-                    record_sanitize(list, &mut xess_state.sanitizer, color_tex, render, title.pre_exposure)
-                });
-                // SAFETY: `host[COLOR]` is a live D3D12 texture resource when present.
-                let input_format = host[COLOR].map_or(0, |tex| unsafe { tex.GetDesc().Format.0 });
-                if xess_state.contract_tracker.should_log(InputContract::new(
-                    ctx_flags,
-                    has_exposure,
-                    input_format,
-                    flags,
-                    title.pre_exposure,
-                    exp_mul,
-                    sanitized.is_some(),
-                )) {
-                    tracing::info!(
-                        "XeSS: input contract ctx_flags={:#x} hdr={} ffx_auto_exp={} has_exposure={} input_format={} xess_flags={:#x} pre_exposure={:.6} exposure_mult={:.6} sanitize={}",
+                let executed = if let Some(mut xess_state) = try_lock_valid_runtime(ctx, &runtime) {
+                    let mut next_had_nonzero_jitter = xess_state.had_nonzero_jitter;
+                    let rule_reset = xess_state
+                        .history_rules
+                        .check(title.jitter, title.reset != 0)
+                        .is_some();
+                    let reset_history = compute_reset_history(
+                        title.reset != 0 || rule_reset,
+                        title.jitter,
+                        &mut next_had_nonzero_jitter,
+                    );
+                    let sanitized = host[COLOR].and_then(|color_tex| {
+                        record_sanitize(list, &mut xess_state.sanitizer, color_tex, render, title.pre_exposure)
+                    });
+                    // SAFETY: `host[COLOR]` is a live D3D12 texture resource when present.
+                    let input_format = host[COLOR].map_or(0, |tex| unsafe { tex.GetDesc().Format.0 });
+                    if xess_state.contract_tracker.should_log(InputContract::new(
                         ctx_flags,
-                        ctx_flags & FFX_HDR != 0,
-                        ctx_flags & FFX_AUTO_EXPOSURE != 0,
                         has_exposure,
                         input_format,
                         flags,
                         title.pre_exposure,
                         exp_mul,
                         sanitized.is_some(),
-                    );
-                }
-                let color_raw = sanitized.as_ref().map_or_else(|| raw(COLOR), ID3D12Resource::as_raw);
-                let params = ExecuteParams {
-                    color: color_raw,
-                    velocity: raw(MOTION),
-                    depth: raw(DEPTH),
-                    exposure_scale: if runtime.flags & FLAG_EXPOSURE_SCALE_TEXTURE != 0 { raw(EXPOSURE) } else { null_mut() },
-                    responsive_mask: responsive_mask.map_or(null_mut(), ID3D12Resource::as_raw),
-                    output: out_raw,
-                    jitter_x: title.jitter[0],
-                    jitter_y: title.jitter[1],
-                    exposure_scale_value: 1.0,
-                    reset_history: u32::from(reset_history),
-                    input_width: render.x,
-                    input_height: render.y,
-                    input_color_base: Size2::default(),
-                    input_motion_vector_base: Size2::default(),
-                    input_depth_base: Size2::default(),
-                    input_responsive_mask_base: Size2::default(),
-                    reserved0: Size2::default(),
-                    output_color_base: Size2::default(),
-                    descriptor_heap: null_mut(),
-                    descriptor_heap_offset: 0,
-                };
-                crate::cardzones::own(list, CARD_UPSCALING);
-                let cmd_raw = list.list().as_raw();
-                let ctx_addr = xess_state.context as usize;
-                let cmd_addr = cmd_raw as usize;
-                let params_addr = (&params as *const ExecuteParams) as usize;
-                let update_vel = if xess_state.velocity_scale != Some([sx, sy]) { Some([sx, sy]) } else { None };
-                let update_exp = if api.set_exposure_multiplier.is_some()
-                    && xess_state.exposure_multiplier != Some(exp_mul)
-                {
-                    Some(exp_mul)
+                    )) {
+                        tracing::info!(
+                            "XeSS: input contract ctx_flags={:#x} hdr={} ffx_auto_exp={} has_exposure={} input_format={} xess_flags={:#x} pre_exposure={:.6} exposure_mult={:.6} sanitize={}",
+                            ctx_flags,
+                            ctx_flags & FFX_HDR != 0,
+                            ctx_flags & FFX_AUTO_EXPOSURE != 0,
+                            has_exposure,
+                            input_format,
+                            flags,
+                            title.pre_exposure,
+                            exp_mul,
+                            sanitized.is_some(),
+                        );
+                    }
+                    let color_raw = sanitized.as_ref().map_or_else(|| raw(COLOR), ID3D12Resource::as_raw);
+                    let params = ExecuteParams {
+                        color: color_raw,
+                        velocity: raw(MOTION),
+                        depth: raw(DEPTH),
+                        exposure_scale: if runtime.flags & FLAG_EXPOSURE_SCALE_TEXTURE != 0 { raw(EXPOSURE) } else { null_mut() },
+                        responsive_mask: responsive_mask.map_or(null_mut(), ID3D12Resource::as_raw),
+                        output: out_raw,
+                        jitter_x: title.jitter[0],
+                        jitter_y: title.jitter[1],
+                        exposure_scale_value: 1.0,
+                        reset_history: u32::from(reset_history),
+                        input_width: render.x,
+                        input_height: render.y,
+                        input_color_base: Size2::default(),
+                        input_motion_vector_base: Size2::default(),
+                        input_depth_base: Size2::default(),
+                        input_responsive_mask_base: Size2::default(),
+                        reserved0: Size2::default(),
+                        output_color_base: Size2::default(),
+                        descriptor_heap: null_mut(),
+                        descriptor_heap_offset: 0,
+                    };
+                    crate::cardzones::own(list, CARD_UPSCALING);
+                    let cmd_raw = list.list().as_raw();
+                    let ctx_addr = xess_state.context as usize;
+                    let cmd_addr = cmd_raw as usize;
+                    let params_addr = (&params as *const ExecuteParams) as usize;
+                    let update_vel = if xess_state.velocity_scale != Some([sx, sy]) { Some([sx, sy]) } else { None };
+                    let update_exp = if api.set_exposure_multiplier.is_some()
+                        && xess_state.exposure_multiplier != Some(exp_mul)
+                    {
+                        Some(exp_mul)
+                    } else {
+                        None
+                    };
+                    // Execute strictly on the owning XeSS SDK thread; wait synchronously so
+                    // `cmd_raw` and `params` remain valid for the entire call.
+                    let r = match sdk_worker() {
+                        Ok(worker) => worker
+                            .call(move || {
+                                // SAFETY: initialized XeSS context, open host list, live resources in required states;
+                                // caller holds `runtime.state` mutex and waits synchronously.
+                                unsafe {
+                                    let ctx_ptr = ctx_addr as XessContext;
+                                    if let Some([vx, vy]) = update_vel {
+                                        let _ = (api.set_velocity_scale)(ctx_ptr, vx, vy);
+                                    }
+                                    if let (Some(set_exp), Some(em)) = (api.set_exposure_multiplier, update_exp) {
+                                        let _ = set_exp(ctx_ptr, em);
+                                    }
+                                    (api.execute)(ctx_ptr, cmd_addr as *mut c_void, params_addr as *const ExecuteParams)
+                                }
+                            })
+                            .unwrap_or(-1000),
+                        Err(_) => -1000,
+                    };
+                    if update_vel.is_some() {
+                        xess_state.velocity_scale = Some([sx, sy]);
+                    }
+                    if update_exp.is_some() {
+                        xess_state.exposure_multiplier = Some(exp_mul);
+                    }
+                    if let Some(ref tex) = sanitized {
+                        restore_sanitize_uav(list, tex);
+                    }
+                    if r == SUCCESS {
+                        xess_state.had_nonzero_jitter = next_had_nonzero_jitter;
+                    } else {
+                        // Invalidate the failed runtime UNDER the execution mutex before releasing lock
+                        // so no concurrent caller can reuse this broken handle.
+                        xess_state.invalidated = true;
+                    }
+                    Some(r)
                 } else {
                     None
                 };
-                // Execute strictly on the owning XeSS SDK thread; wait synchronously so
-                // `cmd_raw` and `params` remain valid for the entire call.
-                let r = match sdk_worker() {
-                    Ok(worker) => worker
-                        .call(move || {
-                            // SAFETY: initialized XeSS context, open host list, live resources in required states;
-                            // caller holds `runtime.state` mutex and waits synchronously.
-                            unsafe {
-                                let ctx_ptr = ctx_addr as XessContext;
-                                if let Some([vx, vy]) = update_vel {
-                                    let _ = (api.set_velocity_scale)(ctx_ptr, vx, vy);
-                                }
-                                if let (Some(set_exp), Some(em)) = (api.set_exposure_multiplier, update_exp) {
-                                    let _ = set_exp(ctx_ptr, em);
-                                }
-                                (api.execute)(ctx_ptr, cmd_addr as *mut c_void, params_addr as *const ExecuteParams)
-                            }
-                        })
-                        .unwrap_or(-1000),
-                    Err(_) => -1000,
-                };
-                if update_vel.is_some() {
-                    xess_state.velocity_scale = Some([sx, sy]);
+                if let Some(r) = executed {
+                    let _ = runtime.quality;
+                    exec_result = Some((r, runtime, out_raw));
                 }
-                if update_exp.is_some() {
-                    xess_state.exposure_multiplier = Some(exp_mul);
-                }
-                if let Some(ref tex) = sanitized {
-                    restore_sanitize_uav(list, tex);
-                }
-                if r == SUCCESS {
-                    xess_state.had_nonzero_jitter = next_had_nonzero_jitter;
-                } else {
-                    // Invalidate the failed runtime UNDER the execution mutex before releasing lock
-                    // so no concurrent caller can reuse this broken handle.
-                    xess_state.invalidated = true;
-                }
-                drop(xess_state);
-                let _ = runtime.quality;
-                exec_result = Some((r, runtime, out_raw));
             }
         } else {
             SKIPPED.fetch_add(1, Relaxed);
@@ -2073,31 +2112,32 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             }
         }
         let Some((result, runtime, out_raw)) = exec_result else {
-            let tripped = ctx.recovery.lock().unwrap_or_else(|e| e.into_inner()).is_tripped();
-            if tripped && missing.is_empty() {
-                let reason = host_device_removed_reason();
-                if reason != S_OK {
-                    crate::host::fail(format_args!(
-                        "XeSS copy fallback skipped on a missing or removed host GPU device ({reason})"
-                    ));
-                }
-                if recover_output_copy(
-                    list,
-                    named[COLOR],
-                    named[OUTPUT],
-                    host[COLOR],
-                    host[OUTPUT],
-                    title.render,
-                    title.upscale,
-                )
-                .is_ok()
-                {
-                    code = ffx::OK;
-                }
-            }
-            for &(i, from, to) in &moved {
-                crate::barriers::title_transition(list, named[i] as usize, u32::MAX, to, from);
-            }
+            code = finish_unexecuted_dispatch(
+                ctx,
+                missing.is_empty(),
+                &moved,
+                || {
+                    let reason = host_device_removed_reason();
+                    if reason != S_OK {
+                        crate::host::fail(format_args!(
+                            "XeSS copy fallback skipped on a missing or removed host GPU device ({reason})"
+                        ));
+                    }
+                    recover_output_copy(
+                        list,
+                        named[COLOR],
+                        named[OUTPUT],
+                        host[COLOR],
+                        host[OUTPUT],
+                        title.render,
+                        title.upscale,
+                    )
+                    .is_ok()
+                },
+                |i, from, to| {
+                    crate::barriers::title_transition(list, named[i] as usize, u32::MAX, from, to);
+                },
+            );
             return;
         };
         state.after_foreign(list);
@@ -2858,5 +2898,90 @@ mod tests {
         fence_queue.lock().unwrap().clear();
         assert_eq!(d1.load(Ordering::SeqCst), 1);
         assert_eq!(d2.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn invalidated_runtime_evicts_matching_slot_and_rolls_back_moved_barriers() {
+        let make_test_runtime = |invalidated: bool| {
+            Arc::new(Runtime {
+                state: Mutex::new(RuntimeState {
+                    context: null_mut(),
+                    velocity_scale: None,
+                    exposure_multiplier: None,
+                    had_nonzero_jitter: false,
+                    invalidated,
+                    history_rules: crate::historyrules::HistoryRules::default(),
+                    sanitizer: None,
+                    contract_tracker: InputContractTracker::default(),
+                }),
+                output: Size2 { x: 1920, y: 1080 },
+                flags: 0,
+                range: (Size2 { x: 1280, y: 720 }, Size2 { x: 1920, y: 1080 }),
+                quality: QUALITY_QUALITY,
+                candidates: Vec::new(),
+                owned: Mutex::new(None),
+            })
+        };
+
+        let r_invalid = make_test_runtime(true);
+        let ctx = Context {
+            runtime: Mutex::new(Some(Arc::clone(&r_invalid))),
+            refused: Mutex::new(None),
+            recovery: Mutex::new(RecoveryBreaker::default()),
+        };
+
+        // 1. Invalidated runtime returns None, clears matching slot, increments SKIPPED.
+        let skipped_before = SKIPPED.load(Relaxed);
+        assert!(try_lock_valid_runtime(&ctx, &r_invalid).is_none());
+        assert!(ctx.runtime.lock().unwrap().is_none());
+        assert_eq!(SKIPPED.load(Relaxed), skipped_before + 1);
+
+        // 2. Fallthrough with untripped breaker skips copy fallback and rolls back every moved barrier.
+        let moved = [(COLOR, 0x10, 0x40), (OUTPUT, 0x20, 0x08)];
+        let mut fallback_ran = false;
+        let mut rolled_back = Vec::new();
+        let code = finish_unexecuted_dispatch(
+            &ctx,
+            true,
+            &moved,
+            || {
+                fallback_ran = true;
+                true
+            },
+            |slot, from, to| rolled_back.push((slot, from, to)),
+        );
+        assert_eq!(code, ffx::ERROR);
+        assert!(!fallback_ran);
+        assert_eq!(rolled_back, vec![(COLOR, 0x40, 0x10), (OUTPUT, 0x08, 0x20)]);
+
+        // 3. Stale invalidated runtime must not clobber a concurrently installed valid runtime.
+        let r_live = make_test_runtime(false);
+        *ctx.runtime.lock().unwrap() = Some(Arc::clone(&r_live));
+        assert!(try_lock_valid_runtime(&ctx, &r_invalid).is_none());
+        assert!(Arc::ptr_eq(ctx.runtime.lock().unwrap().as_ref().unwrap(), &r_live));
+        assert!(try_lock_valid_runtime(&ctx, &r_live).is_some());
+
+        // 4. Tripped recovery breaker runs copy fallback (returning OK) AND still rolls back barriers.
+        {
+            let mut breaker = ctx.recovery.lock().unwrap();
+            for _ in 0..=MAX_CONSECUTIVE_RECOVERIES {
+                let _ = classify_execute_result(-1000, S_OK, &mut breaker);
+            }
+            assert!(breaker.is_tripped());
+        }
+        rolled_back.clear();
+        let code = finish_unexecuted_dispatch(
+            &ctx,
+            true,
+            &moved,
+            || {
+                fallback_ran = true;
+                true
+            },
+            |slot, from, to| rolled_back.push((slot, from, to)),
+        );
+        assert_eq!(code, ffx::OK);
+        assert!(fallback_ran);
+        assert_eq!(rolled_back, vec![(COLOR, 0x40, 0x10), (OUTPUT, 0x08, 0x20)]);
     }
 }
