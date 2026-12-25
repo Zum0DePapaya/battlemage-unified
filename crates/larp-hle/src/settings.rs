@@ -77,6 +77,15 @@ struct DynamicWhenCtx {
     is_intel: bool,
 }
 
+/// The setting key for host DXGI sync interval (`C3`: live toggle, no title reset).
+pub(super) const SYNC_INTERVAL_KEY: &str = "sync_interval";
+
+/// Forwards an explicit `sync_interval` choice to the host presenter (`None` -> `0` VRR default).
+/// Never forwards the title's own `0x664` default when `written` is `None`.
+pub(super) fn apply_host_sync_interval(written: Option<f64>) {
+    larp_gpu::set_sync_interval(written.map_or(0, |v| (v as u32).clamp(1, 4)));
+}
+
 impl Opt {
     /// The number this run writes, if any.
     fn written(&self) -> Option<f64> {
@@ -89,6 +98,7 @@ impl Opt {
     /// Pure dynamic `When` evaluation against an explicit capability snapshot.
     fn when_with(&self, ctx: DynamicWhenCtx) -> When {
         match self.def.when {
+            _ if self.def.key == SYNC_INTERVAL_KEY => When::Now,
             _ if self.def.key == "rt_local_shadows" && ctx.live => {
                 match RT_LOCAL_BOOT.load(Ordering::Relaxed) {
                     1 => When::Start("Requires restart (started with the Low shadow pool)"),
@@ -1022,6 +1032,9 @@ pub fn load(path: PathBuf) {
     }
     for o in &mut opts {
         o.running = o.wanted;
+        if o.def.key == SYNC_INTERVAL_KEY {
+            apply_host_sync_interval(o.written());
+        }
         if o.def.target != Target::Language || o.written().is_some() {
             ours(o.def.target, o.written());
         }
@@ -1422,6 +1435,9 @@ pub unsafe fn applying(block: *mut u8) {
     for o in &mut s.opts {
         if o.def.key == LOD_KEY {
             lod_want(o.written());
+        }
+        if o.def.key == SYNC_INTERVAL_KEY {
+            apply_host_sync_interval(o.written());
         }
         // SAFETY: the caller's block.
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
@@ -2513,6 +2529,18 @@ mod tests {
                 When::Now,
                 "layer-owned {key} must stay When::Now on Intel Arc"
             );
+        }
+
+        // C3: `sync_interval` applies live on the host DXGI presenter with zero title renderer
+        // reset on ALL GPUs (both non-Intel and Intel Arc, live and non-live).
+        let no_live_ctx = super::DynamicWhenCtx { live: false, ..base_ctx };
+        let intel_no_live_ctx = super::DynamicWhenCtx { live: false, is_intel: true, ..base_ctx };
+        for pick in [None, Some("1"), Some("2"), Some("3"), Some("4")] {
+            let opt = make_opt("sync_interval", pick);
+            assert_eq!(opt.when_with(base_ctx), When::Now, "sync_interval={pick:?} must be When::Now on non-Intel");
+            assert_eq!(opt.when_with(intel_ctx), When::Now, "sync_interval={pick:?} must be When::Now on Intel Arc");
+            assert_eq!(opt.when_with(no_live_ctx), When::Now, "sync_interval={pick:?} must be When::Now without live hook");
+            assert_eq!(opt.when_with(intel_no_live_ctx), When::Now, "sync_interval={pick:?} must be When::Now on Intel without live hook");
         }
     }
 

@@ -992,6 +992,11 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
     };
     let opt = &mut s.opts[o];
     let when = match opt.when(s.live) {
+        When::Now if def.key == super::SYNC_INTERVAL_KEY => {
+            opt.running = to;
+            super::apply_host_sync_interval(opt.written());
+            "at once, by the layer".to_owned()
+        }
         w @ (When::Now | When::Reset) if !def.target.in_block() => {
             opt.running = to;
             super::ours(def.target, to.map(|i| def.choices[i].value));

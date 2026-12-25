@@ -145,6 +145,11 @@ static GIVEN: AtomicU8 = AtomicU8::new(NONE);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 const NONE: u8 = u8::MAX;
 
+/// Whether Reflex is currently active and its pre-tick sleep is enabled.
+pub(crate) fn sleep_active() -> bool {
+    ACTIVE.load(Relaxed) && sleep_enabled()
+}
+
 /// Asks for `mode`, from any thread at any time.
 pub fn set(mode: Mode) {
     WANTED.store(mode as u8, Relaxed);

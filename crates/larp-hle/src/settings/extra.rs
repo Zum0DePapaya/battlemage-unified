@@ -627,6 +627,10 @@ pub(super) fn apply_recommended_preset_with(
         let opt = &mut s.opts[index];
         let def = opt.def;
         match opt.when(s.live) {
+            super::When::Now if def.key == super::SYNC_INTERVAL_KEY => {
+                opt.running = pick;
+                super::apply_host_sync_interval(opt.written());
+            }
             super::When::Now | super::When::Reset if !def.target.in_block() => {
                 opt.running = pick;
                 super::ours(def.target, pick.map(|i| def.choices[i].value));
@@ -750,6 +754,10 @@ pub(super) fn apply_quality_preset(s: &mut State, preset_idx: usize) {
         let opt = &mut s.opts[index];
         let def = opt.def;
         match opt.when(s.live) {
+            super::When::Now if def.key == super::SYNC_INTERVAL_KEY => {
+                opt.running = pick;
+                super::apply_host_sync_interval(opt.written());
+            }
             super::When::Now | super::When::Reset if !def.target.in_block() => {
                 opt.running = pick;
                 super::ours(def.target, pick.map(|i| def.choices[i].value));

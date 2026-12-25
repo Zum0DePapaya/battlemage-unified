@@ -1895,6 +1895,10 @@ fn late_pacer_skips_only_superseded_generated_pictures() {
 /// presents the title's frames and [`pacer`] take turns.
 struct Presenting {
     swap_chain: IDXGISwapChain3,
+    /// Cloned waitable handle when presenting on a native Windows `Standard`
+    /// waitable swapchain; cleared in [`before_resize`] so `Presenter` drops
+    /// `swap_chain` before the last `Arc<LatencyHandle>` closes the handle.
+    latency_waitable: Option<Arc<crate::host::LatencyHandle>>,
     /// The size and format of the swap chain's buffers.
     window: ([u32; 2], DXGI_FORMAT),
     fence: ID3D12Fence,
@@ -1957,11 +1961,17 @@ static PRESENTING: Mutex<Option<Presenting>> = Mutex::new(None);
 static WAITING: Condvar = Condvar::new();
 
 impl Presenting {
-    fn new(host: &Host, swap_chain: &IDXGISwapChain3, window: ([u32; 2], DXGI_FORMAT)) -> Option<Presenting> {
+    fn new(
+        host: &Host,
+        swap_chain: &IDXGISwapChain3,
+        latency_waitable: Option<&Arc<crate::host::LatencyHandle>>,
+        window: ([u32; 2], DXGI_FORMAT),
+    ) -> Option<Presenting> {
         // SAFETY: plain object creation.
         let fence = unsafe { host.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
         Some(Presenting {
             swap_chain: swap_chain.clone(),
+            latency_waitable: latency_waitable.cloned(),
             window,
             fence,
             sent: 0,
@@ -2283,6 +2293,13 @@ impl Presenting {
 
     fn present(&self) {
         let _zone = larp_tracy::zone!("frame generation: swap chain Present");
+        if let Some(h) = &self.latency_waitable {
+            // SAFETY: valid waitable handle kept alive by `Arc<LatencyHandle>`;
+            // 0 ms non-blocking drain keeps DXGI's latency semaphore 1:1 with Present.
+            let _ = unsafe {
+                windows::Win32::System::Threading::WaitForSingleObjectEx(h.0, 0, false)
+            };
+        }
         // SAFETY: our swap chain, whose current buffer a list on the queue writes.
         crate::host::presented(unsafe { self.swap_chain.Present(0, crate::host::present_flags()) });
         PRESENTED.fetch_add(1, Relaxed);
@@ -2826,6 +2843,7 @@ fn switch(
     presenting: &mut Option<Presenting>,
     host: &Host,
     swap_chain: &IDXGISwapChain3,
+    latency_waitable: Option<&Arc<crate::host::LatencyHandle>>,
     window: ([u32; 2], DXGI_FORMAT),
     (generator, wanted): (Generator, u32),
 ) -> u32 {
@@ -2862,7 +2880,7 @@ fn switch(
         None => {
             // Of frames before it was on, and maybe of one long before.
             forget_inputs();
-            let Some(made) = Presenting::new(host, swap_chain, window) else {
+            let Some(made) = Presenting::new(host, swap_chain, latency_waitable, window) else {
                 give_up(generator, format_args!("no fence"), || None);
                 return 0;
             };
@@ -2893,6 +2911,7 @@ fn switch(
 pub(crate) fn present(
     host: &Host,
     swap_chain: &IDXGISwapChain3,
+    latency_waitable: Option<&Arc<crate::host::LatencyHandle>>,
     shown: &crate::resource::HostTexture,
     over: &[Over],
     size: [u32; 2],
@@ -2919,7 +2938,7 @@ pub(crate) fn present(
     }
     let mut presenting = held(&PRESENTING);
     let _zone = larp_tracy::zone!("frame generation: present");
-    let each = switch(&mut presenting, host, swap_chain, (window, format), target);
+    let each = switch(&mut presenting, host, swap_chain, latency_waitable, (window, format), target);
     if each == 0 {
         if let Some(proxy) = proxy.as_deref_mut() {
             proxy.disable(swap_chain.as_raw());
@@ -2930,6 +2949,14 @@ pub(crate) fn present(
     let Some(p) = presenting.as_mut() else { return false };
     if p.swap_chain != *swap_chain {
         p.swap_chain = swap_chain.clone();
+    }
+    let same_handle = match (&p.latency_waitable, latency_waitable) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    };
+    if !same_handle {
+        p.latency_waitable = latency_waitable.cloned();
     }
     // (A frame that steps aside below records no list of ours.)
     p.land();
@@ -3509,6 +3536,7 @@ pub(crate) fn before_resize() {
     p.anew = true;
     p.earlier = None;
     p.wait();
+    p.latency_waitable = None;
 }
 
 /// Whether the steps between shown pictures start when the card has made

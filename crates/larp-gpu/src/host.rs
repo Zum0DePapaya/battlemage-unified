@@ -21456,22 +21456,152 @@ pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
 }
 
 const BUFFERS: u32 = 2;
+const STANDARD_BUFFERS: u32 = 3;
 const XEFG_BUFFERS: u32 = 4;
+const WAITABLE_OBJECT_TIMEOUT_MS: u32 = 100;
+const DXGI_STATUS_OCCLUDED: windows::core::HRESULT = windows::core::HRESULT(0x087A_0001);
 static ACTIVE_SWAP_BUFFERS: AtomicU32 = AtomicU32::new(BUFFERS);
+static WAITABLE_SWAPCHAIN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static HOST_SYNC_INTERVAL: AtomicU32 = AtomicU32::new(0);
+static PRESENT_OCCLUDED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static DISPLAY_CHANGED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static MONITOR_REFRESH_HZ_MILLIS: AtomicU32 = AtomicU32::new(0);
+
+/// Owned Win32 waitable object handle from `IDXGISwapChain2::GetFrameLatencyWaitableObject`.
+/// Closed when the last `Arc<LatencyHandle>` drops (strictly after `swap_chain`).
+pub(crate) struct LatencyHandle(pub(crate) HANDLE);
+
+// SAFETY: Win32 kernel waitable handles may be waited on and closed from any thread.
+unsafe impl Send for LatencyHandle {}
+// SAFETY: as above.
+unsafe impl Sync for LatencyHandle {}
+
+impl Drop for LatencyHandle {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: owned kernel handle returned by `GetFrameLatencyWaitableObject`.
+            let _ = unsafe { windows::Win32::Foundation::CloseHandle(self.0) };
+        }
+    }
+}
 
 /// The count used to create the live chain, independent of live FG toggles.
 pub(crate) fn swap_buffers() -> u32 {
     ACTIVE_SWAP_BUFFERS.load(Ordering::Acquire)
 }
 
-/// Whether host VSync currently owns `FLIP` cadence for `interval` (wired in W5G-4).
-pub(crate) fn vsync_owns_flip(_interval: std::time::Duration) -> bool {
-    false
+/// Sets the host DXGI `Present` sync interval (`0` = VRR/default, `1..=4` = VSync).
+pub fn set_sync_interval(interval: u32) {
+    HOST_SYNC_INTERVAL.store(interval.min(4), Ordering::Relaxed);
 }
 
-/// Whether the present window is currently occluded or minimized (wired in W5G-4).
+fn desired_max_latency(sync_interval: u32, fg_active: bool) -> u32 {
+    if sync_interval >= 1 && !fg_active { 1 } else { 2 }
+}
+
+pub(crate) fn resolve_present_args(
+    sync_interval: u32,
+    tearing_capable: bool,
+    fg_active: bool,
+) -> (u32, DXGI_PRESENT) {
+    if fg_active || sync_interval == 0 {
+        (
+            0,
+            if tearing_capable {
+                DXGI_PRESENT_ALLOW_TEARING
+            } else {
+                DXGI_PRESENT(0)
+            },
+        )
+    } else {
+        // DXGI spec: ALLOW_TEARING is illegal with SyncInterval > 0 (DXGI_ERROR_INVALID_CALL).
+        (sync_interval.min(4), DXGI_PRESENT(0))
+    }
+}
+
+fn vsync_owns_flip_for(
+    interval: std::time::Duration,
+    sync: u32,
+    refresh_mhz: u32,
+    fg_active: bool,
+    occluded: bool,
+) -> bool {
+    if sync == 0 || refresh_mhz == 0 || fg_active || occluded {
+        return false;
+    }
+    let vsync_period_ns: u128 =
+        (1_000_000_000_000u128 * u128::from(sync)) / u128::from(refresh_mhz);
+    let interval_ns: u128 = interval.as_nanos().max(1);
+    // VSync effective rate <= 1.02 * cap_rate  <=>  vsync_period_ns * 102 >= interval_ns * 100
+    vsync_period_ns.saturating_mul(102) >= interval_ns.saturating_mul(100)
+}
+
+/// Whether host VSync currently owns `FLIP` cadence for `interval`.
+pub(crate) fn vsync_owns_flip(interval: std::time::Duration) -> bool {
+    let sync = HOST_SYNC_INTERVAL.load(Ordering::Relaxed);
+    let refresh_mhz = MONITOR_REFRESH_HZ_MILLIS.load(Ordering::Relaxed);
+    let fg_active = crate::xefg::presents()
+        || crate::slfg::live()
+        || crate::dlssfg::generated_each() != 0;
+    let occluded = PRESENT_OCCLUDED.load(Ordering::Relaxed);
+    vsync_owns_flip_for(interval, sync, refresh_mhz, fg_active, occluded)
+}
+
+/// Whether the present window is currently occluded or minimized.
 pub(crate) fn present_occluded_or_iconic() -> bool {
-    false
+    if PRESENT_OCCLUDED.load(Ordering::Relaxed) {
+        return true;
+    }
+    let hwnd = PRESENT_WINDOW.load(Ordering::Relaxed);
+    if hwnd == 0 {
+        return false;
+    }
+    // SAFETY: `IsIconic` safely queries whether an HWND is minimized.
+    unsafe { IsIconic(HWND(hwnd as *mut std::ffi::c_void)) }.as_bool()
+}
+
+fn query_monitor_refresh_mhz(hwnd: HWND, last_hmonitor: &mut isize, force: bool) {
+    use windows::Win32::Graphics::Gdi::{
+        DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW,
+        MONITOR_DEFAULTTONEAREST, MONITORINFOEXW, MonitorFromWindow,
+    };
+    // SAFETY: `MonitorFromWindow` accepts any HWND and returns an HMONITOR or null.
+    let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    let hmon_raw = hmon.0 as isize;
+    if hmon_raw == 0 {
+        return;
+    }
+    if !force && hmon_raw == *last_hmonitor {
+        return;
+    }
+    *last_hmonitor = hmon_raw;
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    // SAFETY: `info.monitorInfo.cbSize` is initialized to `size_of::<MONITORINFOEXW>()`.
+    if !unsafe { GetMonitorInfoW(hmon, std::ptr::from_mut(&mut info.monitorInfo)) }.as_bool() {
+        return;
+    }
+    let mut mode = DEVMODEW {
+        dmSize: size_of::<DEVMODEW>() as u16,
+        ..Default::default()
+    };
+    // SAFETY: `info.szDevice` is NUL-terminated by `GetMonitorInfoW`; `mode.dmSize` is set.
+    let ok = unsafe {
+        EnumDisplaySettingsW(
+            PCWSTR::from_raw(info.szDevice.as_ptr()),
+            ENUM_CURRENT_SETTINGS,
+            &mut mode,
+        )
+    }
+    .as_bool();
+    if ok {
+        let hz_mhz = mode.dmDisplayFrequency.saturating_mul(1_000);
+        let stored = if hz_mhz >= 24_000 { hz_mhz } else { 0 };
+        MONITOR_REFRESH_HZ_MILLIS.store(stored, Ordering::Relaxed);
+    }
 }
 
 /// Whether the swap chain was made to present without waiting for the
@@ -21600,10 +21730,20 @@ pub(crate) fn frames_generated() {
     }
 }
 
+fn swap_chain_flags_for(tearing: bool, waitable: bool) -> DXGI_SWAP_CHAIN_FLAG {
+    DXGI_SWAP_CHAIN_FLAG(
+        (if tearing { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 } else { 0 })
+            | (if waitable { DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 } else { 0 }),
+    )
+}
+
 /// The swap chain's flags, at its making and at every resize (which must
 /// name them again).
 fn swap_chain_flags() -> DXGI_SWAP_CHAIN_FLAG {
-    if TEARING.load(Ordering::Relaxed) { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING } else { DXGI_SWAP_CHAIN_FLAG(0) }
+    swap_chain_flags_for(
+        TEARING.load(Ordering::Relaxed),
+        WAITABLE_SWAPCHAIN.load(Ordering::Relaxed),
+    )
 }
 
 /// The flags of a present at interval 0 ([`TEARING`]).
@@ -21667,7 +21807,14 @@ struct Presenter {
     /// Must be declared BEFORE `swap_chain` so `Proxy::drop` drains and
     /// destroys the FidelityFX context before releasing `IDXGISwapChain3`.
     fsr_proxy: Option<crate::fsrfg::Proxy>,
+    /// Must be declared BEFORE `latency_waitable` so `IDXGISwapChain3` drops
+    /// before closing the waitable latency object handle.
     swap_chain: IDXGISwapChain3,
+    latency_waitable: Option<std::sync::Arc<LatencyHandle>>,
+    latency_token_consumed: bool,
+    max_latency: u32,
+    occluded: bool,
+    last_hmonitor: isize,
     width: u32,
     height: u32,
     format: DXGI_FORMAT,
@@ -21686,6 +21833,46 @@ struct Presenter {
 }
 
 impl Presenter {
+    fn sync_max_latency(&mut self, target_latency: u32) {
+        if self.latency_waitable.is_none()
+            || self.max_latency == target_latency
+            || ending::latched()
+        {
+            return;
+        }
+        settle_now(WHY_SYNC);
+        // SAFETY: `self.swap_chain` is waitable and all in-flight GPU work was settled.
+        match unsafe { self.swap_chain.SetMaximumFrameLatency(target_latency) } {
+            Ok(()) => {
+                self.max_latency = target_latency;
+                self.latency_token_consumed = false;
+                tracing::info!(
+                    max_latency = target_latency,
+                    "swap chain: updated maximum frame latency"
+                );
+            }
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    max_latency = target_latency,
+                    "swap chain: SetMaximumFrameLatency failed"
+                );
+            }
+        }
+    }
+
+    fn refresh_monitor_hz_if_needed(&mut self, force: bool) {
+        let changed = DISPLAY_CHANGED.swap(false, Ordering::Acquire);
+        query_monitor_refresh_mhz(self.hwnd, &mut self.last_hmonitor, force || changed);
+    }
+
+    fn note_presented(&mut self) {
+        let second_tick = self.meter.frame(self.hwnd);
+        if second_tick || DISPLAY_CHANGED.load(Ordering::Relaxed) {
+            self.refresh_monitor_hz_if_needed(false);
+        }
+    }
+
     fn xefg_hudless_for(&mut self, size: [u32; 2], format: DXGI_FORMAT) -> Option<ID3D12Resource> {
         if let Some((tex, s, f)) = self.xefg_hudless.take()
             && s == size
@@ -21772,6 +21959,119 @@ fn swap_chain_owner_precedence_matrix_enforces_single_owner() {
         choose_swap_chain_owner(amd, true, 0, false, false, true, Some("1"), sdr),
         SwapChainOwner::Standard
     );
+}
+
+#[cfg(test)]
+#[test]
+fn swap_chain_flags_for_combines_tearing_and_waitable() {
+    assert_eq!(swap_chain_flags_for(false, false), DXGI_SWAP_CHAIN_FLAG(0));
+    assert_eq!(
+        swap_chain_flags_for(true, false),
+        DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING
+    );
+    assert_eq!(
+        swap_chain_flags_for(false, true),
+        DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT
+    );
+    assert_eq!(
+        swap_chain_flags_for(true, true),
+        DXGI_SWAP_CHAIN_FLAG(
+            DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0
+                | DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0
+        )
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn resolve_present_args_never_pairs_allow_tearing_with_sync_interval() {
+    for sync_in in 0..=6 {
+        for tearing in [false, true] {
+            for fg in [false, true] {
+                let (sync_out, flags) = resolve_present_args(sync_in, tearing, fg);
+                if sync_out > 0 {
+                    assert_eq!(
+                        flags,
+                        DXGI_PRESENT(0),
+                        "DXGI forbids ALLOW_TEARING with SyncInterval > 0 (in={sync_in}, tearing={tearing}, fg={fg})"
+                    );
+                }
+                assert!(sync_out <= 4);
+            }
+        }
+    }
+    assert_eq!(resolve_present_args(0, true, false), (0, DXGI_PRESENT_ALLOW_TEARING));
+    assert_eq!(resolve_present_args(0, false, false), (0, DXGI_PRESENT(0)));
+    assert_eq!(resolve_present_args(1, true, false), (1, DXGI_PRESENT(0)));
+    assert_eq!(resolve_present_args(2, true, false), (2, DXGI_PRESENT(0)));
+    assert_eq!(resolve_present_args(6, true, false), (4, DXGI_PRESENT(0)));
+    assert_eq!(resolve_present_args(2, true, true), (0, DXGI_PRESENT_ALLOW_TEARING));
+    assert_eq!(resolve_present_args(2, false, true), (0, DXGI_PRESENT(0)));
+}
+
+#[cfg(test)]
+#[test]
+fn desired_max_latency_tracks_vsync_and_fg() {
+    assert_eq!(desired_max_latency(0, false), 2);
+    assert_eq!(desired_max_latency(0, true), 2);
+    assert_eq!(desired_max_latency(1, false), 1);
+    assert_eq!(desired_max_latency(2, false), 1);
+    assert_eq!(desired_max_latency(1, true), 2);
+    assert_eq!(desired_max_latency(2, true), 2);
+}
+
+#[cfg(test)]
+#[test]
+fn vsync_owns_flip_integer_matrix() {
+    let cap_interval = |fps: u64| std::time::Duration::from_nanos(1_000_000_000 / fps);
+    let c30 = cap_interval(30);
+    let c40 = cap_interval(40);
+    let c60 = cap_interval(60);
+    let c120 = cap_interval(120);
+
+    // 59.94 Hz (59_940 mHz): sync=1 owns 60/120, not 30/40; sync=2 owns 30/40/60/120.
+    assert!(!vsync_owns_flip_for(c30, 1, 59_940, false, false));
+    assert!(!vsync_owns_flip_for(c40, 1, 59_940, false, false));
+    assert!(vsync_owns_flip_for(c60, 1, 59_940, false, false));
+    assert!(vsync_owns_flip_for(c120, 1, 59_940, false, false));
+    assert!(vsync_owns_flip_for(c30, 2, 59_940, false, false));
+    assert!(vsync_owns_flip_for(c40, 2, 59_940, false, false));
+    assert!(vsync_owns_flip_for(c60, 2, 59_940, false, false));
+    assert!(vsync_owns_flip_for(c120, 2, 59_940, false, false));
+
+    // 60 Hz (60_000 mHz): sync=1 owns 60/120, not 30/40; sync=2 owns 30/40/60/120.
+    assert!(!vsync_owns_flip_for(c30, 1, 60_000, false, false));
+    assert!(!vsync_owns_flip_for(c40, 1, 60_000, false, false));
+    assert!(vsync_owns_flip_for(c60, 1, 60_000, false, false));
+    assert!(vsync_owns_flip_for(c120, 1, 60_000, false, false));
+    assert!(vsync_owns_flip_for(c30, 2, 60_000, false, false));
+    assert!(vsync_owns_flip_for(c40, 2, 60_000, false, false));
+    assert!(vsync_owns_flip_for(c60, 2, 60_000, false, false));
+    assert!(vsync_owns_flip_for(c120, 2, 60_000, false, false));
+
+    // 120 Hz (120_000 mHz): sync=1 owns only 120 (not 30/40/60); sync=2 owns 60/120 (not 30/40).
+    assert!(!vsync_owns_flip_for(c30, 1, 120_000, false, false));
+    assert!(!vsync_owns_flip_for(c40, 1, 120_000, false, false));
+    assert!(!vsync_owns_flip_for(c60, 1, 120_000, false, false));
+    assert!(vsync_owns_flip_for(c120, 1, 120_000, false, false));
+    assert!(!vsync_owns_flip_for(c30, 2, 120_000, false, false));
+    assert!(!vsync_owns_flip_for(c40, 2, 120_000, false, false));
+    assert!(vsync_owns_flip_for(c60, 2, 120_000, false, false));
+    assert!(vsync_owns_flip_for(c120, 2, 120_000, false, false));
+
+    // Disabled when sync == 0, refresh == 0, FG active, or occluded.
+    assert!(!vsync_owns_flip_for(c60, 0, 60_000, false, false));
+    assert!(!vsync_owns_flip_for(c60, 1, 0, false, false));
+    assert!(!vsync_owns_flip_for(c60, 1, 60_000, true, false));
+    assert!(!vsync_owns_flip_for(c60, 1, 60_000, false, true));
+}
+
+#[cfg(test)]
+#[test]
+fn alt_enter_marks_display_changed_on_wm_displaychange() {
+    DISPLAY_CHANGED.store(false, Ordering::SeqCst);
+    assert!(!alt_enter(std::ptr::null_mut(), WM_DISPLAYCHANGE, 0, 0));
+    assert!(DISPLAY_CHANGED.swap(false, Ordering::SeqCst));
 }
 
 /// The profiler's plots (`larp_tracy`), at each present: the frame's
@@ -21992,14 +22292,15 @@ impl Meter {
         self.intervals = times;
     }
 
-    /// Counts a presented frame.
-    fn frame(&mut self, hwnd: HWND) {
-        self.frame_at(hwnd, std::time::Instant::now());
+    /// Counts a presented frame; returns `true` when the 1 Hz boundary ticked.
+    fn frame(&mut self, hwnd: HWND) -> bool {
+        self.frame_at(hwnd, std::time::Instant::now())
     }
 
     /// Counts a frame at `now`, also allowing the meter's interval boundaries
     /// to be tested without depending on how long the test machine takes.
-    fn frame_at(&mut self, hwnd: HWND, now: std::time::Instant) {
+    /// Returns `true` when the 1 Hz boundary elapsed.
+    fn frame_at(&mut self, hwnd: HWND, now: std::time::Instant) -> bool {
         if let Some(before) = self.presented.replace(now) {
             self.intervals.push((now - before).as_micros().min(u128::from(u32::MAX)) as u32);
         }
@@ -22014,7 +22315,7 @@ impl Meter {
         crate::cardzones::frame();
         let elapsed = now.saturating_duration_since(self.since);
         if elapsed < std::time::Duration::from_secs(1) {
-            return;
+            return false;
         }
         let drawn = crate::draw::drawn();
         let frames = f64::from(self.frames);
@@ -22359,7 +22660,7 @@ impl Meter {
             buffer.truncate(n.max(0) as usize);
             self.caption = Some(buffer);
         }
-        let Some(caption) = &self.caption else { return };
+        let Some(caption) = &self.caption else { return true };
         let text = format!(" | Battlemage Unified {} {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame", build_name());
         let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
         text.push(0);
@@ -22385,6 +22686,7 @@ impl Meter {
                     }
                 });
         });
+        true
     }
 }
 
@@ -24436,6 +24738,7 @@ impl Host {
             // Not the window shown in any more: until a swap chain is made
             // for another, the helpers that read it find none.
             SHOWN_IN.store(0, Ordering::Release);
+            PRESENT_OCCLUDED.store(false, Ordering::Relaxed);
             *presenter = None;
             crate::xefg::destroy();
         }
@@ -24468,6 +24771,9 @@ impl Host {
                 p.swap_chain
                     .ResizeBuffers(swap_buffers(), width, height, format, swap_chain_flags())
             };
+            p.latency_token_consumed = false;
+            p.occluded = false;
+            PRESENT_OCCLUDED.store(false, Ordering::Relaxed);
             match resized {
                 Ok(()) => {
                     (p.width, p.height, p.format) = (width, height, format);
@@ -24475,6 +24781,7 @@ impl Host {
                         u64::from(width) << 32 | u64::from(height),
                         Ordering::Relaxed,
                     );
+                    p.refresh_monitor_hz_if_needed(true);
                     crate::hdr::apply_swap_chain(&p.swap_chain, format);
                     tracing::info!(
                         width,
@@ -24516,6 +24823,7 @@ impl Host {
             settle_now(WHY_SYNC);
             crate::dlssfg::before_resize();
             crate::xefg::before_resize();
+            PRESENT_OCCLUDED.store(false, Ordering::Relaxed);
             *presenter = None;
             crate::xefg::prepare_reinit(want_flags);
             *presenter = match self.presenter_for_hwnd(Some(old_hwnd), width, height, format) {
@@ -24551,11 +24859,21 @@ impl Host {
             }
         }
         let streamline = !xess_fg && crate::slfg::live();
+        // Dynamic SetMaximumFrameLatency before manual FG starts or on live VSync toggle.
+        let fg_requested = xess_fg
+            || streamline
+            || crate::dlssfg::asked_count() > 0
+            || crate::dlssfg::generated_each() != 0;
+        p.sync_max_latency(desired_max_latency(
+            HOST_SYNC_INTERVAL.load(Ordering::Relaxed),
+            fg_requested,
+        ));
         if !streamline
             && !xess_fg
             && crate::dlssfg::present(
                 self,
                 &p.swap_chain,
+                p.latency_waitable.as_ref(),
                 shown,
                 &laid,
                 [own.0, own.1],
@@ -24565,9 +24883,19 @@ impl Host {
                 p.fsr_proxy.as_mut(),
             )
         {
-            p.meter.frame(p.hwnd);
+            p.latency_token_consumed = false;
+            p.note_presented();
             return Some(false);
         }
+        // Re-check max latency after `dlssfg::present` returns false (e.g. live 2x -> off).
+        let fg_after_dlss = xess_fg
+            || streamline
+            || crate::dlssfg::asked_count() > 0
+            || crate::dlssfg::generated_each() != 0;
+        p.sync_max_latency(desired_max_latency(
+            HOST_SYNC_INTERVAL.load(Ordering::Relaxed),
+            fg_after_dlss,
+        ));
         if let Some(proxy) = p.fsr_proxy.as_mut() {
             proxy.disable(p.swap_chain.as_raw());
         }
@@ -24586,6 +24914,33 @@ impl Host {
         } else {
             None
         };
+        // Case A: direct Standard waitable swapchain with no external latency pacer.
+        // Strictly runs with `self.submitted` NOT held, after `dlssfg::present` returned
+        // false and after any `ResizeBuffers`, before `GetCurrentBackBufferIndex()`.
+        // SAFETY: `IsIconic` safely queries whether an HWND is minimized.
+        let is_iconic = unsafe { IsIconic(p.hwnd) }.as_bool();
+        if let Some(waitable) = p.latency_waitable.as_ref()
+            && !p.latency_token_consumed
+            && !xess_fg
+            && !streamline
+            && crate::dlssfg::generated_each() == 0
+            && !crate::xefg::standalone_active()
+            && !crate::reflex::sleep_active()
+            && !p.occluded
+            && !is_iconic
+            && !ending::latched()
+        {
+            let _zone = larp_tracy::zone!("swap chain: waitable latency wait");
+            // SAFETY: valid waitable handle owned by `Arc<LatencyHandle>` on `p`.
+            let waited = unsafe {
+                windows::Win32::System::Threading::WaitForSingleObjectEx(
+                    waitable.0,
+                    WAITABLE_OBJECT_TIMEOUT_MS,
+                    false,
+                )
+            };
+            p.latency_token_consumed = waited == windows::Win32::Foundation::WAIT_OBJECT_0;
+        }
         // SAFETY: our swap chain, list and a live source texture.
         unsafe {
             let index = p.swap_chain.GetCurrentBackBufferIndex();
@@ -24823,14 +25178,35 @@ impl Host {
                     let _before = larp_tracy::zone!("SL before_present");
                     crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
                 }
-                let flags = present_flags();
+                // Case B (and any direct Standard present where Case A skipped blocking):
+                // 0 ms non-blocking drain keeps DXGI's latency semaphore 1:1 with Present.
+                if let Some(waitable) = p.latency_waitable.as_ref()
+                    && !p.latency_token_consumed
+                    && !ending::latched()
+                {
+                    let _ = windows::Win32::System::Threading::WaitForSingleObjectEx(
+                        waitable.0,
+                        0,
+                        false,
+                    );
+                }
+                let fg_active = xess_fg || streamline || crate::dlssfg::generated_each() != 0;
+                let (sync_interval, flags) = resolve_present_args(
+                    HOST_SYNC_INTERVAL.load(Ordering::Relaxed),
+                    TEARING.load(Ordering::Relaxed),
+                    fg_active,
+                );
                 let (hr, returned, raw_call) = {
                     let _raw = larp_tracy::zone!("swap chain Present");
                     let start = std::time::Instant::now();
-                    let hr = p.swap_chain.Present(0, flags);
+                    let hr = p.swap_chain.Present(sync_interval, flags);
                     let returned = std::time::Instant::now();
                     (hr, returned, returned.duration_since(start))
                 };
+                p.latency_token_consumed = false;
+                let occ = hr == DXGI_STATUS_OCCLUDED || is_iconic;
+                p.occluded = occ;
+                PRESENT_OCCLUDED.store(occ, Ordering::Relaxed);
                 {
                     let _result = larp_tracy::zone!("Present result");
                     presented(hr);
@@ -24875,7 +25251,7 @@ impl Host {
                     present_ahead(flown, air, raw_call, returned, pacing_start.elapsed());
                 }
             }
-            p.meter.frame(p.hwnd);
+            p.note_presented();
             #[cfg(feature = "diagnostics")]
             return Some(probe.is_some_and(|b| crate::capture::black(&b)));
             #[cfg(not(feature = "diagnostics"))]
@@ -24962,10 +25338,8 @@ impl Host {
                 u64::from(width) << 32 | u64::from(height),
                 Ordering::Relaxed,
             );
-            TEARING.store(
-                !no_tearing && !oversized && asked.is_ok() && tearing.as_bool(),
-                Ordering::Relaxed,
-            );
+            let tearing_capable = !no_tearing && !oversized && asked.is_ok() && tearing.as_bool();
+            TEARING.store(tearing_capable, Ordering::Relaxed);
             let mut desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
@@ -24977,7 +25351,7 @@ impl Host {
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
                 BufferCount: BUFFERS,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
-                Flags: swap_chain_flags().0 as u32,
+                Flags: swap_chain_flags_for(tearing_capable, false).0 as u32,
                 ..Default::default()
             };
             let graphics_queue = &self.queues[crate::queues::GRAPHICS];
@@ -24985,6 +25359,30 @@ impl Host {
                 factory
                     .CreateSwapChainForHwnd(graphics_queue, hwnd, desc, None, None)?
                     .cast::<IDXGISwapChain3>()
+            };
+            let create_standard = |desc: &mut DXGI_SWAP_CHAIN_DESC1| -> windows::core::Result<(IDXGISwapChain3, bool)> {
+                if on_wine() {
+                    desc.BufferCount = BUFFERS;
+                    desc.Flags = swap_chain_flags_for(tearing_capable, false).0 as u32;
+                    return Ok((standard(desc)?, false));
+                }
+                desc.BufferCount = STANDARD_BUFFERS;
+                desc.Flags = swap_chain_flags_for(tearing_capable, true).0 as u32;
+                match standard(desc) {
+                    Ok(chain) => Ok((chain, true)),
+                    Err(e) => {
+                        static WAITABLE_FALLBACK_SAID: std::sync::atomic::AtomicBool =
+                            std::sync::atomic::AtomicBool::new(false);
+                        if !WAITABLE_FALLBACK_SAID.swap(true, Ordering::Relaxed) {
+                            tracing::warn!(
+                                error = %e,
+                                "swap chain: FRAME_LATENCY_WAITABLE_OBJECT creation failed; falling back to non-waitable (said once)"
+                            );
+                        }
+                        desc.Flags = swap_chain_flags_for(tearing_capable, false).0 as u32;
+                        Ok((standard(desc)?, false))
+                    }
+                }
             };
             let owner = if crate::slfg::ready() {
                 desc.BufferCount = crate::slfg::buffers();
@@ -24999,12 +25397,12 @@ impl Host {
             } else {
                 SwapChainOwner::Standard
             };
-            let (swap_chain, fsr_proxy) = match owner {
+            let (swap_chain, fsr_proxy, waitable_created) = match owner {
                 SwapChainOwner::XeFg => match crate::xefg::swap_chain(&factory, &self.device, graphics_queue, hwnd, &desc) {
-                    Some(chain) => (chain, None),
+                    Some(chain) => (chain, None, false),
                     None => {
-                        desc.BufferCount = BUFFERS;
-                        (standard(&desc)?, None)
+                        let (chain, waitable) = create_standard(&mut desc)?;
+                        (chain, None, waitable)
                     }
                 },
                 SwapChainOwner::Streamline => {
@@ -25016,26 +25414,56 @@ impl Host {
                     match proxied {
                         Some(Ok(swap_chain)) => {
                             crate::slfg::swap_chain_made(true, None);
-                            (swap_chain, None)
+                            (swap_chain, None, false)
                         }
                         failed => {
                             if let Some(Err(e)) = failed {
                                 crate::slfg::swap_chain_made(false, Some(&e));
                             }
-                            desc.BufferCount = BUFFERS;
-                            (standard(&desc)?, None)
+                            let (chain, waitable) = create_standard(&mut desc)?;
+                            (chain, None, waitable)
                         }
                     }
                 }
                 SwapChainOwner::FsrProxy => {
                     match crate::fsrfg::Proxy::create(self.is_amd(), &factory, graphics_queue, hwnd, &desc) {
-                        Some((chain, proxy)) => (chain, Some(proxy)),
-                        None => (standard(&desc)?, None),
+                        Some((chain, proxy)) => (chain, Some(proxy), false),
+                        None => {
+                            let (chain, waitable) = create_standard(&mut desc)?;
+                            (chain, None, waitable)
+                        }
                     }
                 }
-                SwapChainOwner::Standard => (standard(&desc)?, None),
+                SwapChainOwner::Standard => {
+                    let (chain, waitable) = create_standard(&mut desc)?;
+                    (chain, None, waitable)
+                }
             };
+            WAITABLE_SWAPCHAIN.store(waitable_created, Ordering::Release);
             ACTIVE_SWAP_BUFFERS.store(desc.BufferCount, Ordering::Release);
+            let fg_active = crate::dlssfg::asked_count() > 0 || crate::dlssfg::generated_each() != 0;
+            let initial_max_latency =
+                desired_max_latency(HOST_SYNC_INTERVAL.load(Ordering::Relaxed), fg_active);
+            let (latency_waitable, max_latency) = if waitable_created {
+                if let Err(e) = swap_chain.SetMaximumFrameLatency(initial_max_latency) {
+                    tracing::warn!(
+                        error = %e,
+                        max_latency = initial_max_latency,
+                        "swap chain: SetMaximumFrameLatency failed at creation"
+                    );
+                }
+                let handle = swap_chain.GetFrameLatencyWaitableObject();
+                if !handle.is_invalid() {
+                    (Some(std::sync::Arc::new(LatencyHandle(handle))), initial_max_latency)
+                } else {
+                    tracing::warn!(
+                        "swap chain: GetFrameLatencyWaitableObject returned null; waitable pacing disabled"
+                    );
+                    (None, initial_max_latency)
+                }
+            } else {
+                (None, 0)
+            };
             crate::hdr::apply_swap_chain(&swap_chain, format);
             // DXGI's own Alt+Enter puts the swap chain into its full-screen
             // state, where a flip-model swap chain presents nothing until
@@ -25080,13 +25508,22 @@ impl Host {
                 width,
                 height,
                 format = format.0,
+                buffers = desc.BufferCount,
                 tearing = TEARING.load(Ordering::Relaxed),
+                waitable = waitable_created,
+                max_latency,
                 "swap chain: presenting to a window"
             );
             self.log_video_memory("right after the swap chain is made");
-            Ok(Presenter {
+            PRESENT_OCCLUDED.store(false, Ordering::Relaxed);
+            let mut presenter = Presenter {
                 fsr_proxy,
                 swap_chain,
+                latency_waitable,
+                latency_token_consumed: false,
+                max_latency,
+                occluded: false,
+                last_hmonitor: 0,
                 width,
                 height,
                 format,
@@ -25095,7 +25532,9 @@ impl Host {
                 xefg_hudless: None,
                 hwnd,
                 meter: Meter::new(),
-            })
+            };
+            presenter.refresh_monitor_hz_if_needed(true);
+            Ok(presenter)
         }
     }
 }
@@ -26359,6 +26798,10 @@ pub fn set_borderless(on: bool) -> bool {
 }
 
 pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> bool {
+    if message == WM_DISPLAYCHANGE {
+        DISPLAY_CHANGED.store(true, Ordering::Release);
+        return false;
+    }
     if message == WM_APP_BORDERLESS {
         if WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
             switch_borderless(HWND(hwnd));
