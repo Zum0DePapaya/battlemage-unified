@@ -719,9 +719,10 @@ export const ipc = {
   startGame: (mode: LaunchMode) =>
     invoke<GameStatusPayload>("start_game", { mode }),
   stopGame: () => invoke<boolean>("stop_game"),
-  startWarm: (shadersOnly?: boolean | null, jobs?: number | null) =>
+  startWarm: (shadersOnly?: boolean | null, jobs?: number | null, drawnOnly?: boolean | null) =>
     invoke<WarmProgressPayload>("start_warm", {
       shadersOnly: shadersOnly ?? null,
+      drawnOnly: drawnOnly ?? null,
       jobs: jobs ?? null,
     }),
   stopWarm: () => invoke<boolean>("stop_warm"),

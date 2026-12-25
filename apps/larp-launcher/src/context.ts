@@ -158,7 +158,7 @@ export interface LauncherContextValue {
 
   startGame: (mode: LaunchMode) => Promise<boolean>;
   stopGame: () => Promise<void>;
-  startWarm: (shadersOnly?: boolean, jobs?: number) => Promise<void>;
+  startWarm: (shadersOnly?: boolean, jobs?: number, drawnOnly?: boolean) => Promise<void>;
   stopWarm: () => Promise<void>;
   dismissWarm: () => void;
   applyBootstrap: (b: BootstrapPayload) => void;

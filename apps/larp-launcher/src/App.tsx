@@ -992,7 +992,7 @@ export default function App() {
   }, [notify]);
 
   const startWarm = useCallback(
-    async (shadersOnly?: boolean, jobs?: number) => {
+    async (shadersOnly?: boolean, jobs?: number, drawnOnly?: boolean) => {
       if (startingRef.current || running || warming) return;
       startingRef.current = true;
       setStarting(true);
@@ -1001,7 +1001,7 @@ export default function App() {
         warmDismissTimer.current = null;
       }
       try {
-        const initial = await ipc.startWarm(shadersOnly ?? null, jobs ?? null);
+        const initial = await ipc.startWarm(shadersOnly ?? null, jobs ?? null, drawnOnly ?? null);
         setWarmProgress(initial);
       } catch (e) {
         notify(uiTRef.current("toast.warmStartFailed", { error: errText(e) }));

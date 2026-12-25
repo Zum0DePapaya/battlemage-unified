@@ -21,6 +21,7 @@ import {
   Square,
   Trash2,
   X,
+  Zap,
 } from "lucide-react";
 import { useLauncher } from "../context";
 import { ipc, type ConfiguredPaths, type PathValidationKind, type PresetId } from "../ipc-contract";
@@ -1102,6 +1103,26 @@ export default function PlayPage() {
                           </button>
                         );
                       })}
+                      <div className="my-1 border-t" style={{ borderColor: "var(--border-subtle)" }} />
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="text-left px-2.5 py-2 rounded-md cursor-pointer hover:bg-[var(--bg-hover)] flex items-start justify-between gap-2"
+                        onClick={() => {
+                          setWarmMenuOpen(false);
+                          void ctx.startWarm(false, resolveWarmJobs(ctx.warmSpeed, ctx.hardware), true);
+                        }}
+                      >
+                        <div className="min-w-0">
+                          <div className="text-[12.5px] font-semibold" style={{ color: "var(--accent-2)" }}>
+                            Fast Warm (Drawn Only)
+                          </div>
+                          <div className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+                            Only pre-compiles pipelines recorded in drawn-pipelines.txt
+                          </div>
+                        </div>
+                        <Zap size={14} className="flex-none mt-0.5" style={{ color: "var(--accent-2)" }} />
+                      </button>
                     </div>
                   )}
                 </div>

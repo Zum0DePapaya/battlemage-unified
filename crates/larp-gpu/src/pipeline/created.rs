@@ -854,9 +854,13 @@ pub(crate) fn quads() -> HashSet<String> {
 
 /// The keys of the graphics pipelines draws of earlier runs asked for.
 pub(crate) fn drawn() -> HashSet<String> {
-    super::blobs::dir()
-        .and_then(|dir| std::fs::read(dir.join(DRAWN_FILE)).ok())
-        .map_or_else(HashSet::new, |bytes| drawn_index(&bytes).0)
+    super::blobs::dir().map_or_else(HashSet::new, |dir| drawn_in(dir))
+}
+
+/// Reads `drawn-pipelines.txt` from an explicit pipelines directory.
+pub(crate) fn drawn_in(dir: &Path) -> HashSet<String> {
+    std::fs::read(dir.join(DRAWN_FILE))
+        .map_or_else(|_| HashSet::new(), |bytes| drawn_index(&bytes).0)
 }
 
 /// make::key_of emits 32 hex digits. Only a short hex suffix is a torn key.

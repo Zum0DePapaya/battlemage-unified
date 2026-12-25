@@ -296,6 +296,9 @@ enum Command {
         /// Only translate shaders into the shader cache; skip PSO blob compilation.
         #[arg(long)]
         shaders_only: bool,
+        /// Only warm pipelines previously recorded in `drawn-pipelines.txt`.
+        #[arg(long)]
+        drawn_only: bool,
     },
     /// Offline read-only shader scanner (Wave32 risk, Xe2 perf cliffs, Alchemist spill)
     /// and deterministic Changed-Hash Manifest Gate.
@@ -484,9 +487,11 @@ fn main() -> Result<()> {
             recommend::run(exe.as_deref(), apply, heap)
         }
         Command::Config => show_config(),
-        Command::Warm { jobs, shaders_only } => {
-            warm::run(jobs.map(std::num::NonZeroUsize::get), shaders_only)
-        }
+        Command::Warm {
+            jobs,
+            shaders_only,
+            drawn_only,
+        } => warm::run(jobs.map(std::num::NonZeroUsize::get), shaders_only, drawn_only),
         Command::Audit {
             shaders_bin,
             profile,
@@ -736,7 +741,8 @@ fn warm_cli_parses_options_and_rejects_zero_jobs() {
         default.command,
         Command::Warm {
             jobs: None,
-            shaders_only: false
+            shaders_only: false,
+            drawn_only: false,
         }
     ));
 
@@ -746,7 +752,8 @@ fn warm_cli_parses_options_and_rejects_zero_jobs() {
         with_jobs.command,
         Command::Warm {
             jobs: Some(n),
-            shaders_only: false
+            shaders_only: false,
+            drawn_only: false,
         } if n.get() == 4
     ));
 
@@ -756,7 +763,19 @@ fn warm_cli_parses_options_and_rejects_zero_jobs() {
         shaders_only.command,
         Command::Warm {
             jobs: None,
-            shaders_only: true
+            shaders_only: true,
+            drawn_only: false,
+        }
+    ));
+
+    let drawn_only = Cli::try_parse_from(["larp", "warm", "--drawn-only"])
+        .expect("--drawn-only should parse");
+    assert!(matches!(
+        drawn_only.command,
+        Command::Warm {
+            jobs: None,
+            shaders_only: false,
+            drawn_only: true,
         }
     ));
 

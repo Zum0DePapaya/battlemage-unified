@@ -205,7 +205,7 @@ fn run_in_dir(
     Ok(summary)
 }
 
-pub fn run(jobs: Option<usize>, shaders_only: bool) -> Result<()> {
+pub fn run(jobs: Option<usize>, shaders_only: bool, drawn_only: bool) -> Result<()> {
     CANCELLED.store(false, Ordering::SeqCst);
     install_ctrl_handler();
     larp_hle::modules::placement::opt_out_ecoqos();
@@ -217,7 +217,11 @@ pub fn run(jobs: Option<usize>, shaders_only: bool) -> Result<()> {
     if !larp_gpu::pipeline::has_catalog(&pipelines_dir) {
         let _ = run_in_dir(
             &pipelines_dir,
-            WarmOptions { jobs, shaders_only },
+            WarmOptions {
+                jobs,
+                shaders_only,
+                drawn_only,
+            },
             &CANCELLED,
             &emit_stdout,
         )?;
@@ -234,7 +238,11 @@ pub fn run(jobs: Option<usize>, shaders_only: bool) -> Result<()> {
 
     let _ = run_in_dir(
         &pipelines_dir,
-        WarmOptions { jobs, shaders_only },
+        WarmOptions {
+            jobs,
+            shaders_only,
+            drawn_only,
+        },
         &CANCELLED,
         &emit_stdout,
     )?;

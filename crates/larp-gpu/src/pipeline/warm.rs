@@ -273,6 +273,41 @@ pub struct WarmOptions {
     pub jobs: Option<usize>,
     /// Skip D3D12 PSO blob compilation and only warm translated shaders.
     pub shaders_only: bool,
+    /// Only warm pipelines recorded in `drawn-pipelines.txt` (falls back to all
+    /// pipelines cleanly when no drawn history exists yet).
+    pub drawn_only: bool,
+}
+
+/// Thresholds for evicting reconstructible DXIL between Stage 1 and Stage 2.
+const STAGE2_EVICT_AVAIL_PHYS_MB: u64 = 4096;
+const STAGE2_EVICT_COMMIT_HEADROOM_MB: u64 = 6144;
+
+/// Whether Stage 2 should evict reconstructible DXIL before compiling PSO blobs.
+/// Zero values mean DXGI/OS memory figures were unavailable (do not falsely evict).
+fn should_evict_dxil_before_stage2(avail_phys_mb: u64, commit_headroom_mb: u64) -> bool {
+    (avail_phys_mb > 0 && avail_phys_mb < STAGE2_EVICT_AVAIL_PHYS_MB)
+        || (commit_headroom_mb > 0 && commit_headroom_mb < STAGE2_EVICT_COMMIT_HEADROOM_MB)
+}
+
+/// Filters `items` to keys present in `drawn_keys`; falls back to all items if
+/// `drawn_keys` is empty or matches nothing so offline warm never silently no-ops.
+fn filter_by_drawn_keys<T>(
+    items: Vec<T>,
+    drawn_keys: &HashSet<String>,
+    key_of: impl Fn(&T) -> &str,
+) -> (Vec<T>, bool) {
+    if drawn_keys.is_empty() {
+        return (items, false);
+    }
+    let matched = items.iter().filter(|item| drawn_keys.contains(key_of(item))).count();
+    if matched == 0 {
+        return (items, false);
+    }
+    let filtered = items
+        .into_iter()
+        .filter(|item| drawn_keys.contains(key_of(item)))
+        .collect();
+    (filtered, true)
 }
 
 /// Which stage of offline warming a progress update describes.
@@ -344,7 +379,7 @@ pub fn warm_offline(
 
     // Read the catalog files first, resolving every pipeline's shaders to their
     // real stages so Stage 1 populates `Shader::translated` in place for Stage 2.
-    let (shaders, mut pipelines, without_shader) = load_catalog(pipelines_dir)
+    let (shaders, mut pipelines, without_shader) = load_catalog(pipelines_dir, options.drawn_only)
         .map_err(|e| format!("reading pipeline catalog in {}: {e}", pipelines_dir.display()))?;
     if without_shader > 0 {
         tracing::warn!(
@@ -375,11 +410,28 @@ pub fn warm_offline(
         shaders = shaders.len(),
         pipelines = pipelines.len(),
         shaders_only = options.shaders_only,
+        drawn_only = options.drawn_only,
         "warm: starting offline warmup"
     );
 
     // Stage 1: Shader translation into `shader_cache`.
     let shader_stats = warm_shaders(&shaders, jobs, cancel, &on_progress);
+    drop(shaders);
+
+    // Memory-gated Stage 1 -> Stage 2 handoff: evict reconstructible DXIL under
+    // low RAM/commit headroom and always return idle allocator arenas before PSO compilation.
+    let (_, avail_phys_mb, commit_headroom_mb) = memory_status_mb();
+    if should_evict_dxil_before_stage2(avail_phys_mb, commit_headroom_mb) {
+        let (slots, bytes) = super::evict_dxil();
+        tracing::info!(
+            avail_phys_mb,
+            commit_headroom_mb,
+            evicted_slots = slots,
+            evicted_mb = bytes >> 20,
+            "warm: memory-gated Stage 1->2 split evicted reconstructible DXIL"
+        );
+    }
+    crate::host::allocator_collect();
 
     // Stage 2: D3D12 PSO blob compilation into PR #376 scoped `pipeline::blobs`.
     let pipeline_stats = if options.shaders_only || cancel.load(Ordering::Relaxed) {
@@ -439,7 +491,10 @@ struct StageStats {
     failed: usize,
 }
 
-fn load_catalog(pipelines_dir: &Path) -> std::io::Result<(Vec<WarmShader>, Vec<Arc<Pending>>, u64)> {
+fn load_catalog(
+    pipelines_dir: &Path,
+    drawn_only: bool,
+) -> std::io::Result<(Vec<WarmShader>, Vec<Arc<Pending>>, u64)> {
     let shader_bytes = super::created::read_or_empty(&pipelines_dir.join(super::created::SHADERS_FILE))?;
     let (mut stored, _) = super::created::ListedShaders::new(&shader_bytes);
 
@@ -478,11 +533,52 @@ fn load_catalog(pipelines_dir: &Path) -> std::io::Result<(Vec<WarmShader>, Vec<A
         }
     });
 
+    let drawn_applied = if drawn_only {
+        let drawn_keys = super::created::drawn_in(pipelines_dir);
+        let total_before = pipelines.len();
+        let (filtered, applied) = filter_by_drawn_keys(pipelines, &drawn_keys, |p| p.key());
+        if applied {
+            tracing::info!(
+                kept = filtered.len(),
+                total = total_before,
+                drawn_keys = drawn_keys.len(),
+                "warm: fast warm (drawn only) filtered pipeline catalog"
+            );
+        } else {
+            tracing::info!(
+                total = total_before,
+                drawn_keys = drawn_keys.len(),
+                "warm: fast warm (drawn only) found no matching drawn-pipelines.txt entries; warming full catalog"
+            );
+        }
+        pipelines = filtered;
+        applied
+    } else {
+        false
+    };
+
+    let used_shaders: Option<HashSet<*const Shader>> = drawn_applied.then(|| {
+        pipelines
+            .iter()
+            .flat_map(|p| p.shaders().iter().map(Arc::as_ptr))
+            .collect()
+    });
+
     let shaders = stored
         .into_warm_entries()
         .into_iter()
         .filter_map(|(resolved, raw)| match (resolved, raw) {
-            (Some(shader), _) => Some(WarmShader::Resolved(shader)),
+            (Some(shader), _) => {
+                if used_shaders
+                    .as_ref()
+                    .is_some_and(|used| !used.contains(&Arc::as_ptr(&shader)))
+                {
+                    None
+                } else {
+                    Some(WarmShader::Resolved(shader))
+                }
+            }
+            (None, Some(_)) if drawn_applied => None,
             (None, Some(bytes)) => Some(WarmShader::Unreferenced(bytes)),
             (None, None) => None,
         })
@@ -1036,5 +1132,23 @@ mod tests {
         );
         assert_eq!(s.newly_quarantined, vec![("key-dup".to_owned(), 130)]);
         assert!(s.should_escape);
+    }
+
+    #[test]
+    fn stage2_memory_gate_and_drawn_only_filter_handle_boundaries() {
+        assert!(!should_evict_dxil_before_stage2(0, 0));
+        assert!(!should_evict_dxil_before_stage2(4096, 6144));
+        assert!(should_evict_dxil_before_stage2(4095, 8192));
+        assert!(should_evict_dxil_before_stage2(8192, 6143));
+
+        let items = vec!["aaa", "bbb", "ccc"];
+        let empty = HashSet::new();
+        assert_eq!(filter_by_drawn_keys(items.clone(), &empty, |s| s), (items.clone(), false));
+
+        let unmatched = HashSet::from(["zzz".to_owned()]);
+        assert_eq!(filter_by_drawn_keys(items.clone(), &unmatched, |s| s), (items.clone(), false));
+
+        let drawn = HashSet::from(["aaa".to_owned(), "ccc".to_owned()]);
+        assert_eq!(filter_by_drawn_keys(items, &drawn, |s| s), (vec!["aaa", "ccc"], true));
     }
 }

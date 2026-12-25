@@ -1086,13 +1086,14 @@ impl GameRunner {
         Ok(true)
     }
 
-    /// Spawns `<larp.exe> warm [--shaders-only] [--jobs N]` inside a Win32 Job Object
+    /// Spawns `<larp.exe> warm [--shaders-only] [--drawn-only] [--jobs N]` inside a Win32 Job Object
     /// (`CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW`) with `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`
     /// and streams progress over `larp://warm-progress` and `larp://log`.
     pub fn start_warm(
         &self,
         app: AppHandle,
         shaders_only: Option<bool>,
+        drawn_only: Option<bool>,
         jobs: Option<u32>,
         state_lock: Arc<Mutex<LauncherState>>,
         settings_io_lock: Arc<Mutex<()>>,
@@ -1127,8 +1128,9 @@ impl GameRunner {
             ))
         });
         let shaders_only_flag = shaders_only.unwrap_or(false);
+        let drawn_only_flag = drawn_only.unwrap_or(false);
         let cache_dir = resolved.cache_dir.as_deref().map(PathBuf::from);
-        let args = build_larp_warm_args(shaders_only_flag, effective_jobs);
+        let args = build_larp_warm_args(shaders_only_flag, drawn_only_flag, effective_jobs);
 
         let mut env_overrides: Vec<(String, OsString)> = build_shared_larp_env(&resolved, &larp_exe)
             .into_iter()
@@ -1138,7 +1140,7 @@ impl GameRunner {
             env_overrides.push((k, OsString::from(v)));
         }
 
-        if !shaders_only_flag && crate::doctor::clear_warm_bad(cache_dir.as_deref()) {
+        if !shaders_only_flag && !drawn_only_flag && crate::doctor::clear_warm_bad(cache_dir.as_deref()) {
             let _ = app.emit(
                 EVENT_LOG,
                 LogLinePayload {
@@ -1319,10 +1321,17 @@ pub fn recommended_warm_jobs(total_ram_mb: u64, logical_cores: u32) -> u32 {
 }
 
 /// Builds the `larp.exe warm` argument list.
-pub fn build_larp_warm_args(shaders_only: bool, jobs: Option<u32>) -> Vec<String> {
+pub fn build_larp_warm_args(
+    shaders_only: bool,
+    drawn_only: bool,
+    jobs: Option<u32>,
+) -> Vec<String> {
     let mut args = vec!["warm".to_owned()];
     if shaders_only {
         args.push("--shaders-only".to_owned());
+    }
+    if drawn_only {
+        args.push("--drawn-only".to_owned());
     }
     if let Some(n) = jobs
         && n > 0
@@ -2509,18 +2518,22 @@ mod tests {
 
     #[test]
     fn warm_args_builder_respects_optional_flags() {
-        assert_eq!(build_larp_warm_args(false, None), vec!["warm"]);
+        assert_eq!(build_larp_warm_args(false, false, None), vec!["warm"]);
         assert_eq!(
-            build_larp_warm_args(true, Some(0)),
+            build_larp_warm_args(true, false, Some(0)),
             vec!["warm", "--shaders-only"]
         );
         assert_eq!(
-            build_larp_warm_args(false, Some(8)),
+            build_larp_warm_args(false, true, None),
+            vec!["warm", "--drawn-only"]
+        );
+        assert_eq!(
+            build_larp_warm_args(false, false, Some(8)),
             vec!["warm", "--jobs", "8"]
         );
         assert_eq!(
-            build_larp_warm_args(true, Some(4)),
-            vec!["warm", "--shaders-only", "--jobs", "4"]
+            build_larp_warm_args(true, true, Some(4)),
+            vec!["warm", "--shaders-only", "--drawn-only", "--jobs", "4"]
         );
     }
 

@@ -1071,6 +1071,7 @@ async fn start_warm(
     app_handle: AppHandle,
     app: State<'_, AppState>,
     shaders_only: Option<bool>,
+    drawn_only: Option<bool>,
     jobs: Option<u32>,
 ) -> Reply<WarmProgressPayload> {
     let st = app.inner().clone();
@@ -1085,6 +1086,7 @@ async fn start_warm(
         st.runner.start_warm(
             app_handle,
             shaders_only,
+            drawn_only,
             effective_jobs,
             st.state.clone(),
             st.settings_io.clone(),
