@@ -437,6 +437,13 @@ impl Detached {
     pub(crate) fn host(&self) -> &crate::host::HostList {
         &self.host
     }
+
+    /// True on the final host-list part of a detached title list (the part
+    /// carrying its draw state and dynamic descriptor slots); false on earlier
+    /// cut fragments (`LARP_LIST_CUT`, wait cuts, or value-write cuts).
+    pub(crate) fn has_draw_state(&self) -> bool {
+        self._state.is_some()
+    }
 }
 
 /// A closed host and its charge to IDLE (zero for KEPT_DROPPED).

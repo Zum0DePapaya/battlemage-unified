@@ -8919,16 +8919,92 @@ fn flagged_pieces(flags: &[(usize, u32, bool)]) -> std::collections::HashSet<(us
     flags.iter().filter(|f| f.2).map(|f| (f.0, f.1)).collect()
 }
 
-/// The most host lists in the air before the submitting thread waits for
+/// The most title lists in the air before the submitting thread waits for
 /// fewer (128 stopped the submitting thread twice a frame for 92-103 ms in
 /// all while the card stood idle 64-113 ms a frame, in three runs;
 /// 32 settled the flights three times a
 /// frame in one run and 64 still 1.3-1.7 times in another, with 12,919 tables
 /// asked and none refused; watch "tables asked, N refused"): their dynamic
-/// descriptor slots, upload
+/// descriptor slots (`SINGLES = 131,072`), upload
 /// memory and scratch chunks are held until then, and a frame's lists held
 /// all at once ran the slots out before.
 const LATE_MOST: usize = 256;
+
+/// Host-list fragment ceiling in the air on non-small cards (aligned with
+/// `SPARE_MOST` 128 MiB / 512 scratch spares so >1 frame of `LARP_LIST_CUT`
+/// cut fragments fits without mid-frame `WHY_MOST` settles).
+const LATE_MOST_HOST_LISTS: usize = 640;
+
+#[inline]
+const fn host_list_cap_for(small_card: bool) -> usize {
+    if small_card {
+        LATE_MOST
+    } else {
+        LATE_MOST_HOST_LISTS
+    }
+}
+
+#[inline]
+const fn late_cap_reached(title_lists: usize, host_lists: usize, host_cap: usize) -> bool {
+    title_lists >= LATE_MOST || host_lists >= host_cap
+}
+
+/// Number of title lists represented by a non-empty flight's detached parts
+/// (counting parts that carry draw state / dynamic descriptor slots, floored
+/// at 1 so every non-empty flight accounts for at least one title list).
+fn flight_title_lists(lists: &[crate::list::Detached]) -> usize {
+    lists.iter().filter(|d| d.has_draw_state()).count().max(1)
+}
+
+#[cfg(test)]
+mod late_cap_tests {
+    use super::{LATE_MOST, LATE_MOST_HOST_LISTS, Line, host_list_cap_for, late_cap_reached};
+
+    #[test]
+    fn host_list_cap_scales_only_on_non_small_cards() {
+        assert_eq!(host_list_cap_for(true), LATE_MOST);
+        assert_eq!(host_list_cap_for(false), LATE_MOST_HOST_LISTS);
+        assert_eq!(host_list_cap_for(true), 256);
+        assert_eq!(host_list_cap_for(false), 640);
+    }
+
+    #[test]
+    fn dual_cap_trips_on_title_lists_at_256_and_host_lists_at_cap() {
+        let big_cap = host_list_cap_for(false);
+        assert!(!late_cap_reached(255, 639, big_cap));
+        assert!(!late_cap_reached(120, 604, big_cap));
+        // Title-list cap still trips at 256 even when host-list fragments are below 640.
+        assert!(late_cap_reached(256, 256, big_cap));
+        assert!(late_cap_reached(256, 639, big_cap));
+        // Host-list cap trips at 640 on non-small cards even when title lists are below 256.
+        assert!(late_cap_reached(120, 640, big_cap));
+
+        let small_cap = host_list_cap_for(true);
+        assert!(!late_cap_reached(120, 255, small_cap));
+        assert!(late_cap_reached(120, 256, small_cap));
+        assert!(late_cap_reached(256, 255, small_cap));
+
+        // Verify wait-release predicate (`title_lists < LATE_MOST && lists < host_cap`)
+        // matches `!late_cap_reached` and `fail_take` clears both counters cleanly.
+        let mut line = Line::new();
+        line.title_lists = 120;
+        line.lists = 640;
+        let can_proceed = |l: &Line, cap: usize| l.title_lists < LATE_MOST && l.lists < cap;
+        assert_eq!(can_proceed(&line, big_cap), !late_cap_reached(line.title_lists, line.lists, big_cap));
+        assert!(!can_proceed(&line, big_cap));
+
+        line.lists = 639;
+        assert!(can_proceed(&line, big_cap));
+        assert!(!can_proceed(&line, small_cap));
+
+        line.title_lists = 256;
+        assert!(!can_proceed(&line, big_cap));
+
+        let _ = line.fail_take("test failure", false);
+        assert_eq!(line.lists, 0);
+        assert_eq!(line.title_lists, 0);
+    }
+}
 
 /// Per host copy, the ranges a submission's shaders may write, as declared
 /// (address, end).
@@ -9150,6 +9226,9 @@ struct Flight {
     fence: u64,
     lists: Vec<crate::list::Detached>,
     order: Vec<usize>,
+    /// Title lists carried by this flight (`>= 1`), tracked against [`LATE_MOST`]
+    /// separately from cut host-list fragments (`order.len()`).
+    title_lists: usize,
     card: Option<CardPlan>,
     back: Vec<Declared>,
     closed: Vec<Closed>,
@@ -9519,8 +9598,10 @@ struct Line {
     /// `written` by owner (`Shadow` pointer, or `0` for read-backs), joined
     /// per owner so an aliased `Shadow` refresh sees writes of other copies.
     by_copy: Vec<(usize, usize, usize)>,
-    /// Host lists in the flights.
+    /// Host lists (including cut fragments) in the flights.
     lists: usize,
+    /// Title lists in the flights (bounded by [`LATE_MOST`]).
+    title_lists: usize,
     /// A settle has taken the line and is not done: a signal still goes
     /// behind it.
     settling: bool,
@@ -9563,6 +9644,7 @@ impl Line {
             written: Vec::new(),
             by_copy: Vec::new(),
             lists: 0,
+            title_lists: 0,
             settling: false,
             poke: false,
             landed: Vec::new(),
@@ -9580,6 +9662,8 @@ impl Line {
             return Vec::new();
         }
         self.failed = Some(LineFailure { cause: cause.into(), removal });
+        self.lists = 0;
+        self.title_lists = 0;
         self.settling = false;
         self.in_hand.clear();
         std::mem::take(&mut self.line)
@@ -15316,6 +15400,7 @@ impl Host {
                 written,
                 by_copy,
                 lists,
+                title_lists,
                 settling,
                 poke,
                 landed: kept,
@@ -15332,11 +15417,13 @@ impl Host {
             written.clear();
             by_copy.clear();
             *lists = 0;
+            *title_lists = 0;
             let mut ranges = Vec::new();
             let mut copy_ranges = Vec::new();
             for item in items.iter() {
                 if let Late::Run(flight) = item {
                     *lists += flight.order.len().max(1);
+                    *title_lists += flight.title_lists;
                     for (shadow, r) in &flight.back {
                         let owner = std::sync::Arc::as_ptr(shadow) as usize;
                         ranges.extend(r.iter().copied());
@@ -16279,12 +16366,14 @@ impl Host {
         if ending::latched() {
             // Quarantine detached lists without recycling or dropping (`#2246`).
             let mut line = line();
+            let title_lists = flight_title_lists(&lists);
             line.quarantine.push(Late::Run(Flight {
                 number: 0,
                 queue,
                 fence: 0,
                 lists,
                 order,
+                title_lists,
                 card: None,
                 back: Vec::new(),
                 closed: Vec::new(),
@@ -16317,14 +16406,17 @@ impl Host {
             }
             return 0;
         };
+        let host_cap = host_list_cap_for(crate::cardmem::small_card());
         let most = {
             let mut line = line();
+            let title_lists = flight_title_lists(&lists);
             let flight = Flight {
                 number: sent.number,
                 queue: sent.queue,
                 fence: sent.fence,
                 lists,
                 order,
+                title_lists,
                 card: sent.card,
                 back: sent.back,
                 closed: sent.closed,
@@ -16343,7 +16435,14 @@ impl Host {
                 drop(line);
                 line_failed_wait("a submission");
             }
-            let Line { line: items, written, by_copy, lists: flying, .. } = &mut *line;
+            let Line {
+                line: items,
+                written,
+                by_copy,
+                lists: flying,
+                title_lists: flying_title,
+                ..
+            } = &mut *line;
             join_ranges(
                 written,
                 flight
@@ -16367,9 +16466,10 @@ impl Host {
             );
             in_air_changed(written, by_copy);
             *flying += flight.order.len();
+            *flying_title += flight.title_lists;
             items.push(Late::Run(flight));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes, mark)| Late::Write(at, what, bytes, mark)));
-            *flying >= LATE_MOST
+            late_cap_reached(*flying_title, *flying, host_cap)
         };
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
@@ -16377,7 +16477,7 @@ impl Host {
         let mut most_stage = StageClock::start();
         if most {
             // Until there are fewer, not until there are none.
-            relay_wait(WHY_MOST, |line| line.lists < LATE_MOST);
+            relay_wait(WHY_MOST, |line| line.title_lists < LATE_MOST && line.lists < host_cap);
         } else {
             LINE_MOVED.notify_one();
         }
@@ -16478,6 +16578,7 @@ impl Host {
                 fence,
                 lists: Vec::new(),
                 order: Vec::new(),
+                title_lists: 1,
                 card: None,
                 back: Vec::new(),
                 closed: Vec::new(),
@@ -16493,6 +16594,7 @@ impl Host {
                 line_failed_wait("the present's copy");
             }
             line.lists += 1;
+            line.title_lists += 1;
             line.line.push(Late::Run(flight));
         }
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
