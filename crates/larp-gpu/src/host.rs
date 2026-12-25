@@ -3791,11 +3791,30 @@ fn try_feed_early_with<T, R>(
     send(lock, number, taken);
 }
 
+/// Returns true when the host uses vectorized compute `HeapScatter` in
+/// `small_and_heap_send`, so `try_feed_early` should leave `heapfeed` queued
+/// rather than spilling batches onto the copy queue ahead of submission.
+#[inline]
+const fn should_suppress_early_feed_for_scatter(
+    intel: bool,
+    enhanced: bool,
+    opt_copy_batch: bool,
+) -> bool {
+    intel && enhanced && opt_copy_batch
+}
+
 impl Host {
     fn try_feed_early(
         &self,
         take: impl FnOnce(u64) -> Option<(Vec<crate::heapfeed::Queued>, ID3D12Resource)>,
     ) {
+        if should_suppress_early_feed_for_scatter(
+            is_intel(),
+            enhanced_barriers_supported(),
+            crate::perf_flags::opt_copy_batch(),
+        ) {
+            return;
+        }
         try_feed_early_with(&self.submitted, take, |lock, number, (queued, buffer)| {
             if crate::cardzones::times() {
                 record_scatter_diag(ScatterDiag::EarlyFeedSent, queued.len());
@@ -3819,6 +3838,16 @@ impl Host {
             release_early(self);
         });
     }
+}
+
+#[cfg(test)]
+#[test]
+fn should_suppress_early_feed_for_scatter_gates_intel_enhanced_copy_batch() {
+    assert!(should_suppress_early_feed_for_scatter(true, true, true));
+    assert!(!should_suppress_early_feed_for_scatter(false, true, true));
+    assert!(!should_suppress_early_feed_for_scatter(true, false, true));
+    assert!(!should_suppress_early_feed_for_scatter(true, true, false));
+    assert!(!should_suppress_early_feed_for_scatter(false, false, false));
 }
 
 #[cfg(test)]
@@ -12203,16 +12232,29 @@ impl Host {
             };
         }
         let finished = FINISHED.load(Ordering::Acquire);
-        let kept = {
+        let (expired, kept) = {
             let mut pool = SMALL_LISTS.lock().unwrap_or_else(|e| e.into_inner());
-            // Those whose submission has finished give their allocators back.
+            // Those whose submission has finished give their allocators back
+            // outside SMALL_LISTS so `allocator.Reset()` and `FREE.lock()` never
+            // run while holding the pool lock.
+            let mut expired = Vec::new();
             for (_, lease, ..) in pool.iter_mut().filter(|(n, ..)| *n <= finished) {
-                *lease = None;
+                if let Some(l) = lease.take() {
+                    expired.push(l);
+                }
             }
-            pool.iter().position(|(n, ..)| *n <= finished).map(|i| pool.swap_remove(i).2)
+            let kept = pool.iter().position(|(n, ..)| *n <= finished).map(|i| {
+                let (_, _, list, held) = pool.swap_remove(i);
+                (list, held)
+            });
+            (expired, kept)
         };
+        drop(expired);
         let list = match kept {
-            Some(list) => list,
+            Some((list, held)) => {
+                drop(held);
+                list
+            }
             None => self.closed_list7(crate::allocators::DIRECT)?,
         };
         match crate::submitzones::host(|| crate::allocators::open(crate::allocators::DIRECT, &list)) {
