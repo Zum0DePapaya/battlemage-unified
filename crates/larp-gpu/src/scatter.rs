@@ -225,12 +225,28 @@ pub(crate) enum StepPlan {
     DirectCopy(Vec<usize>),
 }
 
+/// Reason why `HeapScatter` planning or preparation failed closed to `copy_queue`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScatterReject {
+    /// Span source or destination offset + length overflowed or exceeded buffer bounds.
+    OutOfBounds,
+    /// Surviving unaligned spans exceeded `MAX_UNALIGNED_FALLBACK` (32).
+    Unaligned,
+    /// Entry-table index or byte offset overflowed `u32`.
+    EntryOverflow,
+    /// Compute pipeline creation failed.
+    PipelineUnavailable,
+    /// Staging upload buffer allocation for the entry table failed.
+    StagingAllocFailed,
+}
+
 /// Validated, fail-closed execution plan for a heapfeed batch.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ScatterPlan {
     pub(crate) entries: Vec<ScatterEntry>,
     pub(crate) steps: Vec<StepPlan>,
     pub(crate) total_bytes: u64,
+    pub(crate) raw_runs: usize,
 }
 
 impl ScatterPlan {
@@ -339,21 +355,21 @@ pub(crate) fn split_span_into_entries(
 
 /// Validates bounds, skips `len == 0` spans, partitions surviving spans into
 /// overlap-free runs via `copy_runs_core`, and produces ordered `StepPlan`s and
-/// packed `ScatterEntry` records. Fails closed (`Err(())`) on any OOB span,
-/// `> 32` surviving unaligned spans, or entry-table index overflow.
+/// packed `ScatterEntry` records. Fails closed (`Err(ScatterReject)`) on any
+/// OOB span, `> 32` surviving unaligned spans, or entry-table index overflow.
 pub(crate) fn build_plan(
     spans: &[SpanInput],
     dst_size: u64,
     src_size_of: impl Fn(usize) -> u64,
-) -> Result<ScatterPlan, ()> {
+) -> Result<ScatterPlan, ScatterReject> {
     let mut active: Vec<usize> = Vec::with_capacity(spans.len());
     for (i, q) in spans.iter().enumerate() {
         let src_size = src_size_of(q.src_id);
         if q.at.checked_add(q.len).is_none_or(|end| end > dst_size) {
-            return Err(());
+            return Err(ScatterReject::OutOfBounds);
         }
         if q.offset.checked_add(q.len).is_none_or(|end| end > src_size) {
-            return Err(());
+            return Err(ScatterReject::OutOfBounds);
         }
         // Mandatory polish #2: skip zero-length spans before partitioning.
         if q.len > 0 {
@@ -365,6 +381,7 @@ pub(crate) fn build_plan(
             entries: Vec::new(),
             steps: Vec::new(),
             total_bytes: 0,
+            raw_runs: 0,
         });
     }
 
@@ -372,8 +389,9 @@ pub(crate) fn build_plan(
         let q = &spans[active[k]];
         (0usize, q.at, q.len)
     });
+    let raw_runs_count = raw_runs.len();
 
-    let mut split_runs: Vec<(Vec<usize>, Vec<usize>)> = Vec::with_capacity(raw_runs.len());
+    let mut split_runs: Vec<(Vec<usize>, Vec<usize>)> = Vec::with_capacity(raw_runs_count);
     let mut total_unaligned = 0usize;
     let mut total_bytes = 0u64;
     for run in raw_runs {
@@ -391,7 +409,7 @@ pub(crate) fn build_plan(
         }
         total_unaligned += run_unaligned.len();
         if total_unaligned > MAX_UNALIGNED_FALLBACK {
-            return Err(());
+            return Err(ScatterReject::Unaligned);
         }
         split_runs.push((run_aligned, run_unaligned));
     }
@@ -449,15 +467,15 @@ pub(crate) fn build_plan(
 
         let mut buckets: Vec<BucketPlan> = Vec::with_capacity(temp_buckets.len());
         for tb in temp_buckets {
-            let small_base = u32::try_from(entries.len()).map_err(|_| ())?;
-            let small_count = u32::try_from(tb.small.len()).map_err(|_| ())?;
+            let small_base = u32::try_from(entries.len()).map_err(|_| ScatterReject::EntryOverflow)?;
+            let small_count = u32::try_from(tb.small.len()).map_err(|_| ScatterReject::EntryOverflow)?;
             entries.extend_from_slice(&tb.small);
-            let bulk_base = u32::try_from(entries.len()).map_err(|_| ())?;
-            let bulk_count = u32::try_from(tb.bulk.len()).map_err(|_| ())?;
+            let bulk_base = u32::try_from(entries.len()).map_err(|_| ScatterReject::EntryOverflow)?;
+            let bulk_count = u32::try_from(tb.bulk.len()).map_err(|_| ScatterReject::EntryOverflow)?;
             entries.extend_from_slice(&tb.bulk);
             // Ensure byte offset `(entries.len()) * 16` stays inside u32 for HLSL `Load4`.
             if entries.len() > (u32::MAX as usize) / std::mem::size_of::<ScatterEntry>() {
-                return Err(());
+                return Err(ScatterReject::EntryOverflow);
             }
             buckets.push(BucketPlan {
                 src_id: tb.src_id,
@@ -481,6 +499,7 @@ pub(crate) fn build_plan(
         entries,
         steps,
         total_bytes,
+        raw_runs: raw_runs_count,
     })
 }
 
@@ -663,14 +682,14 @@ impl<'a> PreparedScatter<'a> {
 
 /// Validates a queued `heapfeed` batch, builds its `ScatterPlan`, compiles/fetches
 /// the `ScatterPipeline` if needed, and stages the `ScatterEntry` table into
-/// `SCATTER_STAGING`. Returns `Err(())` before any GPU queue mutation on any
-/// validation or allocation failure so the caller can fall back to `copy_queue`.
+/// `SCATTER_STAGING`. Returns `Err(ScatterReject)` before any GPU queue mutation
+/// on any validation or allocation failure so the caller can fall back to `copy_queue`.
 pub(crate) fn prepare<'a>(
     device: &ID3D12Device,
     dst_buf: &ID3D12Resource,
     queued: &'a [crate::heapfeed::Queued],
     number: u64,
-) -> Result<PreparedScatter<'a>, ()> {
+) -> Result<PreparedScatter<'a>, ScatterReject> {
     // SAFETY: live D3D12 buffer resource.
     let dst_size = unsafe { dst_buf.GetDesc() }.Width;
 
@@ -704,14 +723,14 @@ pub(crate) fn prepare<'a>(
 
     let plan = build_plan(&spans, dst_size, |id| src_sizes[id])?;
     let pipeline = if plan.needs_pipeline() {
-        Some(pipeline_for(device).ok_or(())?)
+        Some(pipeline_for(device).ok_or(ScatterReject::PipelineUnavailable)?)
     } else {
         None
     };
 
     let entries_bytes = (plan.entries.len() * std::mem::size_of::<ScatterEntry>()) as u64;
     let entries_piece = if entries_bytes > 0 {
-        let piece = cut_entries_piece(entries_bytes, number).ok_or(())?;
+        let piece = cut_entries_piece(entries_bytes, number).ok_or(ScatterReject::StagingAllocFailed)?;
         // SAFETY: `piece.data` points to `>= entries_bytes` writable upload bytes
         // mapped for exclusive use by this cut; `ScatterEntry` is `#[repr(C)]` POD.
         unsafe {
@@ -766,12 +785,18 @@ mod tests {
             span(0, 0, 0, 0),
             span(0, 64, 64, 0),
         ];
-        // All-zero input yields empty plan and zero entries.
+        // All-zero input yields empty plan, zero raw runs, and zero entries.
         let empty = build_plan(&spans, 4096, |_| 4096).expect("all-zero valid");
         assert!(empty.steps.is_empty());
         assert!(empty.entries.is_empty());
         assert_eq!(empty.total_bytes, 0);
+        assert_eq!(empty.raw_runs, 0);
         assert!(!empty.needs_pipeline());
+
+        // Empty slice also yields Ok with zero raw runs.
+        let none = build_plan(&[], 4096, |_| 4096).expect("empty valid");
+        assert!(none.steps.is_empty());
+        assert_eq!(none.raw_runs, 0);
 
         // Mix 6 aligned non-zero spans with zero-length spans: zero-length spans never enter entries.
         for i in 0..6u64 {
@@ -780,6 +805,7 @@ mod tests {
         }
         let plan = build_plan(&spans, 4096, |_| 4096).expect("mixed valid");
         assert_eq!(plan.entries.len(), 6);
+        assert_eq!(plan.raw_runs, 1);
         assert!(plan.entries.iter().all(|e| e.byte_len == 32));
         assert_eq!(plan.total_bytes, 6 * 32);
     }
@@ -858,20 +884,36 @@ mod tests {
                 .map(|i| span(0, (i as u64) * 16 + 1, (i as u64) * 16 + 1, 3))
                 .collect()
         };
-        assert!(build_plan(&make(32), 4096, |_| 4096).is_ok());
-        assert!(build_plan(&make(33), 4096, |_| 4096).is_err());
+        let ok = build_plan(&make(32), 4096, |_| 4096).expect("32 unaligned passes");
+        assert_eq!(ok.raw_runs, 1);
+        assert_eq!(
+            build_plan(&make(33), 4096, |_| 4096),
+            Err(ScatterReject::Unaligned)
+        );
     }
 
     #[test]
     fn oob_and_overflow_spans_fail_closed() {
         // dst OOB
-        assert!(build_plan(&[span(0, 0, 4092, 8)], 4096, |_| 4096).is_err());
+        assert_eq!(
+            build_plan(&[span(0, 0, 4092, 8)], 4096, |_| 4096),
+            Err(ScatterReject::OutOfBounds)
+        );
         // src OOB
-        assert!(build_plan(&[span(0, 4092, 0, 8)], 4096, |_| 4096).is_err());
+        assert_eq!(
+            build_plan(&[span(0, 4092, 0, 8)], 4096, |_| 4096),
+            Err(ScatterReject::OutOfBounds)
+        );
         // u64 overflow in at + len
-        assert!(build_plan(&[span(0, 0, u64::MAX - 4, 8)], u64::MAX, |_| u64::MAX).is_err());
+        assert_eq!(
+            build_plan(&[span(0, 0, u64::MAX - 4, 8)], u64::MAX, |_| u64::MAX),
+            Err(ScatterReject::OutOfBounds)
+        );
         // u64 overflow in offset + len
-        assert!(build_plan(&[span(0, u64::MAX - 4, 0, 8)], u64::MAX, |_| u64::MAX).is_err());
+        assert_eq!(
+            build_plan(&[span(0, u64::MAX - 4, 0, 8)], u64::MAX, |_| u64::MAX),
+            Err(ScatterReject::OutOfBounds)
+        );
         // Exact boundary passes
         assert!(build_plan(&[span(0, 4088, 4088, 8)], 4096, |_| 4096).is_ok());
     }

@@ -1049,6 +1049,180 @@ const COPY_SIGNAL_COUNT: usize = 2 * COPY_CLASSES + 1;
 static COPY_STREAM_DIAG: [std::sync::atomic::AtomicU64; 6] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
+/// Diagnostic-only `HeapScatter` decision and spill-reason counters gated strictly
+/// behind `LARP_CARD_TIMES` (`crate::cardzones::times()`).
+const SCATTER_DIAG_COUNT: usize = 17;
+static SCATTER_DIAG: [std::sync::atomic::AtomicU64; SCATTER_DIAG_COUNT] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; SCATTER_DIAG_COUNT];
+
+#[derive(Clone, Copy)]
+#[repr(usize)]
+enum ScatterDiag {
+    EarlyFeedSent = 0,    // [0] batches, [1] entries
+    ComputeBypass = 2,    // [2] batches, [3] entries
+    BelowMin64 = 4,       // [4] batches, [5] entries
+    AliasConflict = 6,    // [6] batches, [7] entries
+    PlanErrUnaligned = 8, // [8] batches, [9] entries
+    PlanErrOther = 10,    // [10] batches, [11] entries
+}
+const SCATTER_OK_BATCHES: usize = 12;
+const SCATTER_OK_ENTRIES: usize = 13;
+const SCATTER_OK_RAW_RUNS: usize = 14;
+const SCATTER_OK_DISPATCHES: usize = 15;
+const SCATTER_OK_DIRECT_COPIES: usize = 16;
+
+#[inline]
+fn record_scatter_diag(kind: ScatterDiag, entries: usize) {
+    let base = kind as usize;
+    SCATTER_DIAG[base].fetch_add(1, Ordering::Relaxed);
+    if entries != 0 {
+        SCATTER_DIAG[base + 1].fetch_add(entries as u64, Ordering::Relaxed);
+    }
+}
+
+#[inline]
+fn record_scatter_ok(entries: usize, raw_runs: usize, stats: crate::scatter::ScatterStats) {
+    SCATTER_DIAG[SCATTER_OK_BATCHES].fetch_add(1, Ordering::Relaxed);
+    if entries != 0 {
+        SCATTER_DIAG[SCATTER_OK_ENTRIES].fetch_add(entries as u64, Ordering::Relaxed);
+    }
+    if raw_runs != 0 {
+        SCATTER_DIAG[SCATTER_OK_RAW_RUNS].fetch_add(raw_runs as u64, Ordering::Relaxed);
+    }
+    if stats.dispatches != 0 {
+        SCATTER_DIAG[SCATTER_OK_DISPATCHES].fetch_add(stats.dispatches, Ordering::Relaxed);
+    }
+    if stats.direct_copies != 0 {
+        SCATTER_DIAG[SCATTER_OK_DIRECT_COPIES].fetch_add(stats.direct_copies, Ordering::Relaxed);
+    }
+}
+
+/// Non-overlapping CPU stages of `submit_locked` and `execute_late_locked`,
+/// accumulated in nanoseconds when `LARP_CARD_TIMES` (`crate::cardzones::times()`) is set.
+#[derive(Clone, Copy)]
+#[repr(usize)]
+enum SubmitStage {
+    Plan = 0,
+    Blocked = 1,
+    ObjectSend = 2,
+    AskOnce = 3,
+    Steps = 4,
+    Preludes = 5,
+    CopybackBehind = 6,
+    Flush = 7,
+    Snapshots = 8,
+    TextureMips = 9,
+    TextureRemake = 10,
+    TextureDrain = 11,
+    OpenUses = 12,
+    SmallSend = 13,
+    CardBefore = 14,
+    Execute = 15,
+    After = 16,
+    MipsEarly = 17,
+    Most = 18,
+}
+const SUBMIT_STAGE_COUNT: usize = 19;
+const SUBMIT_STAGE_NAMES: [&str; SUBMIT_STAGE_COUNT] = [
+    "plan",
+    "blocked",
+    "object_send",
+    "ask_once",
+    "steps",
+    "preludes",
+    "copyback_behind",
+    "flush",
+    "snapshots",
+    "tex_mips",
+    "tex_remake",
+    "tex_drain",
+    "open_uses",
+    "small_send",
+    "card_before",
+    "execute",
+    "after",
+    "mips_early",
+    "most",
+];
+static SUBMIT_STAGE_NS: [std::sync::atomic::AtomicU64; SUBMIT_STAGE_COUNT] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; SUBMIT_STAGE_COUNT];
+
+#[inline(always)]
+fn record_submit_stage_ns(stage: SubmitStage, ns: u64) {
+    if ns != 0 {
+        SUBMIT_STAGE_NS[stage as usize].fetch_add(ns, Ordering::Relaxed);
+    }
+}
+
+struct StageClock {
+    mark: Option<std::time::Instant>,
+}
+
+impl StageClock {
+    #[inline(always)]
+    fn start() -> Self {
+        Self {
+            mark: crate::cardzones::times().then(std::time::Instant::now),
+        }
+    }
+
+    #[inline(always)]
+    fn on(&self) -> bool {
+        self.mark.is_some()
+    }
+
+    #[inline(always)]
+    fn record(&mut self, stage: SubmitStage) {
+        if let Some(prev) = self.mark.as_mut() {
+            let now = std::time::Instant::now();
+            let ns = now.saturating_duration_since(*prev).as_nanos().min(u64::MAX as u128) as u64;
+            record_submit_stage_ns(stage, ns);
+            *prev = now;
+        }
+    }
+
+    #[inline(always)]
+    fn accumulate(&mut self, dst: &mut std::time::Duration) {
+        if let Some(prev) = self.mark.as_mut() {
+            let now = std::time::Instant::now();
+            *dst += now.saturating_duration_since(*prev);
+            *prev = now;
+        }
+    }
+
+    #[inline(always)]
+    fn reset(&mut self) {
+        if let Some(prev) = self.mark.as_mut() {
+            *prev = std::time::Instant::now();
+        }
+    }
+}
+
+fn submit_stage_line(frames: f64) {
+    if !crate::cardzones::times() {
+        return;
+    }
+    let ns: [u64; SUBMIT_STAGE_COUNT] =
+        std::array::from_fn(|i| SUBMIT_STAGE_NS[i].swap(0, Ordering::Relaxed));
+    let total_ns: u64 = ns.iter().copied().fold(0u64, u64::saturating_add);
+    if total_ns == 0 {
+        return;
+    }
+    let scale = 1_000_000.0 * frames;
+    let total_ms = total_ns as f64 / scale;
+    let mut parts = String::with_capacity(288);
+    for (i, &name) in SUBMIT_STAGE_NAMES.iter().enumerate() {
+        if i != 0 {
+            parts.push_str(", ");
+        }
+        use std::fmt::Write;
+        let _ = write!(&mut parts, "{name} {:.2}", ns[i] as f64 / scale);
+    }
+    tracing::info!(
+        "submit stages per frame (LARP_CARD_TIMES, ms/f): total {total_ms:.2} [{parts}]"
+    );
+}
+
 fn record_copy_stream_emitted(local: &[u64; 2 * COPY_CLASSES]) {
     let e_heap = local[2 * CopyClass::Heap as usize];
     let e_obj_taken = local[2 * CopyClass::Object as usize] + local[2 * CopyClass::Taken as usize];
@@ -1635,51 +1809,87 @@ pub(crate) fn copy_line(frames: f64) {
     let waits = COPY_WAITS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
     crate::record_stats::report(frames, &c[..2 * COPY_CLASSES]);
     let skips = take_early_skips();
-    if c.iter().all(|&v| v == 0) && waits == [0, 0] && skips == [0, 0] {
+    let scatter_diag = if crate::cardzones::times() {
+        Some(std::array::from_fn::<u64, SCATTER_DIAG_COUNT, _>(|i| {
+            SCATTER_DIAG[i].swap(0, Ordering::Relaxed)
+        }))
+    } else {
+        None
+    };
+    let has_copy = !(c.iter().all(|&v| v == 0) && waits == [0, 0] && skips == [0, 0]);
+    if !has_copy && scatter_diag.is_none_or(|s| s.iter().all(|&v| v == 0)) {
         return;
     }
     let n = |v: u64| v as f64 / frames;
-    let mb = |v: u64| v as f64 / 1e6 / frames;
-    let class = |k: CopyClass| (n(c[2 * k as usize]), mb(c[2 * k as usize + 1]));
-    let [h, o, t, w] = [CopyClass::Heap, CopyClass::Object, CopyClass::Taken, CopyClass::Pieces].map(class);
-    // With `LARP_CARD_TIMES` an INFO line: what the copy queue carries over the bus each frame.
-    macro_rules! copy_say {
-        ($($t:tt)*) => {
-            if crate::cardzones::times() { tracing::info!($($t)*) } else { tracing::debug!($($t)*) }
-        };
-    }
-    copy_say!(
-        "the copy queue per frame: copies sent (MB) of the fed graphics heap {:.1} ({:.2}), of buffer objects {:.1} \
-         ({:.2}), of taken buffers {:.1} ({:.2}), of pieces {:.1} ({:.2}); {:.1} lists, {:.1} fence \
-         signals; host submissions put behind it {:.1}, of them {:.1} it had not reached; early feed skipped: busy {:.2}, live {:.2}",
-        h.0,
-        h.1,
-        o.0,
-        o.1,
-        t.0,
-        t.1,
-        w.0,
-        w.1,
-        n(c[COPY_LIST_COUNT]),
-        n(c[COPY_SIGNAL_COUNT]),
-        n(waits[0]),
-        n(waits[1]),
-        n(skips[0]),
-        n(skips[1]),
-    );
-    if crate::cardzones::times() {
-        let d: [u64; 6] = std::array::from_fn(|i| COPY_STREAM_DIAG[i].swap(0, Ordering::Relaxed));
-        if d.iter().any(|&v| v != 0) {
-            tracing::info!(
-                "the copy stream per frame (LARP_CARD_TIMES): queued {:.1} entries (heap {:.1}, obj+taken {:.1}) -> emitted {:.1} CopyBufferRegion calls (heap {:.1}, obj+taken {:.1})",
-                n(d[0]),
-                n(d[1]),
-                n(d[2]),
-                n(d[5]),
-                n(d[3]),
-                n(d[4]),
-            );
+    if has_copy {
+        let mb = |v: u64| v as f64 / 1e6 / frames;
+        let class = |k: CopyClass| (n(c[2 * k as usize]), mb(c[2 * k as usize + 1]));
+        let [h, o, t, w] = [CopyClass::Heap, CopyClass::Object, CopyClass::Taken, CopyClass::Pieces].map(class);
+        // With `LARP_CARD_TIMES` an INFO line: what the copy queue carries over the bus each frame.
+        macro_rules! copy_say {
+            ($($t:tt)*) => {
+                if crate::cardzones::times() { tracing::info!($($t)*) } else { tracing::debug!($($t)*) }
+            };
         }
+        copy_say!(
+            "the copy queue per frame: copies sent (MB) of the fed graphics heap {:.1} ({:.2}), of buffer objects {:.1} \
+             ({:.2}), of taken buffers {:.1} ({:.2}), of pieces {:.1} ({:.2}); {:.1} lists, {:.1} fence \
+             signals; host submissions put behind it {:.1}, of them {:.1} it had not reached; early feed skipped: busy {:.2}, live {:.2}",
+            h.0,
+            h.1,
+            o.0,
+            o.1,
+            t.0,
+            t.1,
+            w.0,
+            w.1,
+            n(c[COPY_LIST_COUNT]),
+            n(c[COPY_SIGNAL_COUNT]),
+            n(waits[0]),
+            n(waits[1]),
+            n(skips[0]),
+            n(skips[1]),
+        );
+        if crate::cardzones::times() {
+            let d: [u64; 6] = std::array::from_fn(|i| COPY_STREAM_DIAG[i].swap(0, Ordering::Relaxed));
+            if d.iter().any(|&v| v != 0) {
+                tracing::info!(
+                    "the copy stream per frame (LARP_CARD_TIMES): queued {:.1} entries (heap {:.1}, obj+taken {:.1}) -> emitted {:.1} CopyBufferRegion calls (heap {:.1}, obj+taken {:.1})",
+                    n(d[0]),
+                    n(d[1]),
+                    n(d[2]),
+                    n(d[5]),
+                    n(d[3]),
+                    n(d[4]),
+                );
+            }
+        }
+    }
+    if let Some(s) = scatter_diag
+        && s.iter().any(|&v| v != 0)
+    {
+        tracing::info!(
+            "heap scatter per frame (LARP_CARD_TIMES): ok {:.1} ({:.0} ent, {:.1} runs, {:.1} disp, {:.1} direct); \
+             early_feed {:.1} ({:.0} ent); compute_bypass {:.1} ({:.0} ent); below_min_64 {:.1} ({:.0} ent); \
+             alias_conflict {:.1} ({:.0} ent); err_unaligned {:.1} ({:.0} ent); err_other {:.1} ({:.0} ent)",
+            n(s[SCATTER_OK_BATCHES]),
+            n(s[SCATTER_OK_ENTRIES]),
+            n(s[SCATTER_OK_RAW_RUNS]),
+            n(s[SCATTER_OK_DISPATCHES]),
+            n(s[SCATTER_OK_DIRECT_COPIES]),
+            n(s[0]),
+            n(s[1]),
+            n(s[2]),
+            n(s[3]),
+            n(s[4]),
+            n(s[5]),
+            n(s[6]),
+            n(s[7]),
+            n(s[8]),
+            n(s[9]),
+            n(s[10]),
+            n(s[11]),
+        );
     }
 }
 
@@ -3587,6 +3797,9 @@ impl Host {
         take: impl FnOnce(u64) -> Option<(Vec<crate::heapfeed::Queued>, ID3D12Resource)>,
     ) {
         try_feed_early_with(&self.submitted, take, |lock, number, (queued, buffer)| {
+            if crate::cardzones::times() {
+                record_scatter_diag(ScatterDiag::EarlyFeedSent, queued.len());
+            }
             let copies: Vec<_> = queued.iter().map(|q| CopyRef {
                 class: CopyClass::Heap,
                 to: &buffer,
@@ -11251,8 +11464,13 @@ fn late_line(frames: f64) {
     if !late() {
         return;
     }
+    macro_rules! late_say {
+        ($($t:tt)*) => {
+            if crate::cardzones::times() { tracing::info!($($t)*) } else { tracing::debug!($($t)*) }
+        };
+    }
     let s: Vec<f64> = LATE_STATS.iter().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames).collect();
-    tracing::debug!(
+    late_say!(
         "submissions sent ahead per frame: {:.1} in {:.1} settles, {:.1} ms waiting for the card in them; \
          settled for: a synchronous submission or present {:.1}, a wait for a memory value {:.1}, \
          title memory changed under shader writes {:.1}, title memory read {:.1} (by a buffer copy {:.1}, a fill of upload memory {:.1}, \
@@ -11280,7 +11498,7 @@ fn late_line(frames: f64) {
         let most = LAND_STATS[0].swap(0, Ordering::Relaxed);
         let longest = LAND_STATS[1].swap(0, Ordering::Relaxed) as f64 / 1000.0;
         let r = crate::queue::release_waited().map(|us| us as f64 / 1000.0 / frames);
-        tracing::debug!(
+        late_say!(
             "landed lists: at most {most} waiting at once for their reset, {longest:.2} ms the longest from a landing to its reset; \
              waiting to look at what queues hold, per frame: the title's queue calls {:.2} ms, its presents {:.2}, \
              fence signals {:.2}, the thread that looks after a landing {:.2}, the memory value watcher {:.2}",
@@ -11293,7 +11511,7 @@ fn late_line(frames: f64) {
     }
     {
         let w: Vec<f64> = LATE_WAITED.iter().map(|w| w.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames).collect();
-        tracing::debug!(
+        late_say!(
             "of the waiting for the card in settles, per frame, by what settled: a synchronous submission or present {:.1} ms, \
              a wait for a memory value {:.1}, title memory changed under shader writes {:.1}, \
              title memory read {:.1}, a step of ours {:.1}, lists in the air {:.1}, a blocking fence wait {:.1}, \
@@ -12197,60 +12415,104 @@ impl Host {
             |pieces, (_, up), heap| {
                 let mut heap_scattered = false;
                 if let Some((queued, dst_buf)) = heap {
-                    let can_scatter = queue == crate::queues::GRAPHICS
-                        && is_intel()
+                    let diag = crate::cardzones::times();
+                    let eligible_host = is_intel()
                         && enhanced_barriers_supported()
-                        && crate::perf_flags::opt_copy_batch()
-                        && queued.len() >= crate::scatter::MIN_SCATTER_COPIES
-                        && pieces.iter().all(|c| c.to.as_raw() != dst_buf.as_raw())
-                        && up.iter().all(|s| s.copy.buffer.as_raw() != dst_buf.as_raw());
-                    if can_scatter
-                        && let Ok(mut prepared) =
-                            crate::scatter::prepare(&self.device, dst_buf, queued, number)
+                        && crate::perf_flags::opt_copy_batch();
+                    let can_scatter = if !eligible_host {
+                        false
+                    } else if queue != crate::queues::GRAPHICS {
+                        if diag {
+                            record_scatter_diag(ScatterDiag::ComputeBypass, queued.len());
+                        }
+                        false
+                    } else if queued.len() < crate::scatter::MIN_SCATTER_COPIES {
+                        if diag {
+                            record_scatter_diag(ScatterDiag::BelowMin64, queued.len());
+                        }
+                        false
+                    } else if pieces.iter().any(|c| c.to.as_raw() == dst_buf.as_raw())
+                        || up.iter().any(|s| s.copy.buffer.as_raw() == dst_buf.as_raw())
                     {
-                        if prepared.plan.steps.is_empty() {
-                            Self::record_scatter_telemetry(
-                                queued.len(),
-                                crate::scatter::ScatterStats::default(),
-                            );
-                            standalone_entries = prepared.take_standalone_entries();
-                            heap_scattered = true;
-                        } else if let Some((lease, list)) = self.small_list() {
-                            self.graphics_behind_heap_copies();
-                            self.graphics_send(crate::queues::SEND_HEAP_SCATTER, |_| false);
-                            crate::cardzones::layer(&list, true, "layer: heap scatter");
-                            let entries_va = prepared.entries_va();
-                            let stats = crate::scatter::record_scatter_list(
-                                &list,
-                                prepared.pipeline,
-                                dst_buf,
-                                entries_va,
-                                &prepared.plan,
-                                &prepared.spans,
-                                &prepared.src_buffers,
-                            );
-                            crate::cardzones::layer_close(&list);
-                            // SAFETY: `list` is open on this thread's direct allocator; all source,
-                            // destination, and entries buffers stay alive until submission `number` finishes.
-                            let sent = unsafe {
-                                crate::submitzones::host(|| -> windows::core::Result<()> {
-                                    list.Close()?;
-                                    self.queues[crate::queues::GRAPHICS]
-                                        .ExecuteCommandLists(&[Some(list.cast()?)]);
-                                    Ok(())
-                                })
-                            };
-                            if let Err(e) = sent {
-                                fail(format_args!("heap scatter list could not be sent ({e})"));
+                        if diag {
+                            record_scatter_diag(ScatterDiag::AliasConflict, queued.len());
+                        }
+                        false
+                    } else {
+                        true
+                    };
+                    if can_scatter {
+                        match crate::scatter::prepare(&self.device, dst_buf, queued, number) {
+                            Ok(mut prepared) => {
+                                let raw_runs = prepared.plan.raw_runs;
+                                if prepared.plan.steps.is_empty() {
+                                    Self::record_scatter_telemetry(
+                                        queued.len(),
+                                        crate::scatter::ScatterStats::default(),
+                                    );
+                                    if diag {
+                                        record_scatter_ok(
+                                            queued.len(),
+                                            raw_runs,
+                                            crate::scatter::ScatterStats::default(),
+                                        );
+                                    }
+                                    standalone_entries = prepared.take_standalone_entries();
+                                    heap_scattered = true;
+                                } else if let Some((lease, list)) = self.small_list() {
+                                    self.graphics_behind_heap_copies();
+                                    self.graphics_send(crate::queues::SEND_HEAP_SCATTER, |_| false);
+                                    crate::cardzones::layer(&list, true, "layer: heap scatter");
+                                    let entries_va = prepared.entries_va();
+                                    let stats = crate::scatter::record_scatter_list(
+                                        &list,
+                                        prepared.pipeline,
+                                        dst_buf,
+                                        entries_va,
+                                        &prepared.plan,
+                                        &prepared.spans,
+                                        &prepared.src_buffers,
+                                    );
+                                    crate::cardzones::layer_close(&list);
+                                    // SAFETY: `list` is open on this thread's direct allocator; all source,
+                                    // destination, and entries buffers stay alive until submission `number` finishes.
+                                    let sent = unsafe {
+                                        crate::submitzones::host(|| -> windows::core::Result<()> {
+                                            list.Close()?;
+                                            self.queues[crate::queues::GRAPHICS]
+                                                .ExecuteCommandLists(&[Some(list.cast()?)]);
+                                            Ok(())
+                                        })
+                                    };
+                                    if let Err(e) = sent {
+                                        fail(format_args!("heap scatter list could not be sent ({e})"));
+                                    }
+                                    keep_small(number, (lease, list), Vec::new());
+                                    self.card_sent(crate::queues::GRAPHICS);
+                                    self.scatter_sent.store(true, Ordering::Relaxed);
+                                    Self::record_scatter_telemetry(queued.len(), stats);
+                                    if diag {
+                                        record_scatter_ok(queued.len(), raw_runs, stats);
+                                    }
+                                    standalone_entries = prepared.take_standalone_entries();
+                                    heap_scattered = true;
+                                } else {
+                                    if diag {
+                                        record_scatter_diag(ScatterDiag::PlanErrOther, queued.len());
+                                    }
+                                    standalone_entries = prepared.take_standalone_entries();
+                                }
                             }
-                            keep_small(number, (lease, list), Vec::new());
-                            self.card_sent(crate::queues::GRAPHICS);
-                            self.scatter_sent.store(true, Ordering::Relaxed);
-                            Self::record_scatter_telemetry(queued.len(), stats);
-                            standalone_entries = prepared.take_standalone_entries();
-                            heap_scattered = true;
-                        } else {
-                            standalone_entries = prepared.take_standalone_entries();
+                            Err(crate::scatter::ScatterReject::Unaligned) => {
+                                if diag {
+                                    record_scatter_diag(ScatterDiag::PlanErrUnaligned, queued.len());
+                                }
+                            }
+                            Err(_) => {
+                                if diag {
+                                    record_scatter_diag(ScatterDiag::PlanErrOther, queued.len());
+                                }
+                            }
                         }
                     }
                 }
@@ -12884,6 +13146,7 @@ impl Host {
         // The mip handles' first: a handle's slots are made again after its
         // texture's copies, under the same holds.
         self.mips_send(number);
+        let mut drain_stage = StageClock::start();
         if let Some(drained) = crate::texevents::take() {
             self.texture_drain(number, drained);
         }
@@ -12916,6 +13179,7 @@ impl Host {
                 crate::texevents::nulled();
             }
         }
+        drain_stage.record(SubmitStage::TextureDrain);
     }
 
     /// [`Host::texture_send`]'s drain of what the events queued.
@@ -13029,12 +13293,14 @@ impl Host {
     /// each on its old texture until the new one's copies run before every
     /// list that can read it).
     fn mips_send(&self, number: u64) {
+        let mut stage = StageClock::start();
         use crate::mips::Op;
         use crate::texevents::Hosted;
         // The kept textures' look at the card's memory, once a submission.
         crate::mips::submission();
         let ops = crate::mips::take();
         if ops.is_empty() {
+            stage.record(SubmitStage::TextureMips);
             return;
         }
         let _zone = larp_tracy::zone!("mips: the handles' copies");
@@ -13301,6 +13567,7 @@ impl Host {
         retire_unique_upload_buffers(buffers);
         drop(seen);
         drop(ops);
+        stage.record(SubmitStage::TextureMips);
         let handles: Vec<u64> = shows.into_iter().map(|(handle, _)| handle).collect();
         let slots = crate::texevents::slots_showing_batch(&handles);
         crate::mips::remade(slots.len() as u64);
@@ -13308,6 +13575,7 @@ impl Host {
             crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
         }
         self.early_retire();
+        stage.record(SubmitStage::TextureRemake);
     }
 
     /// `LARP_COPY_ENGINE=early`: dispatches queued mip uploads for unused
@@ -16064,12 +16332,14 @@ impl Host {
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
         crate::submitzones::to(crate::submitzones::Place::Most);
+        let mut most_stage = StageClock::start();
         if most {
             // Until there are fewer, not until there are none.
             relay_wait(WHY_MOST, |line| line.lists < LATE_MOST);
         } else {
             LINE_MOVED.notify_one();
         }
+        most_stage.record(SubmitStage::Most);
         // (The lists of landed flights are reset by the lander, which each
         // landing wakes: not here, on the thread the frame waits for, nor
         // on the relay, whose landings every settle waits for.)
@@ -16299,6 +16569,7 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         let locked = std::time::Instant::now();
         crate::submitzones::to(crate::submitzones::Place::Plan);
+        let mut stage = StageClock::start();
         let was_working = working(true);
         submitting(1, runs.len());
         // Flights in the air ([`late`]): a submission that is waited for
@@ -16309,6 +16580,7 @@ impl Host {
         } else {
             PLANNED.with(|p| p.borrow_mut().clear());
         }
+        stage.record(SubmitStage::Plan);
         crate::submitzones::to(crate::submitzones::Place::Blocked);
         if !late {
             self.settle(&mut submitted, WHY_SYNC);
@@ -16325,6 +16597,7 @@ impl Host {
                 self.settle(&mut submitted, why);
             }
         }
+        stage.record(SubmitStage::Blocked);
         crate::submitzones::to(crate::submitzones::Place::Begin);
         // (By the clock as this submission's `sweep` moved it.)
         self.let_replaced_pools_go(submitted, COARSE_MS.load(Ordering::Relaxed));
@@ -16387,6 +16660,7 @@ impl Host {
         // wait for the card and the copy-back have their own places on the
         // frame line (one run showed them twice, "preparing" 250 ms for 135).
         let mut settled = std::time::Duration::ZERO;
+        stage.record(SubmitStage::ObjectSend);
         crate::submitzones::to(crate::submitzones::Place::AskOnce);
         crate::vmcalls::set(crate::vmcalls::Phase::AskOnce);
         // One write-watch asking for everything the submission refreshes
@@ -16520,6 +16794,9 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         let timed = !late && timing_on();
         let any_waits = PLANNED.with(|p| p.borrow().values().any(|v| matches!(v, Planned::Wait(..))));
+        stage.record(SubmitStage::AskOnce);
+        let mut steps_dur = std::time::Duration::ZERO;
+        let mut preludes_dur = std::time::Duration::ZERO;
         for (i, list) in runs.iter().enumerate() {
             #[cfg(feature = "diagnostics")]
             if timed {
@@ -16552,6 +16829,7 @@ impl Host {
                 }
             }
             let had_deferred = list.run_deferred(&mut batch);
+            stage.accumulate(&mut steps_dur);
             crate::submitzones::to(crate::submitzones::Place::Preludes);
             let first = lists.len();
             run_firsts.push(first);
@@ -16628,6 +16906,17 @@ impl Host {
                 ends.push(lists.len());
                 scopes.end();
             }
+            stage.accumulate(&mut preludes_dur);
+        }
+        if stage.on() {
+            record_submit_stage_ns(
+                SubmitStage::Steps,
+                steps_dur.as_nanos().min(u64::MAX as u128) as u64,
+            );
+            record_submit_stage_ns(
+                SubmitStage::Preludes,
+                preludes_dur.as_nanos().min(u64::MAX as u128) as u64,
+            );
         }
         // Copies of the textures the title reads by raw address
         // (`crate::copyback`), behind the lists that wrote them; every
@@ -16642,11 +16931,13 @@ impl Host {
                 back_engine = engine;
             }
         }
+        stage.record(SubmitStage::CopybackBehind);
         crate::submitzones::to(crate::submitzones::Place::Flush);
         batch.flush();
         batch.refreshes.reuse();
         batch.index.reuse();
         BATCH_POOL.with(|b| *b.borrow_mut() = batch);
+        stage.record(SubmitStage::Flush);
         crate::submitzones::to(crate::submitzones::Place::Snapshots);
         crate::watch::ask_once_end();
         crate::vmcalls::set(crate::vmcalls::Phase::Snapshot);
@@ -16676,10 +16967,12 @@ impl Host {
             crate::submitzones::to(crate::submitzones::Place::PiecesSend);
             self.pieces_send(this_submission);
         }
+        stage.record(SubmitStage::Snapshots);
         // Textures of the title's events (`crate::texevents`): their copies
         // ahead of this submission's lists, then the slots the events wrote.
         crate::submitzones::to(crate::submitzones::Place::TextureSend);
         self.texture_send(this_submission);
+        stage.reset();
         // Buffer objects (`crate::bufobj`, diagnostics): the lists that used
         // one while a write lock on it was open, against the lock now; and
         // the check's sweep, once a frame.
@@ -16713,6 +17006,7 @@ impl Host {
         }
         #[cfg(feature = "diagnostics")]
         crate::bufobj::check::sweep();
+        stage.record(SubmitStage::OpenUses);
         // Taken buffers' and buffer objects' bytes
         // (`crate::shadow::owned_sends`): up ahead of everything.
         crate::submitzones::to(crate::submitzones::Place::SmallSend);
@@ -16740,6 +17034,7 @@ impl Host {
         if !crate::perf_flags::opt_copy_batch() {
             crate::sparse::send(self);
         }
+        stage.record(SubmitStage::SmallSend);
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
         let back = declared_writes(runs);
         let card = self.card_before(runs, &back, flown);
@@ -16800,6 +17095,7 @@ impl Host {
         } else {
             None
         };
+        stage.record(SubmitStage::CardBefore);
         if late {
             crate::submitzones::to(crate::submitzones::Place::Execute);
             let signalled = crate::submitzones::host(|| {
@@ -16909,6 +17205,7 @@ impl Host {
                 }
             });
             self.card_sent(queue);
+            stage.record(SubmitStage::Execute);
             crate::submitzones::to(crate::submitzones::Place::After);
             let (marks, fence) = match signalled {
                 Ok(sent) => sent,
@@ -16966,7 +17263,9 @@ impl Host {
                 sent_at: crate::cardzones::sent_at(),
             };
             working(was_working);
+            stage.record(SubmitStage::After);
             self.mips_early_send();
+            stage.record(SubmitStage::MipsEarly);
             return Some(sent);
         }
         // Diagnostics: each list on its own, timed (`LARP_GPU_TIMING`).
@@ -21870,6 +22169,7 @@ impl Meter {
             }
             crate::reflex::line();
             crate::cardzones::report();
+            submit_stage_line(line_frames.max(1.0));
             crate::mesh_rest::line(line_frames.max(1.0));
             crate::shadow::memory_line();
             crate::descriptor::fill_line();
