@@ -829,15 +829,18 @@ pub fn hand_out(range: &Range) -> u64 {
         loaded: None,
     };
     let mips = levels_of(&record);
-    with_mips(|m| {
+    let mut evicted = Vec::new();
+    let handle = with_mips(|m| {
         open_change(&mut m.store, &mut record, range.first, (range.first, mips.max(range.first)));
-        insert(m, record)
-    })
+        insert(m, record, &mut evicted)
+    });
+    drop(evicted);
+    handle
 }
 
 /// `record` under a handle of its own: [`HANDLE`] (no record's) when every
 /// index is in use.
-fn insert(m: &mut Mips, record: Record) -> u64 {
+fn insert(m: &mut Mips, record: Record, evicted: &mut Vec<Arc<Hosted>>) -> u64 {
     let index = match m.free.pop_front() {
         Some(i) => i,
         None if m.slots.len() < 1 << INDEX_BITS => {
@@ -846,7 +849,7 @@ fn insert(m: &mut Mips, record: Record) -> u64 {
         }
         None => {
             premise(UNKNOWN, || "every handle index is in use: a handle of no record is handed out".into());
-            let_go(&mut m.store, &record);
+            let_go(&mut m.store, &record, evicted);
             return HANDLE;
         }
     };
@@ -993,6 +996,7 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
 /// once if there is none.
 pub fn issued(handle: u64) {
     let mut ahead = Vec::new();
+    let mut evicted = Vec::new();
     with_mips(|m| {
         if let Err(kind) = mip_record(m, handle).map(|_| ()) {
             return premise(kind, || format!("issued({handle:#x})"));
@@ -1002,8 +1006,9 @@ pub fn issued(handle: u64) {
             Some(c) => c.issued = true,
             None => return premise(NO_CHANGE, || format!("issued({handle:#x}) with no change open")),
         }
-        advance(&mut m.store, handle, r, &mut ahead);
+        advance(&mut m.store, handle, r, &mut ahead, &mut evicted);
     });
+    drop(evicted);
     push_ahead(ahead);
 }
 
@@ -1023,6 +1028,7 @@ pub fn reads_pending(handle: u64) -> bool {
 /// The handle is the title's no longer. Its texture is freed when no
 /// submission in flight can read it and no slot shows it.
 pub fn release(handle: u64) {
+    let mut evicted = Vec::new();
     with_mips(|m| {
         let pending = match mip_record(m, handle) {
             Ok(r) => r.changes.iter().any(|c| c.open > 0),
@@ -1033,22 +1039,23 @@ pub fn release(handle: u64) {
         }
         add(RELEASED, 1);
         if let Ok(r) = record_in(&mut m.slots, handle) {
-            let_go(&mut m.store, r);
+            let_go(&mut m.store, r, &mut evicted);
         }
         free(m, handle);
     });
+    drop(evicted);
 }
 
 /// The store's textures `r` uses (its found changes', the one it shows) are
 /// let go: those no other user holds are kept ([`Store::release`]).
-fn let_go(store: &mut Store, r: &Record) {
+fn let_go(store: &mut Store, r: &Record, evicted: &mut Vec<Arc<Hosted>>) {
     for c in r.changes.iter().filter(|c| c.found) {
         if let (Some(name), Some(hosted)) = (c.name, &c.hosted) {
-            store.release(name, hosted);
+            store.release(name, hosted, evicted);
         }
     }
     if let (Some(name), Some((_, _, hosted))) = (r.shown_name, &r.shown) {
-        store.release(name, hosted);
+        store.release(name, hosted, evicted);
     }
 }
 
@@ -1189,6 +1196,7 @@ pub fn landed(into: Destination, ok: bool) {
     }
     type Image = Option<(Option<larp_formats::texture::Layout>, u32)>;
     let mut ahead_early = Vec::new();
+    let mut evicted_early = Vec::new();
     let complete = with_mips(|m| {
         // The hold keeps the memory, so no other buffer starts at its
         // address: the entry there, if any, is the hold's buffer. None: every
@@ -1252,9 +1260,10 @@ pub fn landed(into: Destination, ok: bool) {
         }
         // (Nothing to detile: the change goes on without it.)
         c.open -= 1;
-        advance(&mut m.store, handle, r, &mut ahead_early);
+        advance(&mut m.store, handle, r, &mut ahead_early, &mut evicted_early);
         None
     });
+    drop(evicted_early);
     push_ahead(ahead_early);
     let Some((b, work)) = complete else { return };
     let handle = b.handle;
@@ -1310,6 +1319,7 @@ pub fn landed(into: Destination, ok: bool) {
     // holds it.
     drop(b);
     let mut ahead = Vec::new();
+    let mut evicted = Vec::new();
     with_mips(|m| {
         let Ok(r) = record_in(&mut m.slots, handle) else { return };
         // Queued under the handles' lock, before a completion it allows.
@@ -1328,8 +1338,9 @@ pub fn landed(into: Destination, ok: bool) {
         mark_pieces(&mut c.done, d.done.into_iter().filter(|&(_, slice)| slice < slices));
         c.hashes.extend(d.hashes.into_iter().map(|(piece, hash)| (piece, (hash, origin.0, origin.1))));
         c.open -= 1;
-        advance(&mut m.store, handle, r, &mut ahead);
+        advance(&mut m.store, handle, r, &mut ahead, &mut evicted);
     });
+    drop(evicted);
     push_ahead(ahead);
 }
 
@@ -1679,10 +1690,16 @@ fn cpu_image_of(r: &mut Record, shape: &Shape) -> Option<CpuImage> {
 
 /// Completes `r`'s changes that are complete, oldest first: each only once
 /// the one before it is.
-fn advance(store: &mut Store, handle: u64, r: &mut Record, ahead: &mut Vec<Weak<Hosted>>) {
+fn advance(
+    store: &mut Store,
+    handle: u64,
+    r: &mut Record,
+    ahead: &mut Vec<Weak<Hosted>>,
+    evicted: &mut Vec<Arc<Hosted>>,
+) {
     while r.changes.front().is_some_and(|c| c.issued && c.open == 0) {
         let Some(c) = r.changes.pop_front() else { break };
-        complete(store, handle, r, c, ahead);
+        complete(store, handle, r, c, ahead, evicted);
     }
 }
 
@@ -1693,17 +1710,24 @@ fn advance(store: &mut Store, handle: u64, r: &mut Record, ahead: &mut Vec<Weak<
 /// holds every piece of its levels; the texture shown before is let go
 /// ([`Store::release`]). A change found in the store shows its texture with
 /// no copy (module comment, "Kept textures": the order).
-fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change, ahead: &mut Vec<Weak<Hosted>>) {
+fn complete(
+    store: &mut Store,
+    handle: u64,
+    r: &mut Record,
+    c: Change,
+    ahead: &mut Vec<Weak<Hosted>>,
+    evicted: &mut Vec<Arc<Hosted>>,
+) {
     let (Some(shape), Some(hosted)) = (c.shape, c.hosted) else { return };
     if c.found {
         let Some(name) = c.name else { return };
         // The texture it shows already: the change's hold is let go.
         if r.shown.as_ref().is_some_and(|(_, _, h)| Arc::ptr_eq(h, &hosted)) {
-            store.release(name, &hosted);
+            store.release(name, &hosted, evicted);
             return;
         }
         exchange(handle, r, c.first, shape.clone(), hosted.clone(), Vec::new(), ahead);
-        release_shown(store, r);
+        release_shown(store, r, evicted);
         r.shown = Some((c.first, shape, hosted));
         (r.shown_name, r.shown_whole, r.shown_hashes) = (Some(name), true, c.found_hashes);
         return;
@@ -1771,17 +1795,17 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change, ahead: &m
     exchange(handle, r, c.first, shape.clone(), hosted.clone(), ops, ahead);
     let hashes = kept_check().then(|| Arc::new(hashes));
     let indexed = match c.name {
-        Some(name) if whole => store.enter(name, r.key, &hosted, hashes.clone()).then_some(name),
+        Some(name) if whole => store.enter(name, r.key, &hosted, hashes.clone(), evicted).then_some(name),
         _ => None,
     };
-    release_shown(store, r);
+    release_shown(store, r, evicted);
     r.shown = Some((c.first, shape, hosted));
     (r.shown_name, r.shown_whole, r.shown_hashes) = (indexed, whole, hashes);
 }
 
-fn release_shown(store: &mut Store, r: &Record) {
+fn release_shown(store: &mut Store, r: &Record, evicted: &mut Vec<Arc<Hosted>>) {
     if let (Some(name), Some((_, _, hosted))) = (r.shown_name, &r.shown) {
-        store.release(name, hosted);
+        store.release(name, hosted, evicted);
     } else {
         notify_unstored_release(r);
     }
@@ -1931,7 +1955,14 @@ impl Store {
     /// handle its user, unless a texture of the name has users already (it
     /// was read again while another was on its way: shown, not indexed). A
     /// kept one of the name is dropped for it.
-    fn enter(&mut self, name: Name, key: [u32; 14], hosted: &Arc<Hosted>, hashes: Option<Arc<Hashes>>) -> bool {
+    fn enter(
+        &mut self,
+        name: Name,
+        key: [u32; 14],
+        hosted: &Arc<Hosted>,
+        hashes: Option<Arc<Hashes>>,
+        evicted: &mut Vec<Arc<Hosted>>,
+    ) -> bool {
         if let Some(s) = self.by_name.get(&name) {
             if s.users > 0 {
                 add(NOT_INDEXED, 1);
@@ -1942,21 +1973,29 @@ impl Store {
             notify_pooled_release(&s.hosted);
             add(SUPERSEDED, 1);
         }
-        self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes });
+        if let Some(old) =
+            self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes })
+        {
+            evicted.push(old.hosted);
+        }
         true
     }
 
     /// One user of `name`'s texture `hosted` lets it go (a handle released,
     /// another texture shown in its place, a found change discarded). With
     /// none left it is kept, if the host made it; else it leaves the store.
-    fn release(&mut self, name: Name, hosted: &Arc<Hosted>) {
+    /// Any evicted `Arc<Hosted>` handles are appended to `evicted` so the
+    /// caller drops them AFTER releasing `MIPS`.
+    fn release(&mut self, name: Name, hosted: &Arc<Hosted>, evicted: &mut Vec<Arc<Hosted>>) {
         let Some(s) = self.by_name.get_mut(&name).filter(|s| Arc::ptr_eq(&s.hosted, hosted)) else { return };
         s.users = s.users.saturating_sub(1);
         if s.users > 0 {
             return;
         }
         let Some(bytes) = s.hosted.bytes() else {
-            self.by_name.remove(&name);
+            if let Some(old) = self.by_name.remove(&name) {
+                evicted.push(old.hosted);
+            }
             return;
         };
         self.tick += 1;
@@ -1964,7 +2003,7 @@ impl Store {
         self.kept.insert(self.tick, name);
         self.kept_bytes += bytes;
         add(KEPT_ENTERED, 1);
-        self.trim();
+        self.trim(evicted);
     }
 
     /// Drops kept textures, least recently kept first, until the host
@@ -1973,7 +2012,9 @@ impl Store {
     /// not have gone yet count as free). With no budget reported, nothing
     /// is kept. The card is queried once a frame. The ceiling is enforced
     /// at every keep because a frame can release tens of textures.
-    fn trim(&mut self) {
+    /// Evicted `Arc<Hosted>` handles are collected in `evicted` so the caller
+    /// drops them AFTER releasing `MIPS`.
+    fn trim(&mut self, evicted: &mut Vec<Arc<Hosted>>) {
         if self.kept.is_empty() {
             return;
         }
@@ -1983,7 +2024,7 @@ impl Store {
         if self.looked == Some(frame) {
             self.limit = self.limit.min(kept_limit_under(self.ceiling, pressure));
             self.floor = self.floor.map(|f| f.min(self.limit));
-            self.trim_to_limit(frame);
+            self.trim_to_limit(frame, evicted);
             return;
         }
         self.looked = Some(frame);
@@ -1997,7 +2038,7 @@ impl Store {
             self.ceiling = kept_limit(None, kept_cap());
             self.limit = kept_limit_under(self.ceiling, pressure);
             self.floor = None;
-            self.trim_to_limit(frame);
+            self.trim_to_limit(frame, evicted);
             return;
         };
         let target = f.target();
@@ -2006,7 +2047,7 @@ impl Store {
         self.limit = kept_limit_under(self.ceiling, pressure);
         let floor = kept_floor(self.limit, f.used, target, f.budget);
         self.floor = Some(floor);
-        self.trim_to_limit(frame);
+        self.trim_to_limit(frame, evicted);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         if asked == 0 {
             return;
@@ -2017,7 +2058,7 @@ impl Store {
         };
         let mut short = kept_deficit(asked, going, holes);
         while short > 0 && self.kept_bytes > floor {
-            let Some(bytes) = self.drop_oldest(frame) else { break };
+            let Some(bytes) = self.drop_oldest(frame, evicted) else { break };
             short = short.saturating_sub(bytes);
         }
     }
@@ -2029,19 +2070,20 @@ impl Store {
         self.floor.map_or(self.limit, |f| f.min(self.limit))
     }
 
-    fn trim_to_limit(&mut self, frame: u64) {
+    fn trim_to_limit(&mut self, frame: u64, evicted: &mut Vec<Arc<Hosted>>) {
         let cap = self.effective_cap();
         while cap == 0 || self.kept_bytes > cap {
-            if self.drop_oldest(frame).is_none() {
+            if self.drop_oldest(frame, evicted).is_none() {
                 break;
             }
         }
     }
 
     /// The kept textures `which` picks leave the store (counted, as
-    /// [`Store::drop_oldest`]'s): how many.
+    /// [`Store::drop_oldest`]'s): how many. Evicted `Arc<Hosted>` handles are
+    /// collected in `evicted` for deferred drop outside `MIPS`.
     /// (LarpCity PR #5691: heap compaction.)
-    fn drop_where(&mut self, frame: u64, which: impl Fn(&Stored) -> bool) -> u64 {
+    fn drop_where(&mut self, frame: u64, which: impl Fn(&Stored) -> bool, evicted: &mut Vec<Arc<Hosted>>) -> u64 {
         let picked: Vec<u64> = self
             .kept
             .iter()
@@ -2051,7 +2093,9 @@ impl Store {
         let mut dropped = 0;
         for since in picked {
             if let Some(name) = self.kept.remove(&since) {
-                self.drop_named(frame, name);
+                if let Some((hosted, _)) = self.drop_named_deferred(frame, name) {
+                    evicted.push(hosted);
+                }
                 dropped += 1;
             }
         }
@@ -2059,10 +2103,13 @@ impl Store {
     }
 
     /// The least recently kept texture leaves the store (counted): its
-    /// bytes, none with nothing kept.
-    fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
+    /// bytes, none with nothing kept. Its `Arc<Hosted>` is pushed to `evicted`
+    /// so the caller drops it AFTER releasing `MIPS`.
+    fn drop_oldest(&mut self, frame: u64, evicted: &mut Vec<Arc<Hosted>>) -> Option<u64> {
         let (_, name) = self.kept.pop_first()?;
-        self.drop_named(frame, name)
+        let (hosted, bytes) = self.drop_named_deferred(frame, name)?;
+        evicted.push(hosted);
+        Some(bytes)
     }
 
     /// Immediately enforces commit pressure `pressure` on the kept store without
@@ -2081,15 +2128,15 @@ impl Store {
             let Some((_, name)) = self.kept.pop_first() else {
                 break;
             };
-            if let Some(hosted) = self.drop_named_deferred(frame, name) {
+            if let Some((hosted, _)) = self.drop_named_deferred(frame, name) {
                 evicted.push(hosted);
             }
         }
     }
 
     /// Kept texture `name`, out of [`Store::kept`] already, leaves the store
-    /// (counted) and returns its `Arc<Hosted>` for deferred drop outside `MIPS`.
-    fn drop_named_deferred(&mut self, frame: u64, name: Name) -> Option<Arc<Hosted>> {
+    /// (counted) and returns `(Arc<Hosted>, bytes)` for deferred drop outside `MIPS`.
+    fn drop_named_deferred(&mut self, frame: u64, name: Name) -> Option<(Arc<Hosted>, u64)> {
         let s = self.by_name.remove(&name)?;
         notify_pooled_release(&s.hosted);
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
@@ -2098,22 +2145,7 @@ impl Store {
         add(DROPPED_BYTES, s.bytes);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
-        Some(s.hosted)
-    }
-
-    /// Kept texture `name`, out of [`Store::kept`] already, leaves the store
-    /// (counted): its bytes.
-    /// (LarpCity PR #5691: heap compaction.)
-    fn drop_named(&mut self, frame: u64, name: Name) -> Option<u64> {
-        let s = self.by_name.remove(&name)?;
-        notify_pooled_release(&s.hosted);
-        self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
-        self.going.push_back((crate::host::started(), frame, s.bytes));
-        add(DROPPED, 1);
-        add(DROPPED_BYTES, s.bytes);
-        crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
-        crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
-        Some(s.bytes)
+        Some((s.hosted, s.bytes))
     }
 }
 
@@ -2493,10 +2525,12 @@ pub(crate) fn submission() {
     if LAST_TRIM_FRAME.load(Relaxed) == frame || LAST_TRIM_FRAME.swap(frame, Relaxed) == frame {
         return;
     }
+    let mut evicted = Vec::new();
     {
         let _zone = larp_tracy::zone!("mips: trim before copies");
-        with_mips(|m| m.store.trim());
+        with_mips(|m| m.store.trim(&mut evicted));
     }
+    drop(evicted);
     check_compaction(frame);
     check_places(frame);
 }
@@ -2799,24 +2833,32 @@ fn check_compaction(frame: u64) {
     // Under pressure we can retry on the next frame if a worker is
     // publishing a change. Never stall a submission for optional upkeep.
     let mut ahead = Vec::new();
+    let mut evicted = Vec::new();
     {
         if let Ok(mut guard) = MIPS.try_lock()
             && let Some(m) = guard.as_mut()
         {
             let _zone = larp_tracy::zone!("mips: compact sparse heaps");
-            let moved = compact(m, &sparse, card_over, &mut ahead);
+            let moved = compact(m, &sparse, card_over, &mut ahead, &mut evicted);
             gate.scanned(frame, flight, moved);
         }
     }
+    drop(evicted);
     push_ahead(ahead);
 }
 
-fn compact(m: &mut Mips, sparse: &[u64], card_over: bool, ahead: &mut Vec<Weak<Hosted>>) -> usize {
+fn compact(
+    m: &mut Mips,
+    sparse: &[u64],
+    card_over: bool,
+    ahead: &mut Vec<Weak<Hosted>>,
+    evicted: &mut Vec<Arc<Hosted>>,
+) -> usize {
     let Some(host) = crate::host::host() else { return 0 };
     let rank = |heap: u64| sparse.iter().position(|&h| h == heap);
     // Kept textures there go first: nothing shows them.
     let frame = crate::frame::current();
-    let dropped = m.store.drop_where(frame, |s| rank(s.hosted.heap()).is_some());
+    let dropped = m.store.drop_where(frame, |s| rank(s.hosted.heap()).is_some(), evicted);
     COMPACTED[2].fetch_add(dropped, Relaxed);
     // The shown textures there, by texture: the handles showing each.
     struct Group {
@@ -3097,8 +3139,9 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
         }),
     }
     let mut ahead = Vec::new();
+    let mut evicted = Vec::new();
     let handle = with_mips(|m| {
-        let handle = insert(m, record);
+        let handle = insert(m, record, &mut evicted);
         if handle == HANDLE {
             return handle;
         }
@@ -3115,6 +3158,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
         }
         handle
     });
+    drop(evicted);
     push_ahead(ahead);
     if handle != HANDLE {
         NOTES.with(|n| n.borrow_mut().push((handle, l.memory, l.size as usize)));
@@ -4329,5 +4373,58 @@ mod bare_object_tests {
         assert!(ahead_allowed_under(Normal));
         assert!(ahead_allowed_under(Tight));
         assert!(!ahead_allowed_under(Critical));
+    }
+
+    #[test]
+    fn store_trim_to_limit_and_drop_oldest_defer_hosted_drops() {
+        let mut store = Store { ceiling: 100, limit: 100, floor: Some(100), ..Store::default() };
+        let h1 = Arc::new(Hosted::described(Default::default(), [0; 14], 0));
+        let h2 = Arc::new(Hosted::described(Default::default(), [0; 14], 0));
+        let h3 = Arc::new(Hosted::described(Default::default(), [0; 14], 0));
+        let n1 = Name { path: 1, index: 1, first: 0 };
+        let n2 = Name { path: 1, index: 2, first: 0 };
+        let n3 = Name { path: 1, index: 3, first: 0 };
+
+        for (tick, (name, hosted, bytes)) in
+            [(1, (n1, h1.clone(), 40)), (2, (n2, h2.clone(), 40)), (3, (n3, h3.clone(), 40))]
+        {
+            store.by_name.insert(
+                name,
+                Stored { hosted, key: [0; 14], users: 0, since: tick, bytes, hashes: None },
+            );
+            store.kept.insert(tick, name);
+            store.kept_bytes += bytes;
+        }
+        let w1 = Arc::downgrade(&h1);
+        let w2 = Arc::downgrade(&h2);
+        let w3 = Arc::downgrade(&h3);
+        drop(h1);
+        drop(h2);
+        drop(h3);
+
+        // Trim 120 -> <= 80: oldest (n1) evicted into `evicted`, still alive until caller drops it.
+        store.limit = 80;
+        store.floor = Some(80);
+        let mut evicted = Vec::new();
+        store.trim_to_limit(10, &mut evicted);
+        assert_eq!(store.kept_bytes, 80);
+        assert_eq!(store.kept.len(), 2);
+        assert_eq!(evicted.len(), 1);
+        assert!(w1.upgrade().is_some(), "evicted Hosted must stay alive until dropped outside MIPS");
+        assert!(w2.upgrade().is_some());
+        assert!(w3.upgrade().is_some());
+
+        // Dropping `evicted` releases the last Arc reference off-lock.
+        evicted.clear();
+        assert!(w1.upgrade().is_none());
+
+        // Direct drop_oldest evicts n2 next (LRU order) and defers its drop.
+        assert_eq!(store.drop_oldest(11, &mut evicted), Some(40));
+        assert_eq!(store.kept_bytes, 40);
+        assert_eq!(evicted.len(), 1);
+        assert!(w2.upgrade().is_some());
+        evicted.clear();
+        assert!(w2.upgrade().is_none());
+        assert!(w3.upgrade().is_some());
     }
 }

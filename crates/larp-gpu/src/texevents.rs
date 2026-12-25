@@ -1369,14 +1369,29 @@ impl Late {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReadMode {
+    /// Background speculative worker (`larp-textures`): respects `BOUND`, skips
+    /// items already `Bytes::Reading`.
+    Background,
+    /// Urgent parallel drain helper (Phase 1): ignores `BOUND`, counts as drain,
+    /// skips items already `Bytes::Reading` so threads never stall on each other
+    /// while other items remain unread.
+    DrainNoWait,
+    /// Authoritative drain wait (Phase 2): ignores `BOUND`, waits on
+    /// `late.settled` until any in-flight `Bytes::Reading` finishes.
+    DrainWait,
+}
+
 /// Reads and detiles `late`'s bytes unless that is done, being done by the
-/// other reader (a drain then waits for it) or of no use any more.
-/// `by_drain`: a drain reads what the texture thread has not reached; the
-/// texture thread leaves an upload over the upload bound to the drain.
-fn read_late(late: &Late, by_drain: bool) {
+/// other reader (a drain then waits for it in [`ReadMode::DrainWait`]) or of
+/// no use any more.
+fn read_late(late: &Late, mode: ReadMode) {
+    let by_drain = mode != ReadMode::Background;
+    let wait_reading = mode == ReadMode::DrainWait;
     {
         let mut state = late.state();
-        while by_drain && matches!(*state, Bytes::Reading) {
+        while wait_reading && matches!(*state, Bytes::Reading) {
             state = late.settled.wait(state).unwrap_or_else(|e| e.into_inner());
         }
         if !matches!(*state, Bytes::Waiting) {
@@ -1576,6 +1591,28 @@ impl<T: Send + 'static> WorkerPool<T> {
         self.shared.more.notify_one();
         true
     }
+
+    pub(crate) fn push_front_batch(&self, items: impl IntoIterator<Item = T>) {
+        let mut pushed = 0usize;
+        {
+            let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.closed {
+                return;
+            }
+            for item in items {
+                if let Some(max) = self.max_queue
+                    && st.queue.len() >= max
+                {
+                    break;
+                }
+                st.queue.push_front(item);
+                pushed += 1;
+            }
+        }
+        if pushed > 0 {
+            self.shared.more.notify_all();
+        }
+    }
 }
 
 impl<T> Drop for WorkerPool<T> {
@@ -1591,16 +1628,72 @@ impl<T> Drop for WorkerPool<T> {
     }
 }
 
-/// Hands `late` to a small pool of texture worker threads (started on first
-/// use) so streamed textures detile across cores ahead of submissions.
-/// Without the pool the drain reads them.
-fn send_late(late: &Arc<Late>) {
-    static POOL: OnceLock<Option<WorkerPool<Arc<Late>>>> = OnceLock::new();
-    let pool = POOL.get_or_init(|| {
+/// Shared lock-free cursor allowing `larp-textures` workers and the submit
+/// thread to cooperatively drain a batch of unread uploads without blocking
+/// on worker availability.
+struct DrainBatch<T> {
+    items: Vec<T>,
+    next: std::sync::atomic::AtomicUsize,
+}
+
+impl<T> DrainBatch<T> {
+    fn new(items: Vec<T>) -> Arc<Self> {
+        Arc::new(Self { items, next: std::sync::atomic::AtomicUsize::new(0) })
+    }
+
+    fn work(&self, mut handle: impl FnMut(&T)) {
+        loop {
+            let i = self.next.fetch_add(1, Relaxed);
+            let Some(item) = self.items.get(i) else { break };
+            handle(item);
+        }
+    }
+}
+
+/// Cooperatively drains `items` across `pool` workers (pushed urgently to the
+/// front of the queue) and the calling thread. If `pool` is absent or all
+/// workers are busy/paused, the calling thread still completes every item
+/// without blocking on workers.
+fn drain_parallel<T: Send + Sync + 'static, J: Send + 'static>(
+    items: Vec<T>,
+    pool: Option<&WorkerPool<J>>,
+    make_job: impl Fn(Arc<DrainBatch<T>>) -> J,
+    work_nowait: impl Fn(&T),
+    finish_wait: impl Fn(&T),
+) {
+    if items.is_empty() {
+        return;
+    }
+    if items.len() == 1 {
+        finish_wait(&items[0]);
+        return;
+    }
+    let batch = DrainBatch::new(items);
+    if let Some(pool) = pool {
+        let helpers = pool.worker_count().min(batch.items.len() - 1);
+        if helpers > 0 {
+            pool.push_front_batch((0..helpers).map(|_| make_job(batch.clone())));
+        }
+    }
+    batch.work(&work_nowait);
+    for item in &batch.items {
+        finish_wait(item);
+    }
+}
+
+enum TextureJob {
+    Background(Arc<Late>),
+    Drain(Arc<DrainBatch<Arc<Late>>>),
+}
+
+fn late_pool() -> Option<&'static WorkerPool<TextureJob>> {
+    static POOL: OnceLock<Option<WorkerPool<TextureJob>>> = OnceLock::new();
+    POOL.get_or_init(|| {
         let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
         let count = texevent_threads_for(logical);
-        match WorkerPool::start(count, "larp-textures", None, crate::host::frame_thread, |next: Arc<Late>| {
-            read_late(&next, false);
+        match WorkerPool::start(count, "larp-textures", None, crate::host::frame_thread, |job: TextureJob| match job {
+            TextureJob::Background(next) => read_late(&next, ReadMode::Background),
+            TextureJob::Drain(batch) => batch.work(|late| read_late(late, ReadMode::DrainNoWait)),
         }) {
             Ok(pool) => {
                 tracing::info!(workers = pool.worker_count(), "texture events: texture worker pool started");
@@ -1611,9 +1704,16 @@ fn send_late(late: &Arc<Late>) {
                 None
             }
         }
-    });
-    if let Some(pool) = pool {
-        let _ = pool.push(late.clone());
+    })
+    .as_ref()
+}
+
+/// Hands `late` to a small pool of texture worker threads (started on first
+/// use) so streamed textures detile across cores ahead of submissions.
+/// Without the pool the drain reads them.
+fn send_late(late: &Arc<Late>) {
+    if let Some(pool) = late_pool() {
+        let _ = pool.push(TextureJob::Background(late.clone()));
     }
 }
 
@@ -4420,9 +4520,13 @@ pub(crate) fn take() -> Option<Drained> {
             let unread = |p: &&Pending| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading);
             q.uploads.iter().filter(unread).map(|p| p.late.clone()).collect()
         });
-        for late in &unread {
-            read_late(late, true);
-        }
+        drain_parallel(
+            unread,
+            late_pool(),
+            TextureJob::Drain,
+            |late| read_late(late, ReadMode::DrainNoWait),
+            |late| read_late(late, ReadMode::DrainWait),
+        );
         let taken = with_queue(|q| {
             if q.uploads.iter().any(|p| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading)) {
                 return None;
@@ -5717,7 +5821,7 @@ mod worker_pool_tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Barrier, Mutex, OnceLock};
 
-    use super::{HostedMaking, WorkerPool, texevent_threads_for};
+    use super::{DrainBatch, HostedMaking, WorkerPool, drain_parallel, texevent_threads_for};
 
     #[test]
     fn texevent_threads_scale_with_logical_cores() {
@@ -5989,6 +6093,98 @@ mod worker_pool_tests {
         );
         assert_eq!(again, None);
         assert_eq!(not_made.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn drain_parallel_helps_with_workers_and_never_deadlocks_if_pool_absent_or_blocked() {
+        // 1. Absent pool: calling thread completes all items cleanly.
+        let items: Vec<Arc<AtomicUsize>> = (0..16).map(|_| Arc::new(AtomicUsize::new(0))).collect();
+        drain_parallel::<Arc<AtomicUsize>, Arc<DrainBatch<Arc<AtomicUsize>>>>(
+            items.clone(),
+            None,
+            |b| b,
+            |slot| {
+                slot.fetch_add(1, Ordering::SeqCst);
+            },
+            |slot| {
+                assert_eq!(slot.load(Ordering::SeqCst), 1);
+            },
+        );
+        assert!(items.iter().all(|s| s.load(Ordering::SeqCst) == 1));
+
+        // 2. Blocked worker pool: sole worker is parked on a barrier in an unrelated job;
+        //    calling thread must still finish every item with zero deadlock.
+        enum Job {
+            Park(Arc<Barrier>, Arc<Barrier>),
+            Drain(Arc<DrainBatch<Arc<AtomicUsize>>>),
+        }
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        {
+            let pool = WorkerPool::start(1, "larp-drain-blocked-test", None, || {}, |job: Job| match job {
+                Job::Park(e, r) => {
+                    e.wait();
+                    r.wait();
+                }
+                Job::Drain(batch) => batch.work(|slot| {
+                    slot.fetch_add(1, Ordering::SeqCst);
+                }),
+            })
+            .expect("blocked test pool should start");
+            assert!(pool.push(Job::Park(entered.clone(), release.clone())));
+            entered.wait();
+
+            let blocked_items: Vec<Arc<AtomicUsize>> = (0..12).map(|_| Arc::new(AtomicUsize::new(0))).collect();
+            drain_parallel(
+                blocked_items.clone(),
+                Some(&pool),
+                Job::Drain,
+                |slot| {
+                    slot.fetch_add(1, Ordering::SeqCst);
+                },
+                |slot| {
+                    assert_eq!(slot.load(Ordering::SeqCst), 1);
+                },
+            );
+            assert!(blocked_items.iter().all(|s| s.load(Ordering::SeqCst) == 1));
+            // Now unblock worker; stale Drain(batch) job must be an instant no-op.
+            release.wait();
+        }
+
+        // 3. Live 4-worker pool: push_front_batch lets workers help drain all items exactly once.
+        let live_items: Vec<Arc<AtomicUsize>> = (0..64).map(|_| Arc::new(AtomicUsize::new(0))).collect();
+        let worker_hits = Arc::new(AtomicUsize::new(0));
+        {
+            let hits = worker_hits.clone();
+            let pool = WorkerPool::start(
+                4,
+                "larp-drain-live-test",
+                None,
+                || {},
+                move |batch: Arc<DrainBatch<Arc<AtomicUsize>>>| {
+                    batch.work(|slot| {
+                        hits.fetch_add(1, Ordering::Relaxed);
+                        slot.fetch_add(1, Ordering::SeqCst);
+                    });
+                },
+            )
+            .expect("live drain test pool should start");
+            drain_parallel(
+                live_items.clone(),
+                Some(&pool),
+                |b| b,
+                |slot| {
+                    slot.fetch_add(1, Ordering::SeqCst);
+                },
+                |slot| {
+                    // In real code `finish_wait` waits on `Bytes::Reading`; here ensure completion.
+                    while slot.load(Ordering::SeqCst) == 0 {
+                        std::thread::yield_now();
+                    }
+                },
+            );
+        }
+        assert!(live_items.iter().all(|s| s.load(Ordering::SeqCst) == 1));
     }
 }
 
