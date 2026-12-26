@@ -3459,15 +3459,21 @@ struct Header {
 ///   - For updatable bottom-level structures (`!top && (ALLOW_UPDATE | PERFORM_UPDATE)`),
 ///     replaces `PREFER_FAST_TRACE` (`0x04`) with `PREFER_FAST_BUILD` (`0x08`), preventing
 ///     Arc B580 `0x27` (`ALLOW_UPDATE | ALLOW_COMPACTION | PREFER_FAST_TRACE |
-///     PERFORM_UPDATE`) GPU hangs while leaving static BLASes and non-Intel GPUs unchanged.
+///     PERFORM_UPDATE`) GPU hangs while leaving other updatable flags and non-Intel GPUs unchanged.
+///   - On native Windows Arc B580 (`is_b580`, device `0xe20b` and not Wine), promotes exact
+///     static compactable fast-build BLASes (`0x0a`, `ALLOW_COMPACTION | PREFER_FAST_BUILD`) to
+///     `0x06` (`ALLOW_COMPACTION | PREFER_FAST_TRACE`), leaving all other static BLAS flags
+///     unchanged.
 #[inline]
-fn normalize_build_flags(top: bool, flags: u32, is_intel: bool) -> u32 {
+fn normalize_build_flags(top: bool, flags: u32, is_intel: bool, is_b580: bool) -> u32 {
     let mut flags = flags & 0x3F;
     if is_intel {
         if top {
             flags = (flags & !0x08) | 0x04;
         } else if (flags & (ALLOW_UPDATE | 0x20) != 0) && (flags & 0x04 != 0) {
             flags = (flags & !0x04) | 0x08;
+        } else if is_b580 && flags == 0x0a {
+            flags = 0x06;
         }
     }
     flags
@@ -3483,7 +3489,9 @@ fn header(at: u64) -> Result<Header, Refusal> {
         return Err(Refusal::Layout);
     }
     let top = kind == 0;
-    Ok(Header { top, flags: normalize_build_flags(top, flags, crate::host::is_intel()), count, descs })
+    let is_intel = crate::host::is_intel();
+    let is_b580 = !crate::host::on_wine() && is_intel && crate::host::host_device_id() == 0xe20b;
+    Ok(Header { top, flags: normalize_build_flags(top, flags, is_intel, is_b580), count, descs })
 }
 
 /// A geometry description as the host builds it, from its 56 bytes alone ([`describe`]), and
@@ -4281,6 +4289,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         job_index: usize,
         dest: u64,
         top: bool,
+        used_batch_bottoms: bool,
         version: u64,
         plan: JobPlan,
         resource: ID3D12Resource,
@@ -4524,6 +4533,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             job_index: k,
             dest: job.dest,
             top: job.top,
+            used_batch_bottoms: job.top && !batch_bottoms.is_empty(),
             version,
             plan,
             resource,
@@ -4606,11 +4616,13 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         let mut replaced: Vec<Structure> = Vec::new();
         let mut rejected: Vec<PlannedRecord> = Vec::new();
         let mut batch_committed_version: BTreeMap<u64, u64> = BTreeMap::new();
+        let mut rejected_bottom = false;
         for p in planned {
             let current = m.get(&p.dest).map(|s| (s.version, s.recorded.visible_to(l.id())));
             let expected_batch = p.plan.in_batch_source.and_then(|_| batch_committed_version.get(&p.dest).copied());
             let batch_dep_failed = p.plan.in_batch_source.is_some() && expected_batch.is_none();
             if batch_dep_failed
+                || should_reject_tlas_on_batch_bottom_abort(p.top, p.used_batch_bottoms, rejected_bottom)
                 || !can_commit_plan(
                     p.plan.expected_map_version,
                     expected_batch,
@@ -4620,6 +4632,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     p.plan.storage,
                 )
             {
+                if !p.top {
+                    rejected_bottom = true;
+                }
                 rejected.push(p);
                 continue;
             }
@@ -5498,6 +5513,13 @@ fn can_commit_plan(
         }
         StorageChoice::FreshLease { .. } => !(expected_version.is_some() && current.is_none()),
     }
+}
+
+/// Rejects a staged TLAS in Phase 5 if its Phase 3 instance pass saw preceding in-batch
+/// BLAS builds (`used_batch_bottoms`) and any preceding BLAS in the batch was rejected.
+#[inline]
+fn should_reject_tlas_on_batch_bottom_abort(top: bool, used_batch_bottoms: bool, rejected_bottom: bool) -> bool {
+    top && used_batch_bottoms && rejected_bottom
 }
 
 /// Whether a build with `flags` writes its compacted size (D3D12 post-build information) into
@@ -7578,36 +7600,48 @@ mod live_parts_tests {
     fn normalize_build_flags_rewrites_intel_updatable_blas_fast_trace_only() {
         use super::normalize_build_flags;
 
-        // Intel updatable BLASes replace PREFER_FAST_TRACE (0x04) with PREFER_FAST_BUILD (0x08).
-        assert_eq!(normalize_build_flags(false, 0x07, true), 0x0b);
-        assert_eq!(normalize_build_flags(false, 0x27, true), 0x2b);
-        assert_eq!(normalize_build_flags(false, 0x05, true), 0x09);
-        assert_eq!(normalize_build_flags(false, 0x25, true), 0x29);
-        // Title-private bits above bit 5 are masked before normalization.
-        assert_eq!(normalize_build_flags(false, 0x1007, true), 0x0b);
-        assert_eq!(normalize_build_flags(false, 0x1027, true), 0x2b);
-        // Already PREFER_FAST_BUILD stays unchanged.
-        assert_eq!(normalize_build_flags(false, 0x0b, true), 0x0b);
-        assert_eq!(normalize_build_flags(false, 0x2b, true), 0x2b);
+        // Intel updatable BLASes replace PREFER_FAST_TRACE (0x04) with PREFER_FAST_BUILD (0x08)
+        // on both non-B580 Intel and native B580.
+        for is_b580 in [false, true] {
+            assert_eq!(normalize_build_flags(false, 0x07, true, is_b580), 0x0b);
+            assert_eq!(normalize_build_flags(false, 0x27, true, is_b580), 0x2b);
+            assert_eq!(normalize_build_flags(false, 0x05, true, is_b580), 0x09);
+            assert_eq!(normalize_build_flags(false, 0x25, true, is_b580), 0x29);
+            // Title-private bits above bit 5 are masked before normalization.
+            assert_eq!(normalize_build_flags(false, 0x1007, true, is_b580), 0x0b);
+            assert_eq!(normalize_build_flags(false, 0x1027, true, is_b580), 0x2b);
+            // Already PREFER_FAST_BUILD stays unchanged.
+            assert_eq!(normalize_build_flags(false, 0x0b, true, is_b580), 0x0b);
+            assert_eq!(normalize_build_flags(false, 0x2b, true, is_b580), 0x2b);
+            // TLASes on Intel that already set PREFER_FAST_TRACE stay preserved.
+            for tlas_flags in [0x04, 0x05, 0x07, 0x25, 0x27] {
+                assert_eq!(normalize_build_flags(true, tlas_flags, true, is_b580), tlas_flags);
+            }
+            assert_eq!(normalize_build_flags(true, 0x1007, true, is_b580), 0x07);
+        }
 
-        // Static BLASes (!updatable) on Intel stay untouched.
+        // Static BLASes (!updatable) on non-B580 Intel (Alchemist/UMA/Wine/unknown-ID) stay untouched.
         for static_flags in [0x00, 0x02, 0x04, 0x06, 0x08, 0x0a, 0x14, 0x18] {
-            assert_eq!(normalize_build_flags(false, static_flags, true), static_flags);
+            assert_eq!(normalize_build_flags(false, static_flags, true, false), static_flags);
+        }
+        assert_eq!(normalize_build_flags(false, 0x100a, true, false), 0x0a);
+
+        // Native Windows B580 rewrites ONLY exact static BLAS 0x0a -> 0x06 (after 0x3F mask).
+        assert_eq!(normalize_build_flags(false, 0x0a, true, true), 0x06);
+        assert_eq!(normalize_build_flags(false, 0x100a, true, true), 0x06);
+        for other_static in [0x00, 0x02, 0x04, 0x06, 0x08, 0x14, 0x18] {
+            assert_eq!(normalize_build_flags(false, other_static, true, true), other_static);
         }
 
-        // TLASes on Intel that already set PREFER_FAST_TRACE stay preserved.
-        for tlas_flags in [0x04, 0x05, 0x07, 0x25, 0x27] {
-            assert_eq!(normalize_build_flags(true, tlas_flags, true), tlas_flags);
+        // Non-Intel GPUs stay untouched (only masked to 0x3F), even if is_b580 were true.
+        for flags in [0x00, 0x01, 0x02, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x14, 0x18, 0x25, 0x27, 0x29, 0x2b] {
+            assert_eq!(normalize_build_flags(false, flags, false, false), flags);
+            assert_eq!(normalize_build_flags(true, flags, false, false), flags);
+            assert_eq!(normalize_build_flags(false, flags, false, true), flags);
         }
-        assert_eq!(normalize_build_flags(true, 0x1007, true), 0x07);
-
-        // Non-Intel GPUs stay untouched (only masked to 0x3F).
-        for flags in [0x00, 0x01, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0b, 0x14, 0x18, 0x25, 0x27, 0x29, 0x2b] {
-            assert_eq!(normalize_build_flags(false, flags, false), flags);
-            assert_eq!(normalize_build_flags(true, flags, false), flags);
-        }
-        assert_eq!(normalize_build_flags(false, 0x1007, false), 0x07);
-        assert_eq!(normalize_build_flags(true, 0x1008, false), 0x08);
+        assert_eq!(normalize_build_flags(false, 0x1007, false, false), 0x07);
+        assert_eq!(normalize_build_flags(false, 0x100a, false, false), 0x0a);
+        assert_eq!(normalize_build_flags(true, 0x1008, false, false), 0x08);
     }
 
     #[test]
@@ -7639,8 +7673,9 @@ mod live_parts_tests {
             (0x1029, 0x25),
         ];
         for (input, expected) in cases {
-            assert_eq!(normalize_build_flags(true, input, true), expected, "intel TLAS {input:#x}");
-            assert_eq!(normalize_build_flags(true, input, false), input & 0x3F, "non-intel TLAS {input:#x}");
+            assert_eq!(normalize_build_flags(true, input, true, false), expected, "intel TLAS {input:#x}");
+            assert_eq!(normalize_build_flags(true, input, true, true), expected, "b580 TLAS {input:#x}");
+            assert_eq!(normalize_build_flags(true, input, false, false), input & 0x3F, "non-intel TLAS {input:#x}");
         }
     }
 }
@@ -8257,5 +8292,44 @@ mod w6b1_rt_t1_t2_tests {
         foreign_unsub.submitted.store(true, Ordering::Release);
         assert!(can_copy_source(5, 5, &foreign_unsub, 20));
         assert!(!can_copy_source(6, 5, &foreign_unsub, 20));
+    }
+
+    #[test]
+    fn phase5_rejected_bottom_aborts_dependent_tlas_only() {
+        // Pure guard matrix: only a TLAS whose Phase 3 pass saw `batch_bottoms` is rejected
+        // after a preceding BLAS in the batch failed Phase 5 commit.
+        assert!(should_reject_tlas_on_batch_bottom_abort(true, true, true));
+        assert!(!should_reject_tlas_on_batch_bottom_abort(true, false, true));
+        assert!(!should_reject_tlas_on_batch_bottom_abort(true, true, false));
+        assert!(!should_reject_tlas_on_batch_bottom_abort(true, false, false));
+        assert!(!should_reject_tlas_on_batch_bottom_abort(false, true, true));
+        assert!(!should_reject_tlas_on_batch_bottom_abort(false, false, true));
+
+        // Simulate Phase 5 batch loop:
+        // [0] independent TLAS before any BLAS (`used_batch_bottoms = false`) -> commits
+        // [1] BLAS rejected by `can_commit_plan` (concurrent free/conflict) -> sets `rejected_bottom`
+        // [2] dependent TLAS (`used_batch_bottoms = true`) -> rejected by guard
+        // [3] independent TLAS (`used_batch_bottoms = false`) -> commits
+        let batch = [
+            ("tlas_before", true, false, true),
+            ("blas_conflict", false, false, false),
+            ("tlas_dependent", true, true, true),
+            ("tlas_independent", true, false, true),
+        ];
+        let mut rejected_bottom = false;
+        let mut committed = Vec::new();
+        let mut rejected = Vec::new();
+        for (name, top, used_batch_bottoms, plan_ok) in batch {
+            if should_reject_tlas_on_batch_bottom_abort(top, used_batch_bottoms, rejected_bottom) || !plan_ok {
+                if !top {
+                    rejected_bottom = true;
+                }
+                rejected.push(name);
+                continue;
+            }
+            committed.push(name);
+        }
+        assert_eq!(committed, vec!["tlas_before", "tlas_independent"]);
+        assert_eq!(rejected, vec!["blas_conflict", "tlas_dependent"]);
     }
 }
