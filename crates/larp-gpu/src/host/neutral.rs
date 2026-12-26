@@ -12,8 +12,22 @@ use super::transition;
 /// Format of the 1x1 stand-in texture.
 pub(crate) const NEUTRAL_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R8G8B8A8_UNORM;
 
-/// Each channel byte of the mid-grey stand-in texel (`0x80` ≈ 0.502 in UNORM).
-pub(crate) const NEUTRAL_TEXEL_BYTE: u8 = 0x80;
+/// Stand-in texel: mid-grey RGB (`0x80` ≈ 0.502 in UNORM) so YCoCg and
+/// two-channel normal shaders avoid bright green, with alpha `0x00` so
+/// unstreamed RGBA smoke/particles/decals stay transparent and alpha-tested
+/// cutouts discard cleanly (MinixS `3da7f52`).
+pub(crate) const NEUTRAL_TEXEL: [u8; 4] = [0x80, 0x80, 0x80, 0x00];
+
+/// Encodes a 4-component SRV swizzle matching C++ `D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING`.
+const fn encode_shader_4_component_mapping(r: u32, g: u32, b: u32, a: u32) -> u32 {
+    const MASK: u32 = D3D12_SHADER_COMPONENT_MAPPING_MASK;
+    const SHIFT: u32 = D3D12_SHADER_COMPONENT_MAPPING_SHIFT;
+    (r & MASK)
+        | ((g & MASK) << SHIFT)
+        | ((b & MASK) << (SHIFT * 2))
+        | ((a & MASK) << (SHIFT * 3))
+        | D3D12_SHADER_COMPONENT_MAPPING_ALWAYS_SET_BIT_AVOIDING_ZEROMEM_MISTAKES
+}
 
 /// D3D12 row pitch for a 1x1 `R8G8B8A8_UNORM` upload footprint (256-byte aligned).
 pub(crate) const NEUTRAL_ROW_PITCH: u32 = 256;
@@ -38,20 +52,35 @@ pub(crate) fn neutral_texture_desc() -> D3D12_RESOURCE_DESC {
 }
 
 /// Shader resource view description binding the 1x1 stand-in texture as plain 2D.
-pub(crate) fn neutral_srv_desc() -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+/// When `force_alpha_one` is true, component A is mapped to `FORCE_VALUE_1` (5)
+/// so non-alpha formats (e.g. BC5/R8G8 normal maps, BGRX) still read `A = 1.0`.
+#[allow(dead_code)] // Re-export in `host.rs` kept untouched per Wave 7E file scope.
+pub(crate) fn neutral_srv_desc_for(force_alpha_one: bool) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+    let mapping = if force_alpha_one {
+        encode_shader_4_component_mapping(0, 1, 2, 5)
+    } else {
+        D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING
+    };
     D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: NEUTRAL_FORMAT,
         ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
-        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Shader4ComponentMapping: mapping,
         Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
             Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() },
         },
     }
 }
 
-/// Fills the upload row buffer with the mid-grey texel byte (`0x80`).
+/// Shader resource view description binding the 1x1 stand-in texture as plain 2D.
+pub(crate) fn neutral_srv_desc() -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+    neutral_srv_desc_for(false)
+}
+
+/// Fills the upload row buffer with [`NEUTRAL_TEXEL`] (`[0x80, 0x80, 0x80, 0x00]`).
 pub(crate) fn fill_neutral_upload(bytes: &mut [u8]) {
-    bytes.fill(NEUTRAL_TEXEL_BYTE);
+    for pixel in bytes.chunks_exact_mut(4) {
+        pixel.copy_from_slice(&NEUTRAL_TEXEL);
+    }
 }
 
 /// Makes the 1x1 `R8G8B8A8_UNORM` mid-grey (`0x80`) stand-in texture: uploads
@@ -154,8 +183,23 @@ mod tests {
         assert_eq!(srv.Format, DXGI_FORMAT_R8G8B8A8_UNORM);
         assert_eq!(srv.ViewDimension, D3D12_SRV_DIMENSION_TEXTURE2D);
         assert_eq!(srv.Shader4ComponentMapping, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
+        assert_eq!(encode_shader_4_component_mapping(0, 1, 2, 3), D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
         // SAFETY: `ViewDimension` is `D3D12_SRV_DIMENSION_TEXTURE2D`.
         assert_eq!(unsafe { srv.Anonymous.Texture2D.MipLevels }, 1);
+
+        let srv_alpha1 = neutral_srv_desc_for(true);
+        assert_eq!(srv_alpha1.Format, DXGI_FORMAT_R8G8B8A8_UNORM);
+        assert_eq!(srv_alpha1.ViewDimension, D3D12_SRV_DIMENSION_TEXTURE2D);
+        assert_eq!(
+            srv_alpha1.Shader4ComponentMapping,
+            encode_shader_4_component_mapping(0, 1, 2, 5)
+        );
+        // Component 3 (A) must be D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1 (5).
+        assert_eq!(
+            (srv_alpha1.Shader4ComponentMapping >> (D3D12_SHADER_COMPONENT_MAPPING_SHIFT * 3))
+                & D3D12_SHADER_COMPONENT_MAPPING_MASK,
+            D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1.0 as u32
+        );
 
         assert_eq!(
             NEUTRAL_SHADER_READ.0,
@@ -163,9 +207,9 @@ mod tests {
         );
         assert_eq!(NEUTRAL_ROW_PITCH % D3D12_TEXTURE_DATA_PITCH_ALIGNMENT, 0);
 
-        let mut upload = [0u8; NEUTRAL_ROW_PITCH as usize];
+        let mut upload = [0xffu8; NEUTRAL_ROW_PITCH as usize];
         fill_neutral_upload(&mut upload);
-        assert_eq!(&upload[..4], &[0x80, 0x80, 0x80, 0x80]);
-        assert!(upload.iter().all(|&b| b == 0x80));
+        assert_eq!(&upload[..4], &[0x80, 0x80, 0x80, 0x00]);
+        assert!(upload.chunks_exact(4).all(|px| px == [0x80, 0x80, 0x80, 0x00]));
     }
 }

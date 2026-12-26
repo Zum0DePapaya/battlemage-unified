@@ -4584,28 +4584,126 @@ pub(crate) mod texture_check {
     }
 }
 
-/// Whether `view` is a plain 2D shader resource view eligible for the 1x1
-/// mid-grey stand-in texture (2D arrays, cubes, 3D, buffers, UAVs, and CBVs
-/// stay null).
-fn is_plain_2d_shader_view(view: &View) -> bool {
+/// If `view` is a plain 2D shader resource view, returns its DXGI format
+/// (the view's own `desc[0]`, or for a placed view with `desc[0] == 0`, the
+/// resource's `resource[8]`). Returns `None` for 2D arrays, cubes, 3D,
+/// buffers, UAVs, and CBVs.
+fn plain_2d_shader_view_format(view: &View) -> Option<u32> {
     const TEXTURE2D: u32 = 4;
     match view {
-        View::Shader(_, Some(desc)) => desc[1] == TEXTURE2D,
-        View::Placed(false, resource, desc) if resource[0] != 1 => desc[1] == TEXTURE2D,
-        _ => false,
+        View::Shader(_, Some(desc)) if desc[1] == TEXTURE2D => Some(desc[0]),
+        View::Placed(false, resource, desc) if resource[0] != 1 && desc[1] == TEXTURE2D => {
+            Some(if desc[0] != 0 { desc[0] } else { resource[8] })
+        }
+        _ => None,
     }
 }
 
-/// Binds `Host`'s 1x1 mid-grey texture at `at` for a plain 2D shader view and
-/// returns it for [`HostHeap::keep_shown`]. Anything else, 2D arrays included
-/// (a one-slice stand-in cannot serve slices past 0), gets [`null_for`].
+/// Whether `format` is suitable for the 1x1 mid-grey (`[0x80, 0x80, 0x80, 0x00]`)
+/// stand-in texture. Excludes single-channel, alpha-only, HDR/float, 16-bit
+/// unorm, depth/stencil, and pure integer formats so they keep [`null_for`]
+/// `(0, 0, 0, 0)` instead of binding grey (MinixS `3da7f52`).
+fn gray_fits(format: u32) -> bool {
+    if matches!(channels(format), Some(Channels::Unsigned | Channels::Signed)) {
+        return false;
+    }
+    let dxgi = DXGI_FORMAT(crate::resource::pc_format(format) as i32);
+    !matches!(
+        dxgi,
+        DXGI_FORMAT_R8_TYPELESS
+            | DXGI_FORMAT_R8_UNORM
+            | DXGI_FORMAT_R8_UINT
+            | DXGI_FORMAT_R8_SNORM
+            | DXGI_FORMAT_R8_SINT
+            | DXGI_FORMAT_A8_UNORM
+            | DXGI_FORMAT_BC4_TYPELESS
+            | DXGI_FORMAT_BC4_UNORM
+            | DXGI_FORMAT_BC4_SNORM
+            | DXGI_FORMAT_R9G9B9E5_SHAREDEXP
+            | DXGI_FORMAT_R11G11B10_FLOAT
+            | DXGI_FORMAT_BC6H_TYPELESS
+            | DXGI_FORMAT_BC6H_UF16
+            | DXGI_FORMAT_BC6H_SF16
+            | DXGI_FORMAT_R16G16B16A16_FLOAT
+            | DXGI_FORMAT_R16G16_FLOAT
+            | DXGI_FORMAT_R16_FLOAT
+            | DXGI_FORMAT_R32G32B32A32_FLOAT
+            | DXGI_FORMAT_R32G32B32_FLOAT
+            | DXGI_FORMAT_R32G32_FLOAT
+            | DXGI_FORMAT_R32_FLOAT
+            | DXGI_FORMAT_R16_UNORM
+            | DXGI_FORMAT_R16G16_UNORM
+            | DXGI_FORMAT_R32G8X24_TYPELESS
+            | DXGI_FORMAT_D32_FLOAT_S8X24_UINT
+            | DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS
+            | DXGI_FORMAT_X32_TYPELESS_G8X24_UINT
+            | DXGI_FORMAT_R32_TYPELESS
+            | DXGI_FORMAT_D32_FLOAT
+            | DXGI_FORMAT_R24G8_TYPELESS
+            | DXGI_FORMAT_D24_UNORM_S8_UINT
+            | DXGI_FORMAT_R24_UNORM_X8_TYPELESS
+            | DXGI_FORMAT_X24_TYPELESS_G8_UINT
+            | DXGI_FORMAT_R16_TYPELESS
+            | DXGI_FORMAT_D16_UNORM
+    )
+}
+
+/// Whether a neutral stand-in SRV for `format` should force component A to
+/// `1.0` (`D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1`) because the format
+/// has no alpha channel (e.g. BC5/R8G8 normal maps, BGRX, B5G6R5).
+fn neutral_force_alpha_one(format: u32) -> bool {
+    matches!(
+        DXGI_FORMAT(crate::resource::pc_format(format) as i32),
+        DXGI_FORMAT_BC5_TYPELESS
+            | DXGI_FORMAT_BC5_UNORM
+            | DXGI_FORMAT_BC5_SNORM
+            | DXGI_FORMAT_R8G8_TYPELESS
+            | DXGI_FORMAT_R8G8_UNORM
+            | DXGI_FORMAT_R8G8_SNORM
+            | DXGI_FORMAT_B8G8R8X8_TYPELESS
+            | DXGI_FORMAT_B8G8R8X8_UNORM
+            | DXGI_FORMAT_B8G8R8X8_UNORM_SRGB
+            | DXGI_FORMAT_B5G6R5_UNORM
+    )
+}
+
+/// Builds the neutral stand-in SRV description for a view of `format`.
+fn neutral_srv_desc_for_format(format: u32) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+    let mut desc = crate::host::neutral_srv_desc();
+    if neutral_force_alpha_one(format) {
+        const MASK: u32 = D3D12_SHADER_COMPONENT_MAPPING_MASK;
+        const SHIFT: u32 = D3D12_SHADER_COMPONENT_MAPPING_SHIFT;
+        desc.Shader4ComponentMapping = (D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_0.0 as u32 & MASK)
+            | (((D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_1.0 as u32) & MASK) << SHIFT)
+            | (((D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_2.0 as u32) & MASK) << (SHIFT * 2))
+            | (((D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1.0 as u32) & MASK) << (SHIFT * 3))
+            | D3D12_SHADER_COMPONENT_MAPPING_ALWAYS_SET_BIT_AVOIDING_ZEROMEM_MISTAKES;
+    }
+    desc
+}
+
+/// Whether `view` is a plain 2D shader resource view eligible for the 1x1
+/// mid-grey stand-in texture (2D arrays, cubes, 3D, buffers, UAVs, CBVs, and
+/// single-channel/HDR/float/depth formats stay null).
+#[cfg(test)]
+fn is_plain_2d_shader_view(view: &View) -> bool {
+    plain_2d_shader_view_format(view).is_some_and(gray_fits)
+}
+
+/// Binds `Host`'s 1x1 mid-grey texture at `at` for an eligible plain 2D shader
+/// view and returns it for [`HostHeap::keep_shown`]. Anything else, 2D arrays
+/// and excluded single-channel/HDR/float/depth formats included, gets [`null_for`].
 fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<&'static ID3D12Resource> {
     let host = host()?;
-    let Some(texture) = is_plain_2d_shader_view(view).then(|| host.neutral_texture()).flatten() else {
+    let Some(format) = plain_2d_shader_view_format(view).filter(|&f| gray_fits(f)) else {
         null_for(view, at);
         return None;
     };
-    let desc = crate::host::neutral_srv_desc();
+    let Some(texture) = host.neutral_texture() else {
+        null_for(view, at);
+        return None;
+    };
+    let desc = neutral_srv_desc_for_format(format);
     // SAFETY: a slot of our heap; a live `'static` texture in shader-read state.
     unsafe { host.device.CreateShaderResourceView(texture, Some(&desc), at) };
     crate::shows::wrote(at, Some(texture), "neutral");
@@ -6396,7 +6494,94 @@ mod tests {
             readback.Map(0, None, Some(&mut ptr)).expect("map readback");
             let texel = std::slice::from_raw_parts(ptr.cast::<u8>(), 4).to_vec();
             readback.Unmap(0, None);
-            assert_eq!(texel, [0x80; 4]);
+            assert_eq!(texel, [0x80, 0x80, 0x80, 0x00]);
+        }
+    }
+
+    #[test]
+    fn neutral_gray_fits_excludes_masks_hdr_float_and_depth_and_forces_alpha_one_for_non_alpha() {
+        // Excluded formats stay null (0, 0, 0, 0).
+        for excluded in [
+            DXGI_FORMAT_R8_TYPELESS.0 as u32,
+            DXGI_FORMAT_R8_UNORM.0 as u32,
+            DXGI_FORMAT_A8_UNORM.0 as u32,
+            DXGI_FORMAT_BC4_TYPELESS.0 as u32,
+            DXGI_FORMAT_BC4_UNORM.0 as u32,
+            DXGI_FORMAT_BC4_SNORM.0 as u32,
+            DXGI_FORMAT_R9G9B9E5_SHAREDEXP.0 as u32,
+            DXGI_FORMAT_R11G11B10_FLOAT.0 as u32,
+            DXGI_FORMAT_BC6H_TYPELESS.0 as u32,
+            DXGI_FORMAT_BC6H_UF16.0 as u32,
+            DXGI_FORMAT_BC6H_SF16.0 as u32,
+            DXGI_FORMAT_R16_FLOAT.0 as u32,
+            DXGI_FORMAT_R16G16_FLOAT.0 as u32,
+            DXGI_FORMAT_R16G16B16A16_FLOAT.0 as u32,
+            DXGI_FORMAT_R32_FLOAT.0 as u32,
+            DXGI_FORMAT_R32G32_FLOAT.0 as u32,
+            DXGI_FORMAT_R32G32B32_FLOAT.0 as u32,
+            DXGI_FORMAT_R32G32B32A32_FLOAT.0 as u32,
+            DXGI_FORMAT_R16_UNORM.0 as u32,
+            DXGI_FORMAT_R16G16_UNORM.0 as u32,
+            DXGI_FORMAT_R16_TYPELESS.0 as u32,
+            DXGI_FORMAT_D16_UNORM.0 as u32,
+            DXGI_FORMAT_R24G8_TYPELESS.0 as u32,
+            DXGI_FORMAT_D24_UNORM_S8_UINT.0 as u32,
+            DXGI_FORMAT_R24_UNORM_X8_TYPELESS.0 as u32,
+            DXGI_FORMAT_X24_TYPELESS_G8_UINT.0 as u32,
+            DXGI_FORMAT_R32_TYPELESS.0 as u32,
+            DXGI_FORMAT_D32_FLOAT.0 as u32,
+            DXGI_FORMAT_R32G8X24_TYPELESS.0 as u32,
+            DXGI_FORMAT_D32_FLOAT_S8X24_UINT.0 as u32,
+            118, // console D16_UNORM_S8_UINT
+        ] {
+            assert!(!gray_fits(excluded), "format {excluded} must not bind neutral grey");
+            let srv = View::Shader(0, Some([excluded, 4, 0, 0, 0, 0, 0, 0, 0, 0]));
+            assert!(!is_plain_2d_shader_view(&srv), "View::Shader format {excluded} must stay null");
+
+            // Placed view inheriting format from resource[8] when desc[0] == 0.
+            let mut res = [0u32; 14];
+            res[0] = 3; // Texture2D
+            res[8] = excluded;
+            let mut desc = [0u32; 16];
+            desc[1] = 4; // TEXTURE2D
+            assert!(
+                !is_plain_2d_shader_view(&View::Placed(false, res, desc)),
+                "View::Placed resource[8]={excluded} must stay null"
+            );
+        }
+
+        // Standard RGBA / BC colour formats bind neutral grey with default mapping (A = 0x00).
+        for rgba_fmt in [
+            DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32,
+            DXGI_FORMAT_R8G8B8A8_UNORM_SRGB.0 as u32,
+            DXGI_FORMAT_BC1_UNORM.0 as u32,
+            DXGI_FORMAT_BC3_UNORM.0 as u32,
+            DXGI_FORMAT_BC7_UNORM.0 as u32,
+        ] {
+            assert!(gray_fits(rgba_fmt), "format {rgba_fmt} should accept neutral grey");
+            assert!(!neutral_force_alpha_one(rgba_fmt));
+            let desc = neutral_srv_desc_for_format(rgba_fmt);
+            assert_eq!(desc.Shader4ComponentMapping, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
+        }
+
+        // Non-alpha picture/normal formats bind neutral grey with FORCE_VALUE_1 on A.
+        for non_alpha_fmt in [
+            DXGI_FORMAT_BC5_TYPELESS.0 as u32,
+            DXGI_FORMAT_BC5_UNORM.0 as u32,
+            DXGI_FORMAT_R8G8_TYPELESS.0 as u32,
+            DXGI_FORMAT_R8G8_UNORM.0 as u32,
+            DXGI_FORMAT_B8G8R8X8_TYPELESS.0 as u32,
+            DXGI_FORMAT_B8G8R8X8_UNORM.0 as u32,
+            DXGI_FORMAT_B8G8R8X8_UNORM_SRGB.0 as u32,
+            DXGI_FORMAT_B5G6R5_UNORM.0 as u32,
+        ] {
+            assert!(gray_fits(non_alpha_fmt), "format {non_alpha_fmt} should accept neutral grey");
+            assert!(neutral_force_alpha_one(non_alpha_fmt));
+            let desc = neutral_srv_desc_for_format(non_alpha_fmt);
+            assert_ne!(desc.Shader4ComponentMapping, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
+            let a_comp = (desc.Shader4ComponentMapping >> (D3D12_SHADER_COMPONENT_MAPPING_SHIFT * 3))
+                & D3D12_SHADER_COMPONENT_MAPPING_MASK;
+            assert_eq!(a_comp, D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1.0 as u32);
         }
     }
 

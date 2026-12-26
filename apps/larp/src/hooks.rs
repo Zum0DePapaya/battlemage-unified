@@ -2289,6 +2289,86 @@ extern "system" fn fsr_render_size(fsr: usize, width: *mut i32, height: *mut i32
     h
 }
 
+/// Retail build sites where the FidelityFX upscaler checks `[reg+98h] == 1`
+/// (a flag cleared by constructor `+0x56D9C20` and never set) before binding
+/// reactive / transparency masks (`ref-mothercore@7fb93ab`).
+const UPSCALER_MASK_SITES: [(usize, [u8; 7], [u8; 7]); 3] = [
+    (
+        0x028F_094E,
+        [0x80, 0xBE, 0x98, 0x00, 0x00, 0x00, 0x01],
+        [0x80, 0xBE, 0x98, 0x00, 0x00, 0x00, 0x00],
+    ),
+    (
+        0x028E_F77F,
+        [0x80, 0xBF, 0x98, 0x00, 0x00, 0x00, 0x01],
+        [0x80, 0xBF, 0x98, 0x00, 0x00, 0x00, 0x00],
+    ),
+    (
+        0x028F_003C,
+        [0x80, 0xBF, 0x98, 0x00, 0x00, 0x00, 0x01],
+        [0x80, 0xBF, 0x98, 0x00, 0x00, 0x00, 0x00],
+    ),
+];
+
+/// Verifies every site matches its expected bytes before patching any site; if
+/// any write fails, rolls back already-patched sites to their original bytes.
+fn patch_sites_atomically<E: std::fmt::Display>(
+    sites: &[(usize, [u8; 7], [u8; 7])],
+    mut matches_old: impl FnMut(usize, &[u8; 7]) -> bool,
+    mut apply: impl FnMut(usize, &[u8; 7], &[u8; 7]) -> Result<(), E>,
+) -> Result<(), String> {
+    for &(rva, ref old, _) in sites {
+        if !matches_old(rva, old) {
+            return Err(format!("unexpected bytes at title+{rva:#x}"));
+        }
+    }
+    let mut patched = 0usize;
+    for &(rva, ref old, ref new) in sites {
+        if let Err(e) = apply(rva, old, new) {
+            for &(prev_rva, ref prev_old, ref prev_new) in &sites[..patched] {
+                let _ = apply(prev_rva, prev_new, prev_old);
+            }
+            return Err(format!("patch failed at title+{rva:#x}: {e}"));
+        }
+        patched += 1;
+    }
+    Ok(())
+}
+
+/// Patches the three retail-build FidelityFX reactive/transparency mask gates
+/// (`cmp byte ptr [rsi/rdi+98h], 1` -> `0`) so the title populates reactive and
+/// composition masks for the upscaler (`ref-mothercore@7fb93ab`). Call before
+/// the title runs.
+pub fn upscaler_masks(blake3_hex: &str, base: usize) -> bool {
+    if blake3_hex != RETAIL_BUILD {
+        tracing::debug!("hook: upscaler reactive/transparency masks unavailable for this build");
+        return false;
+    }
+    let res = patch_sites_atomically(
+        &UPSCALER_MASK_SITES,
+        |rva, old| {
+            // SAFETY: `RETAIL_BUILD` is mapped at `base`, these RVAs lie inside
+            // its `.text` section, and no title thread runs yet.
+            unsafe { std::slice::from_raw_parts((base + rva) as *const u8, old.len()) == old }
+        },
+        |rva, old, new| {
+            // SAFETY: same as above; `larp_loader::patch` verifies bytes, sets
+            // RWX, restores protection, and flushes the instruction cache.
+            unsafe { larp_loader::patch(base + rva, old, new) }
+        },
+    );
+    match res {
+        Ok(()) => {
+            tracing::info!("hook: installed upscaler reactive/transparency masks (3 sites)");
+            true
+        }
+        Err(e) => {
+            tracing::warn!("hook: upscaler reactive/transparency masks not installed: {e}");
+            false
+        }
+    }
+}
+
 /// Detours only `frame_upscaler_pick_mode` in the image at `base` so that
 /// Series S falls back from FidelityFX (7) to the title's own TAA2 (6)
 /// when no PC upscaler is active (`LARP_UPSCALER=off` or none ready).
@@ -3439,7 +3519,10 @@ pub fn speech(blake3_hex: &str, base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::{fence_reached, map_upscaler_mode, should_report_audio_change};
+    use super::{
+        UPSCALER_MASK_SITES, fence_reached, map_upscaler_mode, patch_sites_atomically,
+        should_report_audio_change, upscaler_masks,
+    };
     use std::sync::atomic::AtomicBool;
 
     #[test]
@@ -3480,6 +3563,105 @@ mod tests {
         for mode in [0, 1, 5, 8] {
             assert_eq!(map_upscaler_mode(mode, 0x40, false), mode);
             assert_eq!(map_upscaler_mode(mode, 0x40, true), mode);
+        }
+    }
+
+    #[test]
+    fn upscaler_masks_verifies_sites_patches_and_rolls_back_on_error() {
+        // Non-retail hashes are rejected before touching memory.
+        assert!(!upscaler_masks("0000", 0));
+
+        // Verify the three retail RVAs and 7-byte cmp-imm8 encodings.
+        assert_eq!(UPSCALER_MASK_SITES[0].0, 0x028F_094E);
+        assert_eq!(UPSCALER_MASK_SITES[1].0, 0x028E_F77F);
+        assert_eq!(UPSCALER_MASK_SITES[2].0, 0x028F_003C);
+        for &(_, old, new) in &UPSCALER_MASK_SITES {
+            assert_eq!(&old[..6], &new[..6]);
+            assert_eq!(old[6], 0x01);
+            assert_eq!(new[6], 0x00);
+        }
+
+        // Map the 3 sites into a compact in-memory buffer anchored at min_rva.
+        let min_rva = UPSCALER_MASK_SITES.iter().map(|s| s.0).min().unwrap();
+        let max_end = UPSCALER_MASK_SITES.iter().map(|s| s.0 + s.1.len()).max().unwrap();
+        let make_buf = || {
+            let mut buf = vec![0x90u8; max_end - min_rva];
+            for &(rva, old, _) in &UPSCALER_MASK_SITES {
+                buf[rva - min_rva..rva - min_rva + old.len()].copy_from_slice(&old);
+            }
+            buf
+        };
+
+        // 1. Mismatch on site 2 aborts before writing sites 0 or 1.
+        let buf = std::cell::RefCell::new(make_buf());
+        let bad_off = UPSCALER_MASK_SITES[2].0 - min_rva + 6;
+        buf.borrow_mut()[bad_off] = 0xFF;
+        let res = patch_sites_atomically(
+            &UPSCALER_MASK_SITES,
+            |rva, old| &buf.borrow()[rva - min_rva..rva - min_rva + old.len()] == old,
+            |rva, old, new| -> Result<(), &'static str> {
+                let mut b = buf.borrow_mut();
+                let slot = &mut b[rva - min_rva..rva - min_rva + old.len()];
+                if slot != old {
+                    return Err("mismatch");
+                }
+                slot.copy_from_slice(new);
+                Ok(())
+            },
+        );
+        assert!(res.is_err());
+        assert_eq!(
+            &buf.borrow()[UPSCALER_MASK_SITES[0].0 - min_rva..UPSCALER_MASK_SITES[0].0 - min_rva + 7],
+            &UPSCALER_MASK_SITES[0].1
+        );
+        assert_eq!(
+            &buf.borrow()[UPSCALER_MASK_SITES[1].0 - min_rva..UPSCALER_MASK_SITES[1].0 - min_rva + 7],
+            &UPSCALER_MASK_SITES[1].1
+        );
+
+        // 2. Write/VirtualProtect failure on site 2 rolls back sites 0 and 1.
+        let buf = std::cell::RefCell::new(make_buf());
+        let mut calls = 0usize;
+        let res = patch_sites_atomically(
+            &UPSCALER_MASK_SITES,
+            |rva, old| &buf.borrow()[rva - min_rva..rva - min_rva + old.len()] == old,
+            |rva, old, new| -> Result<(), &'static str> {
+                calls += 1;
+                if calls == 3 {
+                    return Err("VirtualProtect failed");
+                }
+                let mut b = buf.borrow_mut();
+                let slot = &mut b[rva - min_rva..rva - min_rva + old.len()];
+                if slot != old {
+                    return Err("mismatch");
+                }
+                slot.copy_from_slice(new);
+                Ok(())
+            },
+        );
+        assert!(res.is_err());
+        for &(rva, old, _) in &UPSCALER_MASK_SITES {
+            assert_eq!(&buf.borrow()[rva - min_rva..rva - min_rva + 7], &old);
+        }
+
+        // 3. All 3 sites matching succeeds and writes all 3 new byte slices.
+        let buf = std::cell::RefCell::new(make_buf());
+        let res = patch_sites_atomically(
+            &UPSCALER_MASK_SITES,
+            |rva, old| &buf.borrow()[rva - min_rva..rva - min_rva + old.len()] == old,
+            |rva, old, new| -> Result<(), &'static str> {
+                let mut b = buf.borrow_mut();
+                let slot = &mut b[rva - min_rva..rva - min_rva + old.len()];
+                if slot != old {
+                    return Err("mismatch");
+                }
+                slot.copy_from_slice(new);
+                Ok(())
+            },
+        );
+        assert!(res.is_ok());
+        for &(rva, _, new) in &UPSCALER_MASK_SITES {
+            assert_eq!(&buf.borrow()[rva - min_rva..rva - min_rva + 7], &new);
         }
     }
 }

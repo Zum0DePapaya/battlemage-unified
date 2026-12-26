@@ -1920,10 +1920,22 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             let flags = flags_of(ctx_flags, has_exposure, has_reactive);
             static LOGGED_REACTIVE: AtomicBool = AtomicBool::new(false);
             if !LOGGED_REACTIVE.swap(true, Relaxed) {
+                let mask_desc = |slot: usize| -> Option<(DXGI_FORMAT, u64, u32, u16)> {
+                    if named[slot].is_null() {
+                        return None;
+                    }
+                    let res = crate::resource::host_resource(named[slot])?;
+                    // SAFETY: `res` is a live host D3D12 resource returned by `host_resource`.
+                    let d = unsafe { res.GetDesc() };
+                    Some((d.Format, d.Width, d.Height, d.DepthOrArraySize))
+                };
                 tracing::info!(
                     reactive_enabled = use_reactive,
                     reactive_title_null = named[REACTIVE].is_null(),
                     composition_title_null = named[COMPOSITION].is_null(),
+                    reactive_desc = ?mask_desc(REACTIVE),
+                    composition_desc = ?mask_desc(COMPOSITION),
+                    render = ?(render.x, render.y),
                     reactive_slot = ?selected_mask_slot,
                     reactive_has_host = responsive_mask.is_some(),
                     flags = format_args!("{flags:#x}"),

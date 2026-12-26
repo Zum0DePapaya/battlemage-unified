@@ -603,6 +603,7 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
         tracing::debug!("hook: {symbol} (LARP_UPSCALER)");
     }
     if crate::hooks::upscaler_mode(image.base(), &mode) {
+        crate::hooks::upscaler_masks(hash, image.base());
         // Frame generation goes by the upscaler dispatch's inputs.
         crate::hooks::camera_source(hash, image.base());
         // Each generator's answer: NGX's where DLSS's prepare made it
