@@ -3185,4 +3185,50 @@ mod shadow_ray_tile_sync_tests {
             "original translator fault"
         );
     }
+
+    #[test]
+    fn gc7_summary_interval() {
+        // HLSL firstbitlow(x) = x.trailing_zeros(); unsigned firstbithigh(x) = 31 - x.leading_zeros().
+        let interval = |raw_summary: u32| -> Option<(u32, u32)> {
+            let bkt_mask = raw_summary & 0x1f;
+            if bkt_mask == 0 {
+                return None;
+            }
+            let lo = bkt_mask.trailing_zeros();
+            let hi = 31 - bkt_mask.leading_zeros();
+            Some((lo, hi))
+        };
+
+        // Enumerate all 32 low 5-bit masks.
+        assert_eq!(interval(0x00), None);
+        for low in 1u32..=0x1f {
+            let (lo, hi) = interval(low).expect("nonzero low mask");
+            assert!(lo <= hi && hi <= 4, "low={low:#x} -> ({lo}, {hi})");
+            assert_ne!(low & (1 << lo), 0);
+            assert_ne!(low & (1 << hi), 0);
+            for b in 0..lo {
+                assert_eq!(low & (1 << b), 0);
+            }
+            for b in (hi + 1)..5 {
+                assert_eq!(low & (1 << b), 0);
+            }
+        }
+
+        // Required edge and upper-bit poison cases.
+        assert_eq!(interval(0x20), None);
+        assert_eq!(interval(0x21), Some((0, 0)));
+        assert_eq!(interval(0x11), Some((0, 4)));
+        assert_eq!(interval(0x8000_0000), None);
+        assert_eq!(interval(0xffff_ffe0), None);
+        assert_eq!(interval(0x8000_0010), Some((4, 4)));
+        assert_eq!(interval(0xffff_ffff), Some((0, 4)));
+
+        // Upper-bound arithmetic across max bucket (4) and max bit (31).
+        let max_vol_id = (4u32 << 5) + 31;
+        let max_col_idx = (max_vol_id << 1) | 1;
+        let max_frame_record_end = (max_vol_id * 9 + 10 + 1) * 16;
+        assert_eq!(max_vol_id, 159);
+        assert_eq!(max_col_idx, 319);
+        assert_eq!(max_frame_record_end, 23_072);
+    }
 }

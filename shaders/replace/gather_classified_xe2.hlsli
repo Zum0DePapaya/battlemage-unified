@@ -936,11 +936,12 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gidx : SV_
                 uint lf_slice = (uint)(32.0f * lf_step_t);
                 uint lf_slice6 = lf_slice * 6u;
                 Texture3D<uint4> t_clust = get_t3du(S_TB0_CLUST);
-                uint bkt_mask = WaveActiveBitOr(t_clust.Load(int4(frox_cx, frox_cy, 5u + lf_slice6, 0)).x);
+                uint bkt_mask = WaveActiveBitOr(
+                    t_clust.Load(int4(frox_cx, frox_cy, lf_slice6 + 5u, 0)).x) & 0x1fu;
                 if (bkt_mask != 0u)
                 {
                     uint bkt_lo = firstbitlow(bkt_mask);
-                    uint bkt_hi = 31u - firstbithigh(bkt_mask);
+                    uint bkt_hi = firstbithigh(bkt_mask);
                     if (bkt_lo <= bkt_hi)
                     {
                         float pos_x = cb131_12.x + v663;
