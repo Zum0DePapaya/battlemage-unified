@@ -503,6 +503,104 @@ mod tests {
         assert_eq!(calls, vec![DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709]);
         assert!(!overlay_pq(DXGI_FORMAT_R16G16B16A16_FLOAT, v_fp16));
     }
+
+    #[test]
+    fn s6_per_chain_validity_retries_failed_restore_and_revalidates_same_size_monitor_move() {
+        use super::ensure_chain_valid;
+        let cap = Capability::Capable([0.001, 1000.0, 1000.0]);
+
+        // (a) Two consecutive same-tuple frames after a failed color-space restore:
+        // resize succeeded into 8-bit SDR after HDR was Active, but restore fails on frame 1
+        // AND still fails on frame 2 -> both frames must refuse to present, and frame 2 must
+        // retry `apply` (never silently presenting on an unchanged tuple).
+        let mut valid = false;
+        let mut verdict = ChainVerdict::Active;
+        let mut attempts = 0usize;
+
+        let ok1 = ensure_chain_valid(&mut valid, false, || {
+            attempts += 1;
+            let (next, est) = chain_after(cap, verdict, false, DXGI_FORMAT_R8G8B8A8_UNORM, |_| false);
+            verdict = next;
+            est
+        });
+        assert!(!ok1);
+        assert!(!valid);
+        assert_eq!(verdict, ChainVerdict::RefusedRestoreFailed);
+        assert_eq!(attempts, 1);
+
+        let ok2 = ensure_chain_valid(&mut valid, false, || {
+            attempts += 1;
+            let (next, est) = chain_after(cap, verdict, false, DXGI_FORMAT_R8G8B8A8_UNORM, |_| false);
+            verdict = next;
+            est
+        });
+        assert!(!ok2, "second consecutive same-tuple frame must still fail closed");
+        assert!(!valid);
+        assert_eq!(verdict, ChainVerdict::RefusedRestoreFailed);
+        assert_eq!(attempts, 2, "second frame must retry color-space restore");
+
+        // Once restore succeeds on frame 3, validity is restored and verdict clears RefusedRestoreFailed.
+        let ok3 = ensure_chain_valid(&mut valid, false, || {
+            attempts += 1;
+            let (next, est) = chain_after(cap, verdict, false, DXGI_FORMAT_R8G8B8A8_UNORM, |_| true);
+            verdict = next;
+            est
+        });
+        assert!(ok3);
+        assert!(valid);
+        assert_eq!(verdict, ChainVerdict::NotTenBit);
+        assert_eq!(attempts, 3);
+
+        // Steady frame with no output change skips redundant apply.
+        let ok4 = ensure_chain_valid(&mut valid, false, || {
+            attempts += 1;
+            true
+        });
+        assert!(ok4);
+        assert_eq!(attempts, 3);
+
+        // (b) Same-size monitor move (`output_changed == true` while `valid == true`):
+        // invalidates chain, forces revalidation, and fails closed to SDR on monitor mismatch.
+        let mut move_calls = Vec::new();
+        let ok_move = ensure_chain_valid(&mut valid, true, || {
+            attempts += 1;
+            let (next, est) = chain_after(
+                cap,
+                ChainVerdict::Active,
+                true,
+                DXGI_FORMAT_R10G10B10A2_UNORM,
+                |cs| {
+                    move_calls.push(cs);
+                    true
+                },
+            );
+            verdict = next;
+            est
+        });
+        assert!(ok_move);
+        assert!(valid);
+        assert_eq!(attempts, 4);
+        assert_eq!(verdict, ChainVerdict::RefusedMonitorMismatch);
+        assert_eq!(move_calls, vec![DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709]);
+
+        // If monitor-move SDR restore fails, stays invalid and refuses present.
+        let ok_move_fail = ensure_chain_valid(&mut valid, true, || {
+            attempts += 1;
+            let (next, est) = chain_after(
+                cap,
+                ChainVerdict::Active,
+                true,
+                DXGI_FORMAT_R10G10B10A2_UNORM,
+                |_| false,
+            );
+            verdict = next;
+            est
+        });
+        assert!(!ok_move_fail);
+        assert!(!valid);
+        assert_eq!(verdict, ChainVerdict::RefusedRestoreFailed);
+        assert_eq!(attempts, 5);
+    }
 }
 
 /// Whether the swap chain is currently presenting in HDR10 (PQ / BT.2020).
@@ -824,15 +922,34 @@ fn chain_after(
         return (ChainVerdict::RefusedRestoreFailed, false);
     }
     let restored = set_cs(fallback_cs);
-    if !restored && prev == ChainVerdict::Active {
+    if !restored && matches!(prev, ChainVerdict::Active | ChainVerdict::RefusedRestoreFailed) {
         return (ChainVerdict::RefusedRestoreFailed, false);
     }
-    let next = if prev.is_refused() {
+    let next = if prev == ChainVerdict::RefusedRestoreFailed {
+        ChainVerdict::NotTenBit
+    } else if prev.is_refused() {
         prev
     } else {
         ChainVerdict::NotTenBit
     };
     (next, true)
+}
+
+/// Ensures per-chain HDR/SDR color-space validity before any present (including FG paths).
+/// Clears `*valid` on output changes (HMONITOR move or `WM_DISPLAYCHANGE`), re-runs `apply`
+/// whenever invalid, and fails closed (`false`) if `apply` cannot establish a valid state.
+pub(crate) fn ensure_chain_valid(
+    valid: &mut bool,
+    output_changed: bool,
+    apply: impl FnOnce() -> bool,
+) -> bool {
+    if output_changed {
+        *valid = false;
+    }
+    if !*valid {
+        *valid = apply();
+    }
+    *valid
 }
 
 /// Configures the swap chain color space at creation or after a successful

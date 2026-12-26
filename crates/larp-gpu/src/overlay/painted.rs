@@ -123,30 +123,18 @@ fn worker_loop() {
         if mode == Size::Off && !bench_active {
             sampler.reset_off();
             sys.reset();
-            for (slot_idx, cache) in caches.iter_mut().enumerate() {
-                if cache.published_non_empty {
-                    if let Some(output) = cache.output {
-                        super::copy::publish_hud(
-                            slot_idx,
-                            ReadyHud {
-                                output,
-                                toggles,
-                                style,
-                                bench_epoch,
-                                gap: super::panels::collision_gap(paint::ui_scale(output.1)),
-                                blend: None,
-                                corner: None,
-                                bench: None,
-                            },
-                        );
-                    }
-                    cache.f9_strip = None;
-                    cache.f9_last_paint = None;
-                    cache.bench_strip = None;
-                    cache.bench_last_paint = None;
-                    cache.published_non_empty = false;
-                }
+            for cache in &mut caches {
+                cache.f9_strip = None;
+                cache.f9_last_paint = None;
+                cache.bench_strip = None;
+                cache.bench_last_paint = None;
+                cache.published_non_empty = false;
             }
+            super::copy::clear_inactive_mailboxes(|| {
+                super::perf::size() == Size::Off
+                    && !super::bench::is_active()
+                    && super::perf::toggle_epoch() == toggles
+            });
             std::thread::park_timeout(POLL_INTERVAL);
             continue;
         }

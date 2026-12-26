@@ -426,6 +426,7 @@ fn warn_unmet_value_at_present(q: usize, wait: &crate::list::ValueWait) {
 /// least one intervening wait (`C::PartsTogether`).
 fn coalesce_held_runs<V, L>(
     all: bool,
+    max_lists: usize,
     held: &mut Vec<Held<V, L>>,
     lists: &mut Vec<L>,
     order: &mut Vec<usize>,
@@ -441,9 +442,12 @@ fn coalesce_held_runs<V, L>(
             .iter()
             .take_while(|h| can_skip_between_runs(all, h))
             .count();
-        let Some(Held::Run(_, _, next_after)) = held.get(between) else {
+        let Some(Held::Run(next_lists, _, next_after)) = held.get(between) else {
             break;
         };
+        if lists.len().saturating_add(next_lists.len()) > max_lists {
+            break;
+        }
         let mut waits_after = Vec::with_capacity(between);
         let mut unmet = Vec::new();
         let mut can_merge = true;
@@ -571,8 +575,10 @@ fn drain_held_with(
                             // `Held::Wait` and disjoint unmet `Held::Value` waits — while
                             // stopping on `Held::Signal`, `Held::Pix`, `other_q` wait increase,
                             // or any unmet `Held::Value` whose range `lists` may write.
+                            let max_lists = crate::host::host_list_cap_for(crate::cardmem::small_card());
                             let merged = coalesce_held_runs(
                                 all,
+                                max_lists,
                                 &mut held,
                                 &mut lists,
                                 &mut order,
@@ -2152,6 +2158,7 @@ mod tests {
         let mut warned = Vec::new();
         let merged = coalesce_held_runs(
             true,
+            usize::MAX,
             &mut held,
             &mut lists,
             &mut order,
@@ -2179,6 +2186,7 @@ mod tests {
         ];
         let merged_non_forced = coalesce_held_runs(
             false,
+            usize::MAX,
             &mut held,
             &mut lists,
             &mut order,
@@ -2192,6 +2200,7 @@ mod tests {
         assert_eq!(held.len(), 2);
         let merged_forced = coalesce_held_runs(
             true,
+            usize::MAX,
             &mut held,
             &mut lists,
             &mut order,
@@ -2222,6 +2231,7 @@ mod tests {
         let mut warned = Vec::new();
         let merged = coalesce_held_runs(
             true,
+            usize::MAX,
             &mut held,
             &mut lists,
             &mut order,
@@ -2249,6 +2259,7 @@ mod tests {
         assert_eq!(
             coalesce_held_runs(
                 true,
+                usize::MAX,
                 &mut held,
                 &mut lists,
                 &mut order,
@@ -2272,6 +2283,7 @@ mod tests {
         assert_eq!(
             coalesce_held_runs(
                 true,
+                usize::MAX,
                 &mut held,
                 &mut lists,
                 &mut order,
@@ -2296,6 +2308,7 @@ mod tests {
         assert_eq!(
             coalesce_held_runs(
                 true,
+                usize::MAX,
                 &mut held,
                 &mut lists,
                 &mut order,
@@ -2309,6 +2322,39 @@ mod tests {
         );
         assert!(warned.is_empty());
         assert_eq!(held.len(), 3);
+
+        // 5. M6: Respects `max_lists` flight cap — merges up to the exact boundary,
+        //    leaves the next gap and run intact in order, and emits zero premature warnings.
+        let mut lists = vec![10u32, 11];
+        let mut order = vec![0usize, 1];
+        let mut after = [1u64, 1];
+        let mut held = vec![
+            Held::Value(FakeWait { id: 8, met: None, written_by: None }),
+            Held::Run(vec![20u32, 21], vec![1, 0], [2, 1]),
+            Held::Value(FakeWait { id: 9, met: None, written_by: None }),
+            Held::Run(vec![30u32, 31], vec![0, 1], [3, 1]),
+        ];
+        let mut warned = Vec::new();
+        let merged = coalesce_held_runs(
+            true,
+            4,
+            &mut held,
+            &mut lists,
+            &mut order,
+            &mut after,
+            1,
+            |w| w.met,
+            |_, _| false,
+            |w| warned.push(w.id),
+        );
+        assert_eq!(merged, 1);
+        assert_eq!(lists, vec![10, 11, 20, 21]);
+        assert_eq!(order, vec![0, 1, 3, 2]);
+        assert_eq!(after, [2, 1]);
+        assert_eq!(warned, vec![8], "only the merged gap's unmet wait may warn");
+        assert_eq!(held.len(), 2, "next gap and run must remain intact when cap would be exceeded");
+        assert!(matches!(held[0], Held::Value(FakeWait { id: 9, .. })));
+        assert!(matches!(&held[1], Held::Run(ls, ord, a) if ls == &[30, 31] && ord == &[0, 1] && a == &[3, 1]));
     }
 
     #[test]

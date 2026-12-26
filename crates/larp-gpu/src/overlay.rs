@@ -1062,9 +1062,16 @@ pub(super) mod copy {
 
     /// Zero-dependency lock-free atomic ownership slot around `AtomicPtr<T>`.
     /// Replaces `crossbeam-utils::AtomicCell` with zero extra Cargo dependencies.
-    pub(super) struct ReadySlot<T>(AtomicPtr<T>);
+    /// `T: Send` is required at the type boundary so non-`Send` values (e.g. `Rc<()>`)
+    /// cannot cross threads through safe swaps.
+    pub(super) struct ReadySlot<T: Send>(AtomicPtr<T>);
 
-    impl<T> ReadySlot<T> {
+    // SAFETY: `ReadySlot<T>` transfers unique `Box<T>` ownership via atomic swap and requires `T: Send`.
+    unsafe impl<T: Send> Send for ReadySlot<T> {}
+    // SAFETY: concurrent swaps only exchange unique `Box<T>` ownership across threads (`T: Send`).
+    unsafe impl<T: Send> Sync for ReadySlot<T> {}
+
+    impl<T: Send> ReadySlot<T> {
         pub(super) const fn empty() -> Self {
             Self(AtomicPtr::new(std::ptr::null_mut()))
         }
@@ -1098,7 +1105,7 @@ pub(super) mod copy {
         }
     }
 
-    impl<T> Drop for ReadySlot<T> {
+    impl<T: Send> Drop for ReadySlot<T> {
         fn drop(&mut self) {
             let prev = *self.0.get_mut();
             if !prev.is_null() {
@@ -1113,14 +1120,14 @@ pub(super) mod copy {
     /// - Recorder claims `recording` with one CAS, takes `current`, promotes `next` only when
     ///   `retired.is_empty()`, moves previous `current` into `retired` without dropping, and
     ///   restores `current` via RAII guard before releasing `recording`.
-    pub(super) struct Mailbox<T> {
+    pub(super) struct Mailbox<T: Send> {
         next: ReadySlot<T>,
         current: ReadySlot<T>,
         retired: ReadySlot<T>,
         recording: AtomicBool,
     }
 
-    impl<T> Mailbox<T> {
+    impl<T: Send> Mailbox<T> {
         pub(super) const fn new() -> Self {
             Self {
                 next: ReadySlot::empty(),
@@ -1144,6 +1151,40 @@ pub(super) mod copy {
             drop(self.next.swap(item));
         }
 
+        /// Worker-side non-blocking inactive reclamation: when HUD and Bench are both off,
+        /// takes the `recording` CAS, rechecks `still_inactive()`, moves stale `next`,
+        /// `current`, and `retired` out under the claim, and drops them on the worker thread
+        /// after releasing `recording` (never dropping GPU resources on the submit thread and
+        /// never touching in-flight list holds).
+        pub(super) fn clear_if_inactive(&self, still_inactive: impl FnOnce() -> bool) -> bool {
+            self.retired.drain();
+            if self
+                .recording
+                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_err()
+            {
+                return false;
+            }
+            struct ClaimGuard<'a, T: Send>(&'a Mailbox<T>);
+            impl<T: Send> Drop for ClaimGuard<'_, T> {
+                fn drop(&mut self) {
+                    self.0.recording.store(false, Ordering::Release);
+                }
+            }
+            let guard = ClaimGuard(self);
+            if !still_inactive() {
+                return false;
+            }
+            let old_next = self.next.take();
+            let old_cur = self.current.take();
+            let old_ret = self.retired.take();
+            drop(guard);
+            drop(old_next);
+            drop(old_cur);
+            drop(old_ret);
+            true
+        }
+
         /// Drains all slots after recording stops (shutdown / tests).
         #[cfg_attr(not(test), allow(dead_code))]
         pub(super) fn drain_all(&self) {
@@ -1162,11 +1203,11 @@ pub(super) mod copy {
             {
                 return None;
             }
-            struct RecordGuard<'a, T> {
+            struct RecordGuard<'a, T: Send> {
                 mailbox: &'a Mailbox<T>,
                 current: Option<Box<T>>,
             }
-            impl<T> Drop for RecordGuard<'_, T> {
+            impl<T: Send> Drop for RecordGuard<'_, T> {
                 fn drop(&mut self) {
                     let prev = self.mailbox.current.swap(self.current.take());
                     debug_assert!(prev.is_none());
@@ -1344,6 +1385,13 @@ pub(super) mod copy {
     pub(super) fn reclaim_mailboxes() {
         for slot in &TARGETS {
             slot.mailbox.reclaim();
+        }
+    }
+
+    /// Worker-side inactive cleanup across all target mailboxes when both F9 and Bench are off.
+    pub(super) fn clear_inactive_mailboxes(still_inactive: impl Fn() -> bool) {
+        for slot in &TARGETS {
+            let _ = slot.mailbox.clear_if_inactive(&still_inactive);
         }
     }
 
@@ -2036,6 +2084,43 @@ mod tests {
         assert!(d2.load(Ordering::Acquire), "worker reclaim must drop #2");
         mb.drain_all();
         assert!(d3.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn m2_clear_if_inactive_reclaims_stale_current_without_dropping_on_recorder() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct FlagDrop(Arc<AtomicBool>);
+        impl Drop for FlagDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let mb = super::copy::Mailbox::<(u32, FlagDrop)>::new();
+        let d1 = Arc::new(AtomicBool::new(false));
+        mb.publish(Some(Box::new((1, FlagDrop(Arc::clone(&d1))))));
+        assert_eq!(mb.with_current(|c| c.unwrap().0), Some(1));
+        assert!(!d1.load(Ordering::Acquire));
+
+        // If the recheck observes reactivation (still_inactive == false), current stays intact.
+        assert!(!mb.clear_if_inactive(|| false));
+        assert!(!d1.load(Ordering::Acquire));
+        assert_eq!(mb.with_current(|c| c.unwrap().0), Some(1));
+
+        // While a recorder holds `recording`, clear_if_inactive backs off non-blockingly.
+        let backed_off = mb.with_current(|c| {
+            assert_eq!(c.unwrap().0, 1);
+            mb.clear_if_inactive(|| true)
+        });
+        assert_eq!(backed_off, Some(false));
+        assert!(!d1.load(Ordering::Acquire));
+
+        // Once both F9 and Bench are off and no recorder is active, stale current is reclaimed.
+        assert!(mb.clear_if_inactive(|| true));
+        assert!(d1.load(Ordering::Acquire), "stale inactive current must be dropped on worker");
+        assert_eq!(mb.with_current(|c| c.is_some()), Some(false));
     }
 
     #[test]

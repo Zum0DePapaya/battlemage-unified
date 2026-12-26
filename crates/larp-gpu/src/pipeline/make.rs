@@ -641,6 +641,7 @@ impl Pending {
                 self.base.is_some(),
                 commit_low,
                 quad_prewarm(),
+                self.base.as_deref().is_some_and(|b| known_quad_key(b.key())),
                 total_ram_gib(),
             );
         // One the title created during its world's load (`LARP_KEEP_WORLD_LOAD`)
@@ -976,15 +977,34 @@ fn defer_cached_compute_enabled() -> bool {
     *DEFER_COMPUTE
 }
 
+/// Previously used base pipeline keys that needed a quad-mask variant (`created::quads()`),
+/// preserved on `<= 16 GiB` warm-manifest starts so first fade-in draws do not miss their
+/// quad variant without eagerly reading/queueing the full 93k listed catalog.
+static KNOWN_QUAD_KEYS: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
+
+fn known_quad_key(key: &str) -> bool {
+    KNOWN_QUAD_KEYS.get().is_some_and(|set| set.contains(key))
+}
+
+fn should_queue_quad_at_creation(
+    quad_prewarm: bool,
+    known_quad: bool,
+    phases_done: bool,
+    takes_quad_mask: bool,
+) -> bool {
+    takes_quad_mask && (known_quad || (quad_prewarm && !phases_done))
+}
+
 fn keep_quad_variant_for(
     is_quad_variant: bool,
     commit_low: bool,
     quad_prewarm: bool,
+    known_quad: bool,
     ram_gib: Option<u64>,
 ) -> bool {
     keeps_quad_variant(
         is_quad_variant,
-        commit_low || (!quad_prewarm && is_low_ram_pc(ram_gib)),
+        commit_low || (!quad_prewarm && !known_quad && is_low_ram_pc(ram_gib)),
     )
 }
 
@@ -2426,10 +2446,13 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     // made on the draw thread with `LARP_QUAD_VARIANT_WAIT=1`. `shared` and
     // the queue hand back the one already queued or made, so a variant is
     // never queued twice.
-    if quad_prewarm()
-        && !PHASES_DONE.load(Ordering::Relaxed)
-        && let Some(g) = p.graphics.as_deref()
-        && g.takes_quad_mask()
+    if let Some(g) = p.graphics.as_deref()
+        && should_queue_quad_at_creation(
+            quad_prewarm(),
+            known_quad_key(p.key()),
+            PHASES_DONE.load(Ordering::Relaxed),
+            g.takes_quad_mask(),
+        )
     {
         let q = shared(Pending::quad_of(&p));
         if q.made.get().is_none() {
@@ -2687,9 +2710,13 @@ fn listed() {
             needs_listed_residency,
             total_ram_gib(),
         ) {
+            let known_quads = super::created::quads();
+            let known_quad_count = known_quads.len();
+            let _ = KNOWN_QUAD_KEYS.set(known_quads);
             tracing::info!(
                 ram_gib = total_ram_gib().unwrap_or(0),
-                "pipelines: <=16 GiB RAM with warm manifest; skipping eager listed-catalog queueing"
+                known_quads = known_quad_count,
+                "pipelines: <=16 GiB RAM with warm manifest; skipping eager listed-catalog queueing (preserved known quad keys)"
             );
             LISTED_QUEUED.store(true, Ordering::Relaxed);
             return;
@@ -5373,19 +5400,37 @@ mod tests {
     fn keep_quad_variant_for_defers_low_ram_unless_quad_prewarm_and_honors_commit_low() {
         // Non-quad pipelines are never kept by this guard.
         for ram in [Some(16), Some(32), None] {
-            assert!(!keep_quad_variant_for(false, false, false, ram));
-            assert!(!keep_quad_variant_for(false, false, true, ram));
+            assert!(!keep_quad_variant_for(false, false, false, false, ram));
+            assert!(!keep_quad_variant_for(false, false, true, false, ram));
+            assert!(!keep_quad_variant_for(false, false, false, true, ram));
         }
-        // <=16 GiB defers quad variants unless LARP_QUAD_PREWARM=1 is active, and still honors commit_low.
-        assert!(!keep_quad_variant_for(true, false, false, Some(15)));
-        assert!(!keep_quad_variant_for(true, false, false, Some(16)));
-        assert!(keep_quad_variant_for(true, false, true, Some(16)));
-        assert!(!keep_quad_variant_for(true, true, true, Some(16)));
+        // <=16 GiB defers unknown quad variants unless LARP_QUAD_PREWARM=1 is active,
+        // keeps explicitly known warm quad variants under the commit guard, and honors commit_low.
+        assert!(!keep_quad_variant_for(true, false, false, false, Some(15)));
+        assert!(!keep_quad_variant_for(true, false, false, false, Some(16)));
+        assert!(keep_quad_variant_for(true, false, true, false, Some(16)));
+        assert!(keep_quad_variant_for(true, false, false, true, Some(16)));
+        assert!(!keep_quad_variant_for(true, true, true, false, Some(16)));
+        assert!(!keep_quad_variant_for(true, true, false, true, Some(16)));
         // >16 GiB and unknown RAM keep quad variants unless commit_low is active.
         for ram in [Some(17), Some(32), None] {
-            assert!(keep_quad_variant_for(true, false, false, ram));
-            assert!(!keep_quad_variant_for(true, true, false, ram));
+            assert!(keep_quad_variant_for(true, false, false, false, ram));
+            assert!(!keep_quad_variant_for(true, true, false, false, ram));
         }
+    }
+
+    #[test]
+    fn s7_low_ram_warm_manifest_skips_bulk_catalog_but_queues_known_quad_keys_at_creation() {
+        // Low-RAM warm manifest skips bulk 93k listed queueing...
+        assert!(!should_queue_listed(false, true, false, Some(16)));
+        // ...while still recognizing previously used quad keys at base creation (both before
+        // and after PHASES_DONE), without bulk-prewarming unknown quad-capable pipelines.
+        assert!(should_queue_quad_at_creation(false, true, false, true));
+        assert!(should_queue_quad_at_creation(false, true, true, true));
+        assert!(!should_queue_quad_at_creation(false, true, false, false));
+        assert!(!should_queue_quad_at_creation(false, false, false, true));
+        assert!(should_queue_quad_at_creation(true, false, false, true));
+        assert!(!should_queue_quad_at_creation(true, false, true, true));
     }
 
     #[test]

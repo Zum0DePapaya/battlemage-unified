@@ -562,21 +562,24 @@ pub fn publish_storage(rate: StorageRate) {
 fn publish_storage_at(rate: StorageRate, now_ms: u64) {
     let packed = u64::from(rate.requests_s.to_bits())
         | (u64::from(rate.destination_mb_s.to_bits()) << 32);
+    // Seqlock write protocol: advance serial even -> odd before payload writes,
+    // fence(Release), write payload, fence(Release), advance odd -> even.
+    STORAGE_SERIAL.fetch_add(1, Ordering::Release);
+    std::sync::atomic::fence(Ordering::Release);
     STORAGE_PACKED.store(packed, Ordering::Relaxed);
     STORAGE_AT_MS.store(now_ms, Ordering::Relaxed);
+    std::sync::atomic::fence(Ordering::Release);
     STORAGE_SERIAL.fetch_add(1, Ordering::Release);
 }
 
-/// Reads the latest DirectStorage rate, returning `None` before any report or after 2 s.
-pub(crate) fn read_storage_at(now_ms: u64) -> Option<StorageRate> {
-    let s1 = STORAGE_SERIAL.load(Ordering::Acquire);
-    if s1 == 0 {
-        return None;
-    }
-    let packed = STORAGE_PACKED.load(Ordering::Relaxed);
-    let at_ms = STORAGE_AT_MS.load(Ordering::Relaxed);
-    let s2 = STORAGE_SERIAL.load(Ordering::Acquire);
-    if s1 != s2 || at_ms == 0 || now_ms.saturating_sub(at_ms) > STORAGE_EXPIRY_MS {
+fn decode_storage_seqlock(
+    s1: u64,
+    packed: u64,
+    at_ms: u64,
+    s2: u64,
+    now_ms: u64,
+) -> Option<StorageRate> {
+    if s1 == 0 || (s1 & 1) != 0 || s1 != s2 || at_ms == 0 || now_ms.saturating_sub(at_ms) > STORAGE_EXPIRY_MS {
         return None;
     }
     let requests_s = f32::from_bits(packed as u32);
@@ -592,6 +595,20 @@ pub(crate) fn read_storage_at(now_ms: u64) -> Option<StorageRate> {
         requests_s,
         destination_mb_s,
     })
+}
+
+/// Reads the latest DirectStorage rate, returning `None` before any report,
+/// during an in-progress seqlock write, or after 2 s.
+pub(crate) fn read_storage_at(now_ms: u64) -> Option<StorageRate> {
+    let s1 = STORAGE_SERIAL.load(Ordering::Acquire);
+    if s1 == 0 || (s1 & 1) != 0 {
+        return None;
+    }
+    let packed = STORAGE_PACKED.load(Ordering::Relaxed);
+    let at_ms = STORAGE_AT_MS.load(Ordering::Relaxed);
+    std::sync::atomic::fence(Ordering::Acquire);
+    let s2 = STORAGE_SERIAL.load(Ordering::Acquire);
+    decode_storage_seqlock(s1, packed, at_ms, s2, now_ms)
 }
 
 pub(crate) use sampler::{PanelInput, PanelOpts, Sampler, SystemMetrics, VramInfo};
@@ -1468,6 +1485,7 @@ mod ring_tests {
 
     #[test]
     fn storage_rate_publishes_and_expires_after_2s() {
+        let before = super::STORAGE_SERIAL.load(std::sync::atomic::Ordering::Acquire);
         publish_storage_at(
             StorageRate {
                 requests_s: 120.5,
@@ -1475,10 +1493,31 @@ mod ring_tests {
             },
             30_000,
         );
+        let after = super::STORAGE_SERIAL.load(std::sync::atomic::Ordering::Acquire);
+        assert_eq!(after & 1, 0, "seqlock serial must end even after publication");
+        assert!(after >= before + 2, "each publication must advance odd then even (+2)");
         let got = read_storage_at(31_000).expect("fresh storage rate");
         assert!((got.requests_s - 120.5).abs() < 1e-3);
         assert!((got.destination_mb_s - 412.25).abs() < 1e-3);
         assert_eq!(read_storage_at(32_001), None);
+    }
+
+    #[test]
+    fn m4_storage_seqlock_rejects_odd_and_torn_reads() {
+        use super::decode_storage_seqlock;
+        let packed = u64::from(90.0f32.to_bits()) | (u64::from(300.0f32.to_bits()) << 32);
+
+        // Uninitialized serial 0 -> None.
+        assert_eq!(decode_storage_seqlock(0, packed, 10_000, 0, 10_500), None);
+        // Odd serial (write in progress) -> None even if s1 == s2.
+        assert_eq!(decode_storage_seqlock(3, packed, 10_000, 3, 10_500), None);
+        // Torn read (serial advanced between s1 and s2) -> None.
+        assert_eq!(decode_storage_seqlock(2, packed, 10_000, 3, 10_500), None);
+        assert_eq!(decode_storage_seqlock(2, packed, 10_000, 4, 10_500), None);
+        // Matching non-zero even serial -> accepted.
+        let got = decode_storage_seqlock(4, packed, 10_000, 4, 10_500).expect("consistent even read");
+        assert!((got.requests_s - 90.0).abs() < 1e-3);
+        assert!((got.destination_mb_s - 300.0).abs() < 1e-3);
     }
 
     #[test]

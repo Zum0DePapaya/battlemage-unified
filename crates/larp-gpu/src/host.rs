@@ -110,6 +110,18 @@ pub(crate) fn is_xe_lpg_uma_device(vendor: u32, device_id: u32) -> bool {
     vendor == INTEL && (device_id & 0xff00) == 0x7d00
 }
 
+/// Whether `(vendor, device_id)` is a known Intel UMA iGPU (`0x7dxx` Meteor/Arrow Lake,
+/// `0x64a0` Lunar Lake 130V, `0xb080` Panther Lake B390).
+pub(crate) fn is_intel_known_uma_device(vendor: u32, device_id: u32) -> bool {
+    vendor == INTEL
+        && ((device_id & 0xff00) == 0x7d00 || device_id == 0x64a0 || device_id == 0xb080)
+}
+
+/// Whether `(vendor, device_id)` is a validated discrete Intel Arc Battlemage (Xe2-HPG, `0xe20b`) GPU.
+pub(crate) fn is_xe2_hpg_device(vendor: u32, device_id: u32) -> bool {
+    vendor == INTEL && device_id == 0xe20b
+}
+
 /// Whether `(vendor, device_id)` is a discrete AMD RDNA 2 GPU (RX 6000:
 /// Navi 21 `0x73A0..=0x73BF`, Navi 22 `0x73C0..=0x73DF`, Navi 23
 /// `0x73E0..=0x73FF` excluding Navi 33 RX 7600M XT `0x73F0`, and
@@ -128,6 +140,11 @@ pub(crate) fn is_intel_xe_hpg() -> bool {
 /// Whether the host is an Intel Meteor Lake / Arrow Lake Xe-LPG UMA (`0x7dxx`) iGPU under native Windows.
 pub(crate) fn is_intel_xe_lpg_uma() -> bool {
     is_intel() && is_xe_lpg_uma_device(host_vendor(), host_device_id())
+}
+
+/// Whether the host is a known Intel UMA iGPU (`0x7dxx`, `0x64a0`, `0xb080`) under native Windows.
+pub(crate) fn is_intel_known_uma() -> bool {
+    is_intel() && is_intel_known_uma_device(host_vendor(), host_device_id())
 }
 
 /// Outcome of disabling D3D12 runtime background shader work on native Windows Intel.
@@ -8962,7 +8979,7 @@ const LATE_MOST: usize = 256;
 const LATE_MOST_HOST_LISTS: usize = 640;
 
 #[inline]
-const fn host_list_cap_for(small_card: bool) -> usize {
+pub(crate) const fn host_list_cap_for(small_card: bool) -> usize {
     if small_card {
         LATE_MOST
     } else {
@@ -13646,7 +13663,7 @@ impl Host {
             early_mode,
             on_wine(),
             is_intel(),
-            is_intel_xe_hpg(),
+            host_device_id(),
             uma_known(),
             crate::mips::ahead_allowed_under(crate::commit_pressure::current()),
         );
@@ -21832,7 +21849,7 @@ pub(crate) fn present_occluded_or_iconic() -> bool {
     unsafe { IsIconic(HWND(hwnd as *mut std::ffi::c_void)) }.as_bool()
 }
 
-fn query_monitor_refresh_mhz(hwnd: HWND, last_hmonitor: &mut isize, force: bool) {
+fn query_monitor_refresh_mhz(hwnd: HWND, last_hmonitor: &mut isize, force: bool) -> bool {
     use windows::Win32::Graphics::Gdi::{
         DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW,
         MONITOR_DEFAULTTONEAREST, MONITORINFOEXW, MonitorFromWindow,
@@ -21841,17 +21858,18 @@ fn query_monitor_refresh_mhz(hwnd: HWND, last_hmonitor: &mut isize, force: bool)
     let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
     let hmon_raw = hmon.0 as isize;
     if hmon_raw == 0 {
-        return;
+        return false;
     }
+    let monitor_changed = *last_hmonitor != 0 && hmon_raw != *last_hmonitor;
     if !force && hmon_raw == *last_hmonitor {
-        return;
+        return false;
     }
     *last_hmonitor = hmon_raw;
     let mut info = MONITORINFOEXW::default();
     info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
     // SAFETY: `info.monitorInfo.cbSize` is initialized to `size_of::<MONITORINFOEXW>()`.
     if !unsafe { GetMonitorInfoW(hmon, std::ptr::from_mut(&mut info.monitorInfo)) }.as_bool() {
-        return;
+        return monitor_changed;
     }
     let mut mode = DEVMODEW {
         dmSize: size_of::<DEVMODEW>() as u16,
@@ -21871,6 +21889,7 @@ fn query_monitor_refresh_mhz(hwnd: HWND, last_hmonitor: &mut isize, force: bool)
         let stored = if hz_mhz >= 24_000 { hz_mhz } else { 0 };
         MONITOR_REFRESH_HZ_MILLIS.store(stored, Ordering::Relaxed);
     }
+    monitor_changed
 }
 
 /// Whether the swap chain was made to present without waiting for the
@@ -22083,6 +22102,7 @@ struct Presenter {
     latency_token_consumed: bool,
     max_latency: u32,
     occluded: bool,
+    color_space_valid: bool,
     last_hmonitor: isize,
     width: u32,
     height: u32,
@@ -22133,15 +22153,22 @@ impl Presenter {
         }
     }
 
-    fn refresh_monitor_hz_if_needed(&mut self, force: bool) {
-        let changed = DISPLAY_CHANGED.swap(false, Ordering::Acquire);
-        query_monitor_refresh_mhz(self.hwnd, &mut self.last_hmonitor, force || changed);
+    fn refresh_monitor_hz_if_needed(&mut self, force: bool) -> bool {
+        let display_changed = DISPLAY_CHANGED.swap(false, Ordering::Acquire);
+        let monitor_changed = query_monitor_refresh_mhz(
+            self.hwnd,
+            &mut self.last_hmonitor,
+            force || display_changed,
+        );
+        display_changed || monitor_changed
     }
 
     fn note_presented(&mut self) {
         let second_tick = self.meter.frame(self.hwnd);
-        if second_tick || DISPLAY_CHANGED.load(Ordering::Relaxed) {
-            self.refresh_monitor_hz_if_needed(false);
+        if (second_tick || DISPLAY_CHANGED.load(Ordering::Relaxed))
+            && self.refresh_monitor_hz_if_needed(false)
+        {
+            self.color_space_valid = false;
         }
     }
 
@@ -25099,8 +25126,11 @@ impl Host {
                         u64::from(width) << 32 | u64::from(height),
                         Ordering::Relaxed,
                     );
-                    p.refresh_monitor_hz_if_needed(true);
-                    if !crate::hdr::apply_swap_chain(&p.swap_chain, p.hwnd, format) {
+                    p.color_space_valid = false;
+                    let _ = p.refresh_monitor_hz_if_needed(true);
+                    if !crate::hdr::ensure_chain_valid(&mut p.color_space_valid, false, || {
+                        crate::hdr::apply_swap_chain(&p.swap_chain, p.hwnd, format)
+                    }) {
                         tracing::error!(
                             width,
                             height,
@@ -25125,6 +25155,19 @@ impl Host {
                     return None;
                 }
             }
+        }
+        let output_changed = p.refresh_monitor_hz_if_needed(false);
+        if !crate::hdr::ensure_chain_valid(&mut p.color_space_valid, output_changed, || {
+            crate::hdr::apply_swap_chain(&p.swap_chain, p.hwnd, p.format)
+        }) {
+            tracing::error!(
+                width = p.width,
+                height = p.height,
+                format = p.format.0,
+                frame,
+                "swap chain: HDR/SDR colorspace invalid before present; skipping present"
+            );
+            return None;
         }
         // Frame generation shows the frame itself, behind the frames it
         // generates before it, unless the frame is read back at once.
@@ -25920,6 +25963,7 @@ impl Host {
                 latency_token_consumed: false,
                 max_latency,
                 occluded: false,
+                color_space_valid: true,
                 last_hmonitor: 0,
                 width,
                 height,
@@ -27051,17 +27095,22 @@ mod removal_report_tests {
 }
 
 /// Whether `mips_send` may route eligible `ahead == 0` late uploads onto `copy_queue`
-/// under `early_mode`: strictly native discrete Battlemage (Xe2-HPG) when ahead work
-/// is permitted under current commit pressure.
+/// under `early_mode`: strictly validated native discrete Battlemage (Xe2-HPG, `0xe20b`)
+/// when ahead work is permitted under current commit pressure.
 fn early_late_copy_allowed(
     early_mode: bool,
     on_wine: bool,
     is_intel: bool,
-    is_xe_hpg: bool,
+    device_id: u32,
     uma: Option<bool>,
     ahead_allowed: bool,
 ) -> bool {
-    early_mode && !on_wine && is_intel && !is_xe_hpg && matches!(uma, Some(false)) && ahead_allowed
+    early_mode
+        && !on_wine
+        && is_intel
+        && is_xe2_hpg_device(INTEL, device_id)
+        && matches!(uma, Some(false))
+        && ahead_allowed
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30917,23 +30966,27 @@ mod mips_send_batch_and_copy_tests {
 
     #[test]
     fn early_late_copy_allowed_gates_strictly_to_native_discrete_battlemage() {
-        // Native discrete Battlemage (Xe2-HPG) in early_mode with ahead allowed -> true.
-        assert!(early_late_copy_allowed(true, false, true, false, Some(false), true));
+        // Validated native discrete Battlemage (Xe2-HPG, 0xe20b) in early_mode with ahead allowed -> true.
+        assert!(early_late_copy_allowed(true, false, true, 0xe20b, Some(false), true));
 
         // Rejects NVIDIA / AMD (!is_intel).
-        assert!(!early_late_copy_allowed(true, false, false, false, Some(false), true));
-        // Rejects Alchemist (is_xe_hpg).
-        assert!(!early_late_copy_allowed(true, false, true, true, Some(false), true));
-        // Rejects Intel UMA (Some(true)).
-        assert!(!early_late_copy_allowed(true, false, true, false, Some(true), true));
+        assert!(!early_late_copy_allowed(true, false, false, 0xe20b, Some(false), true));
+        // Rejects Alchemist (0x56a0).
+        assert!(!early_late_copy_allowed(true, false, true, 0x56a0, Some(false), true));
+        // Rejects unknown discrete Intel device ID (M5: positive Xe2-HPG match required).
+        assert!(!early_late_copy_allowed(true, false, true, 0x9999, Some(false), true));
+        // Rejects Intel UMA (Some(true)) even on B580/known UMA IDs.
+        assert!(!early_late_copy_allowed(true, false, true, 0xe20b, Some(true), true));
+        assert!(!early_late_copy_allowed(true, false, true, 0xb080, Some(true), true));
+        assert!(!early_late_copy_allowed(true, false, true, 0x64a0, Some(true), true));
         // Rejects unknown UMA (None).
-        assert!(!early_late_copy_allowed(true, false, true, false, None, true));
+        assert!(!early_late_copy_allowed(true, false, true, 0xe20b, None, true));
         // Rejects Wine/Proton (on_wine).
-        assert!(!early_late_copy_allowed(true, true, true, false, Some(false), true));
+        assert!(!early_late_copy_allowed(true, true, true, 0xe20b, Some(false), true));
         // Rejects non-early modes (!early_mode).
-        assert!(!early_late_copy_allowed(false, false, true, false, Some(false), true));
+        assert!(!early_late_copy_allowed(false, false, true, 0xe20b, Some(false), true));
         // Rejects critical commit pressure / shutdown (!ahead_allowed).
-        assert!(!early_late_copy_allowed(true, false, true, false, Some(false), false));
+        assert!(!early_late_copy_allowed(true, false, true, 0xe20b, Some(false), false));
     }
 
     #[test]
