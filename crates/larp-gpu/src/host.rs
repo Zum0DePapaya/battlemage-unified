@@ -62,11 +62,61 @@ static HOST_RAW_BARYCENTRICS_FALSE: std::sync::atomic::AtomicBool =
 /// Packed `(WaveLaneCountMin << 16) | WaveLaneCountMax` from `D3D12_OPTIONS1` (0: unknown).
 static WAVE_LANE_RANGE: AtomicU32 = AtomicU32::new(0);
 
+/// Whether the selected host device reported `D3D12_OPTIONS1.WaveOps == TRUE`.
+static HOST_WAVE_OPS_SUPPORTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Highest shader model reported by `D3D12_FEATURE_SHADER_MODEL` (0: unknown).
+static HOST_SHADER_MODEL: AtomicU32 = AtomicU32::new(0);
+
 /// Returns the host adapter's `(WaveLaneCountMin, WaveLaneCountMax)` once D3D12 initializes.
 pub(crate) fn wave_lane_range() -> Option<(u32, u32)> {
     let packed = WAVE_LANE_RANGE.load(Ordering::Relaxed);
     let (min, max) = (packed >> 16, packed & 0xffff);
     (min != 0 && max >= min).then_some((min, max))
+}
+
+/// Returns whether `D3D12_OPTIONS1.WaveOps` was reported true on the host device.
+pub(crate) fn host_wave_ops_supported() -> bool {
+    HOST_WAVE_OPS_SUPPORTED.load(Ordering::Relaxed)
+}
+
+/// Returns the host device's reported `HighestShaderModel` raw value (0 if unknown).
+pub(crate) fn host_shader_model() -> u32 {
+    HOST_SHADER_MODEL.load(Ordering::Relaxed)
+}
+
+/// Strict B580 (`8086:e20b`) host capability gate for `GC_7` (`90f66a7ce8cd6085`).
+/// Never trusts mesh checks, effective wave overrides, or non-Alchemist inference.
+pub(crate) fn gc7_host_caps_eligible(
+    is_windows: bool,
+    on_wine: bool,
+    is_intel: bool,
+    device_id: u32,
+    shader_model: u32,
+    wave_ops: bool,
+    wave_range: Option<(u32, u32)>,
+) -> bool {
+    is_windows
+        && !on_wine
+        && is_intel
+        && device_id == 0xe20b
+        && shader_model >= D3D_SHADER_MODEL_6_6.0 as u32
+        && wave_ops
+        && wave_range.is_some_and(|(lo, hi)| lo > 0 && lo <= 32 && hi >= 32)
+}
+
+/// Live host capability snapshot for [`gc7_host_caps_eligible`].
+pub(crate) fn gc7_host_eligible() -> bool {
+    gc7_host_caps_eligible(
+        cfg!(windows),
+        on_wine(),
+        is_intel(),
+        host_device_id(),
+        host_shader_model(),
+        host_wave_ops_supported(),
+        wave_lane_range(),
+    )
 }
 
 /// Stores the host adapter's vendor id. A vendor of 0 (not known) leaves what is stored.
@@ -4976,12 +5026,26 @@ fn create() -> windows::core::Result<Host> {
             );
             larp_shader::emit::set_host_max_wave(effective_wave);
             larp_shader::emit::set_host_min_wave(o1.WaveLaneCountMin);
+            HOST_WAVE_OPS_SUPPORTED.store(o1.WaveOps.as_bool(), Ordering::Relaxed);
             if o1.WaveLaneCountMin != 0 && o1.WaveLaneCountMax >= o1.WaveLaneCountMin {
                 WAVE_LANE_RANGE.store(
                     (o1.WaveLaneCountMin.min(0xffff) << 16) | o1.WaveLaneCountMax.min(0xffff),
                     Ordering::Relaxed,
                 );
             }
+        }
+        let mut sm = D3D12_FEATURE_DATA_SHADER_MODEL {
+            HighestShaderModel: D3D_SHADER_MODEL_6_6,
+        };
+        if device
+            .CheckFeatureSupport(
+                D3D12_FEATURE_SHADER_MODEL,
+                (&raw mut sm).cast(),
+                size_of_val(&sm) as u32,
+            )
+            .is_ok()
+        {
+            HOST_SHADER_MODEL.store(sm.HighestShaderModel.0 as u32, Ordering::Relaxed);
         }
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())

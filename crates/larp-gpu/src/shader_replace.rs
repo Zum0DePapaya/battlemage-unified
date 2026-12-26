@@ -1409,11 +1409,16 @@ fn wave_range_refusal(stage: &str, declared: Option<(u32, u32)>, host: Option<(u
 const GC7_COMPUTE_HASH: ReplacementHash = ReplacementHash(0x90f6_6a7c_e8cd_6085);
 const GC3_COMPUTE_HASH: ReplacementHash = ReplacementHash(0x915e_d81e_a580_a276);
 
+/// Authenticated per-heap BLAKE3 digests `(wide_heap, blake3_hex)` for reviewed
+/// B580 `GC_7` (`90f66a7ce8cd6085`) compute replacements. Empty until Commit 20
+/// (`GC.6`) verifies compiled DXIL metadata and byte-identity proofs.
+const GC7_APPROVED_DIGESTS: &[(bool, &str)] = &[];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ComputePolicy {
     Allow,
     RefuseLooseGc3,
-    QuarantineGc7,
+    Gc7Strict,
 }
 
 fn compute_policy(hash: &str, stage: &str) -> ComputePolicy {
@@ -1422,14 +1427,13 @@ fn compute_policy(hash: &str, stage: &str) -> ComputePolicy {
     }
     match ReplacementHash::parse(hash) {
         Some(GC3_COMPUTE_HASH) => ComputePolicy::RefuseLooseGc3,
-        Some(GC7_COMPUTE_HASH) => ComputePolicy::QuarantineGc7,
+        Some(GC7_COMPUTE_HASH) => ComputePolicy::Gc7Strict,
         _ => ComputePolicy::Allow,
     }
 }
 
-#[cfg(test)]
 pub(crate) fn is_gc7_compute(hash: &str, stage: &str) -> bool {
-    compute_policy(hash, stage) == ComputePolicy::QuarantineGc7
+    compute_policy(hash, stage) == ComputePolicy::Gc7Strict
 }
 
 fn refuse_without_translation_policy(hash: &str, stage: &str) -> Option<&'static str> {
@@ -1437,11 +1441,153 @@ fn refuse_without_translation_policy(hash: &str, stage: &str) -> Option<&'static
         ComputePolicy::RefuseLooseGc3 => {
             Some("loose GC_3 (915ed81ea580a276) compute replacement is refused")
         }
-        ComputePolicy::QuarantineGc7 => {
+        ComputePolicy::Gc7Strict => {
             Some("GC_7 (90f66a7ce8cd6085) compute replacement is refused without translation")
         }
         ComputePolicy::Allow => None,
     }
+}
+
+/// Parsed DXIL + PSV0 compute metadata for strict replacement verification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ComputeDxilMeta {
+    pub shader_model: (u8, u8),
+    pub wave_lanes: Option<(u32, u32)>,
+    pub numthreads: Option<(u32, u32, u32)>,
+    pub psv_stage: Option<u8>,
+}
+
+pub(crate) fn compute_dxil_meta(dxil: &[u8]) -> Option<ComputeDxilMeta> {
+    let c = Container::parse(dxil).ok()?;
+    let dxil_part = c.part(FourCC::DXIL)?;
+    let prog = DxilProgram::parse(dxil_part.data).ok()?;
+    if prog.kind != ShaderKind::Compute {
+        return None;
+    }
+    let wave = wave_lanes(dxil);
+    let (numthreads, psv_stage) = c
+        .part(FourCC::PSV0)
+        .and_then(|p| {
+            let psv = p.data;
+            let word = |at: usize| {
+                psv.get(at..at + 4)
+                    .map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")))
+            };
+            let info = word(0)? as usize;
+            if info < 48 || psv.len() < 4 + info {
+                return None;
+            }
+            let stage = psv[4 + 24];
+            let threads = (word(4 + 36)?, word(4 + 40)?, word(4 + 44)?);
+            Some((Some(threads), Some(stage)))
+        })
+        .unwrap_or((None, None));
+    Some(ComputeDxilMeta {
+        shader_model: prog.shader_model,
+        wave_lanes: wave,
+        numthreads,
+        psv_stage,
+    })
+}
+
+/// Verifies the pre-mutation original translated `HostShader` satisfies the
+/// `gather_classified_xe2.hlsli` binding contract (`b0` >= 8 dwords with tables
+/// at 4/5 and group base at 7, `t252`/`t253` space1, `s0..=6` non-comparison
+/// samplers + comparison sampler `s7`).
+fn gc7_interface_valid(host: &HostShader) -> Result<(), String> {
+    if host.stage != HwStage::Cs {
+        return Err(format!("GC_7 expected compute stage, got {:?}", host.stage));
+    }
+    if host.user_data_dwords() < 8 {
+        return Err(format!(
+            "GC_7 requires >= 8 b0 user-data dwords, got {}",
+            host.user_data_dwords()
+        ));
+    }
+    let has_table = |idx: u32| {
+        host.user_data
+            .iter()
+            .any(|u| u.index == idx && u.root == RootType::Table)
+    };
+    if !has_table(4) || !has_table(5) {
+        return Err("GC_7 requires descriptor table user-data dwords at indices 4 and 5".to_owned());
+    }
+    if !host
+        .user_data
+        .iter()
+        .any(|u| u.index == 7 && u.root == RootType::Other(USER_GROUP_BASE))
+    {
+        return Err("GC_7 requires USER_GROUP_BASE user-data dword at index 7".to_owned());
+    }
+    if !host.root_srvs.contains(&SLOT_TABLES) || !host.root_srvs.contains(&SLOT_SHIFTS) {
+        return Err("GC_7 requires root SRVs t252 (SLOT_TABLES) and t253 (SLOT_SHIFTS)".to_owned());
+    }
+    if host.static_samplers.len() < 8 {
+        return Err(format!(
+            "GC_7 requires >= 8 static samplers (s0..=6 + comparison s7), got {}",
+            host.static_samplers.len()
+        ));
+    }
+    for (idx, s) in host.static_samplers[..7].iter().enumerate() {
+        if (s.filter & 0x80) != 0 {
+            return Err(format!("GC_7 static sampler s{idx} must not be a comparison sampler"));
+        }
+    }
+    if (host.static_samplers[7].filter & 0x80) == 0 {
+        return Err("GC_7 static sampler s7 must be a comparison sampler".to_owned());
+    }
+    Ok(())
+}
+
+/// Full fail-closed eligibility gate for `GC_7` (`90f66a7ce8cd6085`), evaluated
+/// on the final selected DXIL bytes and original `HostShader` BEFORE any mutation.
+fn gc7_verify_candidate(
+    caps_ok: bool,
+    wide_heap: bool,
+    approved: &[(bool, &str)],
+    file_bytes: &[u8],
+    clean_file: bool,
+    host: &HostShader,
+) -> Result<(), String> {
+    if !caps_ok {
+        return Err("host does not meet strict B580 (8086:e20b, SM 6.6, WaveOps, Wave32) GC_7 gate".to_owned());
+    }
+    if !clean_file {
+        return Err("GC_7 file is unvalidated (digest_set) or has unexpected sidecar metadata".to_owned());
+    }
+    let digest = blake3::hash(file_bytes).to_hex();
+    if !approved
+        .iter()
+        .any(|&(w, hex)| w == wide_heap && hex == digest.as_str())
+    {
+        return Err(format!(
+            "GC_7 digest {} is not approved for active heap (wide={wide_heap})",
+            &digest[..16]
+        ));
+    }
+    let meta = compute_dxil_meta(file_bytes)
+        .ok_or_else(|| "GC_7 DXIL container failed compute metadata parse".to_owned())?;
+    let (sm_maj, sm_min) = meta.shader_model;
+    if sm_maj < 6 || (sm_maj == 6 && sm_min < 6) {
+        return Err(format!("GC_7 requires cs_6_6+, got cs_{sm_maj}_{sm_min}"));
+    }
+    if meta.psv_stage != Some(5) {
+        return Err(format!("GC_7 requires PSV0 compute stage 5, got {:?}", meta.psv_stage));
+    }
+    if meta.wave_lanes != Some((32, 32)) {
+        return Err(format!(
+            "GC_7 requires exact pinned wave_lanes (32, 32), got {:?}",
+            meta.wave_lanes
+        ));
+    }
+    if meta.numthreads != Some((8, 4, 1)) {
+        return Err(format!(
+            "GC_7 requires numthreads (8, 4, 1), got {:?}",
+            meta.numthreads
+        ));
+    }
+    gc7_interface_valid(host)?;
+    Ok(())
 }
 
 fn raw_entry_if_open(hash: &str, stage: &str) -> Option<&'static File> {
@@ -1454,30 +1600,20 @@ fn raw_entry_if_open(hash: &str, stage: &str) -> Option<&'static File> {
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
-    match compute_policy(hash, stage) {
-        ComputePolicy::RefuseLooseGc3 => {
-            if raw_entry_if_open(hash, stage).is_some() {
-                REFUSED.fetch_add(1, Relaxed);
-                tracing::warn!(
-                    hash,
-                    stage,
-                    "shader replacement refused: loose GC_3 compute replacement is denied; the translation is used"
-                );
-            }
-            return None;
+    let policy = compute_policy(hash, stage);
+    if policy == ComputePolicy::RefuseLooseGc3 {
+        if raw_entry_if_open(hash, stage).is_some() {
+            REFUSED.fetch_add(1, Relaxed);
+            tracing::warn!(
+                hash,
+                stage,
+                "shader replacement refused: loose GC_3 compute replacement is denied; the translation is used"
+            );
         }
-        ComputePolicy::QuarantineGc7 => {
-            if raw_entry_if_open(hash, stage).is_some() {
-                REFUSED.fetch_add(1, Relaxed);
-                tracing::warn!(
-                    hash,
-                    stage,
-                    "shader replacement quarantined: unverified GC_7 compute replacement is refused; the translation is used"
-                );
-            }
-            return None;
-        }
-        ComputePolicy::Allow => {}
+        return None;
+    }
+    if policy == ComputePolicy::Gc7Strict && raw_entry_if_open(hash, stage).is_none() {
+        return None;
     }
     let raw = raw_entry(hash, stage)?;
     let guard = committed_guard();
@@ -1543,6 +1679,26 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     } else {
         o3_variant?
     };
+    if policy == ComputePolicy::Gc7Strict {
+        let clean_file = !file.digest_set && file.views.is_empty() && !file.heap && file.interface.is_none();
+        if let Err(why) = gc7_verify_candidate(
+            crate::host::gc7_host_eligible(),
+            wide,
+            GC7_APPROVED_DIGESTS,
+            &file.bytes,
+            clean_file,
+            host,
+        ) {
+            REFUSED.fetch_add(1, Relaxed);
+            tracing::warn!(
+                hash,
+                stage,
+                file = %file.path.display(),
+                "shader replacement refused: {why}; the translation is used"
+            );
+            return None;
+        }
+    }
     if let Some(why) = wave_range_refusal(stage, wave_lanes(&file.bytes), crate::host::wave_lane_range()) {
         REFUSED.fetch_add(1, Relaxed);
         tracing::warn!(
@@ -3110,7 +3266,7 @@ mod shadow_ray_tile_sync_tests {
         let gc3 = "915ed81ea580a276";
 
         // Exact compute-only policy matching.
-        assert_eq!(compute_policy(gc7, "compute"), ComputePolicy::QuarantineGc7);
+        assert_eq!(compute_policy(gc7, "compute"), ComputePolicy::Gc7Strict);
         assert_eq!(compute_policy(gc3, "compute"), ComputePolicy::RefuseLooseGc3);
         assert!(is_gc7_compute(gc7, "compute"));
         assert!(!is_gc7_compute(gc3, "compute"));
@@ -3280,5 +3436,171 @@ mod shadow_ray_tile_sync_tests {
         assert!(!gc7_src.contains("Wave=NONE"));
         assert!(gc2_src.contains("#define GATHER_HAS_LOCAL_VOLUMES 0"));
         assert!(gc6_src.contains("#define GATHER_HAS_LOCAL_VOLUMES 0"));
+    }
+
+    fn synth_compute_dxil(
+        sm: (u8, u8),
+        psv_stage: u8,
+        wave: (u32, u32),
+        threads: (u32, u32, u32),
+    ) -> Vec<u8> {
+        let mut dxil_part = Vec::new();
+        let ver = (5u32 << 16) | (u32::from(sm.0) << 4) | u32::from(sm.1);
+        dxil_part.extend_from_slice(&ver.to_le_bytes());
+        dxil_part.extend_from_slice(&7u32.to_le_bytes()); // 28 bytes = 7 dwords
+        dxil_part.extend_from_slice(b"DXIL");
+        dxil_part.extend_from_slice(&((1u32 << 8) | 6).to_le_bytes());
+        dxil_part.extend_from_slice(&16u32.to_le_bytes());
+        dxil_part.extend_from_slice(&4u32.to_le_bytes());
+        dxil_part.extend_from_slice(&[0x42, 0x43, 0xC0, 0xDE]);
+
+        let mut psv_part = Vec::new();
+        psv_part.extend_from_slice(&48u32.to_le_bytes());
+        let mut info = [0u8; 48];
+        info[16..20].copy_from_slice(&wave.0.to_le_bytes());
+        info[20..24].copy_from_slice(&wave.1.to_le_bytes());
+        info[24] = psv_stage;
+        info[36..40].copy_from_slice(&threads.0.to_le_bytes());
+        info[40..44].copy_from_slice(&threads.1.to_le_bytes());
+        info[44..48].copy_from_slice(&threads.2.to_le_bytes());
+        psv_part.extend_from_slice(&info);
+        psv_part.extend_from_slice(&0u32.to_le_bytes());
+
+        let parts: [(&[u8; 4], &[u8]); 2] = [(b"PSV0", &psv_part), (b"DXIL", &dxil_part)];
+        let header_len = 32 + parts.len() * 4;
+        let mut out = Vec::new();
+        out.extend_from_slice(b"DXBC");
+        out.extend_from_slice(&[0u8; 16]);
+        out.extend_from_slice(&1u32.to_le_bytes());
+        let total_size = header_len + parts.iter().map(|(_, d)| 8 + d.len()).sum::<usize>();
+        out.extend_from_slice(&(total_size as u32).to_le_bytes());
+        out.extend_from_slice(&(parts.len() as u32).to_le_bytes());
+        let mut off = header_len as u32;
+        for (_, d) in &parts {
+            out.extend_from_slice(&off.to_le_bytes());
+            off += 8 + d.len() as u32;
+        }
+        for (fourcc, d) in &parts {
+            out.extend_from_slice(*fourcc);
+            out.extend_from_slice(&(d.len() as u32).to_le_bytes());
+            out.extend_from_slice(d);
+        }
+        out
+    }
+
+    fn valid_gc7_host() -> super::HostShader {
+        use larp_shader::emit::{SLOT_SHIFTS, SLOT_TABLES, StaticSampler, USER_GROUP_BASE, UserData};
+        use larp_shader::{HwStage, RootType};
+        let mut static_samplers = Vec::new();
+        for i in 0..8 {
+            let mut s = StaticSampler::from_words([0; 4]);
+            if i == 7 {
+                s.filter |= 0x80;
+            } else {
+                s.filter &= !0x80;
+            }
+            static_samplers.push(s);
+        }
+        super::HostShader {
+            stage: HwStage::Cs,
+            dxil: vec![1, 2, 3, 4],
+            user_data: vec![
+                UserData { index: 4, slot: 0, root: RootType::Table, dword: 0 },
+                UserData { index: 5, slot: 1, root: RootType::Table, dword: 0 },
+                UserData { index: 7, slot: 0, root: RootType::Other(USER_GROUP_BASE), dword: 0 },
+            ],
+            samplers: vec![[0; 4]; 8],
+            static_samplers,
+            root_cbvs: Vec::new(),
+            root_srvs: vec![SLOT_TABLES, SLOT_SHIFTS],
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn gc7_eligibility_closed() {
+        use super::{GC7_APPROVED_DIGESTS, gc7_verify_candidate};
+        use crate::host::gc7_host_caps_eligible;
+
+        const SM_6_6: u32 = 0x66;
+        const SM_6_5: u32 = 0x65;
+
+        // Host capability matrix: only native Windows Intel 0xe20b, SM >= 6.6, WaveOps, range containing 32.
+        assert!(gc7_host_caps_eligible(true, false, true, 0xe20b, SM_6_6, true, Some((16, 32))));
+        assert!(gc7_host_caps_eligible(true, false, true, 0xe20b, 0x67, true, Some((32, 32))));
+        // Non-B580 adapters: Alchemist, UMA (7dxx / 64a0 / b080), NVIDIA/AMD (!is_intel), Wine, non-Windows.
+        for dev in [0x56a0u32, 0x56a5, 0x7d55, 0x64a0, 0xb080, 0x0000] {
+            assert!(!gc7_host_caps_eligible(true, false, true, dev, SM_6_6, true, Some((16, 32))));
+        }
+        assert!(!gc7_host_caps_eligible(true, false, false, 0xe20b, SM_6_6, true, Some((32, 32))));
+        assert!(!gc7_host_caps_eligible(true, true, true, 0xe20b, SM_6_6, true, Some((16, 32))));
+        assert!(!gc7_host_caps_eligible(false, false, true, 0xe20b, SM_6_6, true, Some((16, 32))));
+        // SM < 6.6, !wave_ops, bad/unknown wave ranges.
+        assert!(!gc7_host_caps_eligible(true, false, true, 0xe20b, SM_6_5, true, Some((16, 32))));
+        assert!(!gc7_host_caps_eligible(true, false, true, 0xe20b, 0, true, Some((16, 32))));
+        assert!(!gc7_host_caps_eligible(true, false, true, 0xe20b, SM_6_6, false, Some((16, 32))));
+        assert!(!gc7_host_caps_eligible(true, false, true, 0xe20b, SM_6_6, true, None));
+        assert!(!gc7_host_caps_eligible(true, false, true, 0xe20b, SM_6_6, true, Some((0, 32))));
+        assert!(!gc7_host_caps_eligible(true, false, true, 0xe20b, SM_6_6, true, Some((16, 16))));
+        assert!(!gc7_host_caps_eligible(true, false, true, 0xe20b, SM_6_6, true, Some((64, 64))));
+
+        let good_dxil = synth_compute_dxil((6, 6), 5, (32, 32), (8, 4, 1));
+        let good_hex = blake3::hash(&good_dxil).to_hex().to_string();
+        let host = valid_gc7_host();
+
+        // Empty approved set fails closed on Commit 18 (or fails on mismatched digest).
+        assert!(gc7_verify_candidate(true, false, &[], &good_dxil, true, &host).is_err());
+        if GC7_APPROVED_DIGESTS.is_empty() {
+            assert!(gc7_verify_candidate(true, false, GC7_APPROVED_DIGESTS, &good_dxil, true, &host).is_err());
+        }
+
+        // Exact matching approved entry passes for matching heap only.
+        let approved = [(false, good_hex.as_str())];
+        assert!(gc7_verify_candidate(true, false, &approved, &good_dxil, true, &host).is_ok());
+        // Opposite heap rejected.
+        assert!(gc7_verify_candidate(true, true, &approved, &good_dxil, true, &host).is_err());
+        // Wrong digest rejected.
+        let wrong_approved = [(false, "0000000000000000000000000000000000000000000000000000000000000000")];
+        assert!(gc7_verify_candidate(true, false, &wrong_approved, &good_dxil, true, &host).is_err());
+        // Unvalidated / dirty file rejected.
+        assert!(gc7_verify_candidate(true, false, &approved, &good_dxil, false, &host).is_err());
+        // Caps false rejected.
+        assert!(gc7_verify_candidate(false, false, &approved, &good_dxil, true, &host).is_err());
+
+        // Range-only wave_lanes (16, 32) or unspecified (0, 0) / (0, u32::MAX) rejected.
+        for bad_wave in [(16, 32), (0, 0), (0, u32::MAX), (16, 16), (64, 64)] {
+            let bad = synth_compute_dxil((6, 6), 5, bad_wave, (8, 4, 1));
+            let hex = blake3::hash(&bad).to_hex().to_string();
+            assert!(gc7_verify_candidate(true, false, &[(false, hex.as_str())], &bad, true, &host).is_err());
+        }
+        // Wrong numthreads or shader model < 6.6 rejected.
+        for (sm, threads) in [((6, 5), (8, 4, 1)), ((6, 6), (64, 1, 1)), ((6, 6), (4, 8, 1))] {
+            let bad = synth_compute_dxil(sm, 5, (32, 32), threads);
+            let hex = blake3::hash(&bad).to_hex().to_string();
+            assert!(gc7_verify_candidate(true, false, &[(false, hex.as_str())], &bad, true, &host).is_err());
+        }
+
+        // Interface checks: undersized b0, missing table 5, missing t253, sampler mismatch.
+        let mut small_b0 = valid_gc7_host();
+        small_b0.user_data.retain(|u| u.index < 7);
+        assert!(gc7_verify_candidate(true, false, &approved, &good_dxil, true, &small_b0).is_err());
+
+        let mut no_t253 = valid_gc7_host();
+        no_t253.root_srvs.retain(|&s| s != larp_shader::emit::SLOT_SHIFTS);
+        assert!(gc7_verify_candidate(true, false, &approved, &good_dxil, true, &no_t253).is_err());
+
+        let mut bad_s7 = valid_gc7_host();
+        bad_s7.static_samplers[7].filter &= !0x80;
+        assert!(gc7_verify_candidate(true, false, &approved, &good_dxil, true, &bad_s7).is_err());
+
+        let mut bad_s0 = valid_gc7_host();
+        bad_s0.static_samplers[0].filter |= 0x80;
+        assert!(gc7_verify_candidate(true, false, &approved, &good_dxil, true, &bad_s0).is_err());
     }
 }

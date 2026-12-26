@@ -709,19 +709,27 @@ enum PipelineOutcome {
     Failed,
 }
 
+/// Suppresses the `Warm::Skip` manifest shortcut for pipelines containing `GC_7`
+/// (`90f66a7ce8cd6085`) so warm always verifies the exact active binary when
+/// host capability / replacement eligibility changes.
+pub(crate) fn gc7_suppress_warm_skip(hash: &str, stage: &str) -> bool {
+    crate::shader_replace::is_gc7_compute(hash, stage)
+}
+
 fn warm_one_pipeline(p: &Pending) -> PipelineOutcome {
     if super::make::is_bad_key(p.key()) || super::make::left_out(p.shaders()).is_some() {
         return PipelineOutcome::Failed;
     }
 
     let expected = super::manifest::expected(p.key());
+    let has_gc7 = p.shaders().iter().any(|s| gc7_suppress_warm_skip(&s.hash, s.stage));
     let decision = super::manifest::warm_decision(
         super::manifest::mode(),
         true,
         expected.is_some(),
         expected.as_deref().is_some_and(super::blobs::on_disk),
     );
-    if decision == super::manifest::Warm::Skip {
+    if decision == super::manifest::Warm::Skip && !has_gc7 {
         return PipelineOutcome::Cached;
     }
 
@@ -1150,5 +1158,13 @@ mod tests {
 
         let drawn = HashSet::from(["aaa".to_owned(), "ccc".to_owned()]);
         assert_eq!(filter_by_drawn_keys(items, &drawn, |s| s), (vec!["aaa", "ccc"], true));
+    }
+
+    #[test]
+    fn gc7_warm_skip_suppressed() {
+        assert!(gc7_suppress_warm_skip("90f66a7ce8cd6085", "compute"));
+        assert!(!gc7_suppress_warm_skip("8bbcbda6008eaa37", "compute"));
+        assert!(!gc7_suppress_warm_skip("df3aef23e6df0b24", "compute"));
+        assert!(!gc7_suppress_warm_skip("90f66a7ce8cd6085", "pixel"));
     }
 }
