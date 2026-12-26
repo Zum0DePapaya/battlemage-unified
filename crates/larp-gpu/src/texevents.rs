@@ -94,7 +94,10 @@
 //! decided again there ([`upload_then`]).
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicU64,
+    Ordering::{self, Relaxed},
+};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -875,14 +878,16 @@ impl Hosted {
     /// An entry of the registry holds it from now on.
     fn enter(&self) {
         self.entries.fetch_add(1, Relaxed);
-        self.left.store(false, Relaxed);
+        self.left.store(false, Ordering::Release);
+        note_due_change();
     }
 
     /// An entry that held it left the registry: it has left with the last.
     fn leave(&self) {
-        if self.entries.fetch_sub(1, Relaxed) <= 1 {
-            self.entries.store(0, Relaxed);
-            self.left.store(true, Relaxed);
+        if self.entries.fetch_sub(1, Ordering::AcqRel) <= 1 {
+            self.entries.store(0, Ordering::Release);
+            self.left.store(true, Ordering::Release);
+            note_due_change();
         }
     }
 
@@ -894,8 +899,10 @@ impl Hosted {
     /// Its drain is recorded: its copy went ahead of submission `number`'s
     /// lists (the first such number is kept).
     pub(crate) fn set_sent(&self, number: u64) {
-        let _ = self.sent.compare_exchange(0, number, Relaxed, Relaxed);
-        self.ready.store(true, Relaxed);
+        if self.sent.compare_exchange(0, number, Ordering::Release, Relaxed).is_ok() {
+            note_due_change();
+        }
+        self.ready.store(true, Ordering::Release);
     }
 
     /// Whether every list that runs after a write of a slot now is ordered
@@ -2428,11 +2435,19 @@ pub(crate) fn not_shown(handle: u64) {
 /// The record at `handle` names a view that is not the registry's, or none:
 /// a hold of the slot for a registry texture is over.
 pub(crate) fn not_held(handle: u64) {
-    if HOLDING.load(Relaxed) > 0
-        && let Some(h) = held().remove(&handle)
-    {
-        HOLDING.fetch_sub(1, Relaxed);
-        h.given_up(GAVE_UP_OTHER_VIEW);
+    if HOLDING.load(Ordering::Acquire) > 0 {
+        let removed = {
+            let mut guard = held();
+            let removed = guard.remove(&handle);
+            if removed.is_some() {
+                HOLDING.fetch_sub(1, Ordering::Release);
+                note_due_change();
+            }
+            removed
+        };
+        if let Some(h) = removed {
+            h.given_up(GAVE_UP_OTHER_VIEW);
+        }
     }
 }
 
@@ -2520,6 +2535,17 @@ impl Held {
 static HELD: Mutex<BTreeMap<u64, Held>> = Mutex::new(BTreeMap::new());
 /// How many [`HELD`] has: with none, a making does not take its lock.
 static HOLDING: AtomicU64 = AtomicU64::new(0);
+/// Monotonic non-zero change epoch for [`HELD`] and [`Hosted`] `left`/`sent` state.
+static DUE_EPOCH: AtomicU64 = AtomicU64::new(1);
+/// Non-zero epoch of the last clean empty [`due_at`] scan, or `0` when dirty.
+static DUE_CLEAN_EPOCH: AtomicU64 = AtomicU64::new(0);
+/// Minimum nonzero `sent` across [`HELD`] at [`DUE_CLEAN_EPOCH`], or `u64::MAX` when all held entries are unsent.
+static DUE_MIN_SENT: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn note_due_change() {
+    DUE_EPOCH.fetch_add(1, Ordering::Release);
+}
 /// Diagnostics, since the last line: the most submissions and frames a
 /// slot was held for.
 #[cfg(feature = "diagnostics")]
@@ -2718,7 +2744,7 @@ fn same_but_place(old_key: &[u32; 14], old: &[u32; 10], new_key: &[u32; 14], new
 /// back ([`unshown`]).
 pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
     let View::Placed(false, resource, desc) = view else { return Hold::Make(None, Found::none(Miss::Other, None)) };
-    if HOLDING.load(Relaxed) > 0
+    if HOLDING.load(Ordering::Acquire) > 0
         && let Some(h) = held().get(&handle)
         && h.key == key
         && !h.due
@@ -2823,7 +2849,7 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
         (texture, Ok((new, class, early, keep, diag)))
     });
     drop(claim);
-    let mut held = if HOLDING.load(Relaxed) > 0 { Some(held()) } else { None };
+    let mut held = if HOLDING.load(Ordering::Acquire) > 0 { Some(held()) } else { None };
     let (new, class, early, keep, diag) = match found {
         Ok(found) => found,
         Err(released) => {
@@ -2833,7 +2859,8 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
             // until its lists have finished ([`linger`]) or a record with
             // a texture comes.
             if let Some(h) = held.as_mut().and_then(|h| h.remove(&handle)) {
-                HOLDING.fetch_sub(1, Relaxed);
+                HOLDING.fetch_sub(1, Ordering::Release);
+                note_due_change();
                 h.given_up(GAVE_UP_NO_TEXTURE);
             }
             if released {
@@ -2852,6 +2879,7 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
                 }
                 (h.key, h.hosted, h.due) = (key, new, false);
                 h.nothing &= class == SHOWED_NOTHING;
+                note_due_change();
             }
             None => {
                 held.insert(
@@ -2865,7 +2893,8 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
                         nothing: class == SHOWED_NOTHING,
                     },
                 );
-                HOLDING.fetch_add(1, Relaxed);
+                HOLDING.fetch_add(1, Ordering::Release);
+                note_due_change();
                 exposed(class, early);
                 #[cfg(feature = "diagnostics")]
                 if early == Some(false) {
@@ -2880,7 +2909,8 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
         return Hold::Keep;
     }
     if let Some(h) = held.as_mut().and_then(|h| h.remove(&handle)) {
-        HOLDING.fetch_sub(1, Relaxed);
+        HOLDING.fetch_sub(1, Ordering::Release);
+        note_due_change();
         match class {
             SHOWED_IN_PLACE | SHOWED_MOVED => h.flipped(),
             SHOWED_NOTHING if h.nothing => h.flipped(),
@@ -2947,15 +2977,40 @@ fn same_texture(old_key: &[u32; 14], old: &[u32; 10], new_key: &[u32; 14], new: 
 /// makes each again (`Host::texture_send`, at every submission), and
 /// [`hold`] decides it from its record.
 pub(crate) fn due() -> Vec<u64> {
+    due_at(crate::host::finished())
+}
+
+fn due_at(finished: u64) -> Vec<u64> {
+    if HOLDING.load(Ordering::Acquire) == 0 {
+        return Vec::new();
+    }
+    let clean1 = DUE_CLEAN_EPOCH.load(Ordering::Acquire);
+    if clean1 != 0 {
+        let min_sent = DUE_MIN_SENT.load(Ordering::Acquire);
+        let clean2 = DUE_CLEAN_EPOCH.load(Ordering::Acquire);
+        let live_epoch = DUE_EPOCH.load(Ordering::Acquire);
+        if clean1 == clean2 && live_epoch == clean1 && finished.saturating_add(1) < min_sent {
+            return Vec::new();
+        }
+    }
     let mut due = Vec::new();
-    if HOLDING.load(Relaxed) > 0 {
-        let mut held = held();
-        due.extend(held.iter_mut().filter(|(_, h)| h.hosted.left.load(Relaxed) || h.hosted.copied_before_any_reader()).map(
-            |(&handle, h)| {
-                h.due = true;
-                handle
-            },
-        ));
+    let mut held = held();
+    let scan_epoch = DUE_EPOCH.load(Ordering::Acquire);
+    let mut min_sent = u64::MAX;
+    for (&handle, h) in held.iter_mut() {
+        let left = h.hosted.left.load(Ordering::Acquire);
+        let sent = h.hosted.sent.load(Ordering::Acquire);
+        if left || (sent != 0 && finished.saturating_add(1) >= sent) {
+            h.due = true;
+            due.push(handle);
+        } else if sent != 0 {
+            min_sent = min_sent.min(sent);
+        }
+    }
+    DUE_CLEAN_EPOCH.store(0, Ordering::Release);
+    if due.is_empty() && !held.is_empty() {
+        DUE_MIN_SENT.store(min_sent, Ordering::Release);
+        DUE_CLEAN_EPOCH.store(scan_epoch, Ordering::Release);
     }
     due
 }
@@ -2976,10 +3031,36 @@ struct LingerEntry {
 /// Lock order: `REGISTRY` -> `HELD` -> `LINGER` -> `FREED`.
 static LINGER: Mutex<Vec<LingerEntry>> = Mutex::new(Vec::new());
 static LINGERING: AtomicU64 = AtomicU64::new(0);
+/// Monotonic non-zero change epoch for [`LINGER`] time/fence bounds.
+static LINGER_EPOCH: AtomicU64 = AtomicU64::new(1);
+/// Non-zero epoch of the last clean unlatched [`LINGER`] bounds snapshot, or `0` when fast-path is disabled.
+static LINGER_CLEAN_EPOCH: AtomicU64 = AtomicU64::new(0);
+/// Minimum `number` across [`LINGER`] at [`LINGER_CLEAN_EPOCH`].
+static LINGER_MIN_NUMBER: AtomicU64 = AtomicU64::new(0);
+/// Minimum `since.saturating_add(LINGER_FRAMES)` across [`LINGER`] at [`LINGER_CLEAN_EPOCH`].
+static LINGER_MIN_FRAME: AtomicU64 = AtomicU64::new(0);
 
 /// Frames a slot keeps a released texture: the title's own wait between a
 /// range's last view and its free (`g_frame_render_counter + 2`).
 const LINGER_FRAMES: u64 = 2;
+
+/// Publish conservative time/fence bounds for [`lingered_at`]. Must be called
+/// while holding [`LINGER`]. Disables the fast path whenever `all` is empty or
+/// any entry has a latched `retire_serial`.
+fn publish_linger_bounds(all: &[LingerEntry]) {
+    LINGER_CLEAN_EPOCH.store(0, Ordering::Release);
+    let epoch = LINGER_EPOCH.fetch_add(1, Ordering::Release) + 1;
+    if all.is_empty() || all.iter().any(|e| e.retire_serial.is_some()) {
+        LINGER_MIN_NUMBER.store(0, Ordering::Release);
+        LINGER_MIN_FRAME.store(0, Ordering::Release);
+        return;
+    }
+    let min_number = all.iter().map(|e| e.number).min().unwrap_or(0);
+    let min_frame = all.iter().map(|e| e.since.saturating_add(LINGER_FRAMES)).min().unwrap_or(0);
+    LINGER_MIN_NUMBER.store(min_number, Ordering::Release);
+    LINGER_MIN_FRAME.store(min_frame, Ordering::Release);
+    LINGER_CLEAN_EPOCH.store(epoch, Ordering::Release);
+}
 
 /// The slot at `handle` shows `hosted`, whose memory the title released
 /// (the drain ahead of submission `number`, `Host::texture_drain`). The
@@ -2998,14 +3079,16 @@ pub(crate) fn linger(handle: u64, hosted: Arc<Hosted>, number: u64) {
 
 fn linger_at(handle: u64, hosted: Arc<Hosted>, number: u64, since: u64) {
     add(LINGER_BEGUN, 1);
-    LINGER.lock().unwrap_or_else(|e| e.into_inner()).push(LingerEntry {
+    let mut all = LINGER.lock().unwrap_or_else(|e| e.into_inner());
+    all.push(LingerEntry {
         number,
         since,
         handle,
         hosted,
         retire_serial: None,
     });
-    LINGERING.fetch_add(1, Relaxed);
+    publish_linger_bounds(&all);
+    LINGERING.fetch_add(1, Ordering::Release);
 }
 
 /// The slots of [`linger`] whose time is over (`finished`: the last
@@ -3014,15 +3097,25 @@ fn linger_at(handle: u64, hosted: Arc<Hosted>, number: u64, since: u64) {
 /// with the texture each showed: the drain makes each null only after
 /// revalidating slot identity and [`linger_over`].
 pub(crate) fn lingered(finished: u64) -> Vec<(u64, Arc<Hosted>)> {
-    if LINGERING.load(Relaxed) == 0 {
+    if LINGERING.load(Ordering::Acquire) == 0 {
         return Vec::new();
     }
     lingered_at(finished, crate::frame::current())
 }
 
 fn lingered_at(finished: u64, frame: u64) -> Vec<(u64, Arc<Hosted>)> {
-    if LINGERING.load(Relaxed) == 0 {
+    if LINGERING.load(Ordering::Acquire) == 0 {
         return Vec::new();
+    }
+    let clean1 = LINGER_CLEAN_EPOCH.load(Ordering::Acquire);
+    if clean1 != 0 {
+        let min_number = LINGER_MIN_NUMBER.load(Ordering::Acquire);
+        let min_frame = LINGER_MIN_FRAME.load(Ordering::Acquire);
+        let clean2 = LINGER_CLEAN_EPOCH.load(Ordering::Acquire);
+        let live_epoch = LINGER_EPOCH.load(Ordering::Acquire);
+        if clean1 == clean2 && live_epoch == clean1 && (finished < min_number || frame < min_frame) {
+            return Vec::new();
+        }
     }
     let mut over = Vec::new();
     let mut removed = 0u64;
@@ -3033,7 +3126,7 @@ fn lingered_at(finished: u64, frame: u64) -> Vec<(u64, Arc<Hosted>)> {
         // begins and updates `linger_keep_serial` before `lingered()` enters
         // `REGISTRY` cannot be missed by a stale `oldest_live == u64::MAX`.
         let (now_serial, oldest_live) = crate::descriptor::stage::live_window();
-        let holding = (HOLDING.load(Relaxed) > 0).then(held);
+        let holding = (HOLDING.load(Ordering::Acquire) > 0).then(held);
         let mut all = LINGER.lock().unwrap_or_else(|e| e.into_inner());
         // A freed slot held on it stays until its hold ends ([`freed_held`]).
         // Lock order: REGISTRY -> HELD -> LINGER -> FREED.
@@ -3082,10 +3175,11 @@ fn lingered_at(finished: u64, frame: u64) -> Vec<(u64, Arc<Hosted>)> {
                 over.push((entry.handle, entry.hosted));
             }
         }
+        publish_linger_bounds(&all);
+        if removed > 0 {
+            LINGERING.fetch_sub(removed, Ordering::Release);
+        }
     });
-    if removed > 0 {
-        LINGERING.fetch_sub(removed, Relaxed);
-    }
     over
 }
 
@@ -3100,8 +3194,8 @@ pub(crate) fn linger_over(handle: u64) -> bool {
     with_registry(|r| {
         !r.by_handle.contains_key(&handle)
             && !r.lingering.contains_key(&handle)
-            && !(HOLDING.load(Relaxed) > 0 && held().contains_key(&handle))
-            && !(LINGERING.load(Relaxed) > 0
+            && !(HOLDING.load(Ordering::Acquire) > 0 && held().contains_key(&handle))
+            && !(LINGERING.load(Ordering::Acquire) > 0
                 && LINGER
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -3116,11 +3210,19 @@ pub(crate) fn linger_over(handle: u64) -> bool {
 /// back the view the slot shows, and a hold of the slot for another record
 /// is over.
 pub(crate) fn record_as_made(handle: u64) {
-    if HOLDING.load(Relaxed) > 0
-        && let Some(h) = held().remove(&handle)
-    {
-        HOLDING.fetch_sub(1, Relaxed);
-        h.given_up(GAVE_UP_REVERTED);
+    if HOLDING.load(Ordering::Acquire) > 0 {
+        let removed = {
+            let mut guard = held();
+            let removed = guard.remove(&handle);
+            if removed.is_some() {
+                HOLDING.fetch_sub(1, Ordering::Release);
+                note_due_change();
+            }
+            removed
+        };
+        if let Some(h) = removed {
+            h.given_up(GAVE_UP_REVERTED);
+        }
     }
 }
 
@@ -3128,11 +3230,20 @@ pub(crate) fn record_as_made(handle: u64) {
 /// not made (no shader-visible heap has the handle: every other making
 /// ends the hold), and the hold is given up.
 pub(crate) fn tried(handle: u64) {
-    let mut held = held();
-    if held.get(&handle).is_some_and(|h| h.due)
-        && let Some(h) = held.remove(&handle)
-    {
-        HOLDING.fetch_sub(1, Relaxed);
+    let removed = {
+        let mut held = held();
+        if held.get(&handle).is_some_and(|h| h.due) {
+            let removed = held.remove(&handle);
+            if removed.is_some() {
+                HOLDING.fetch_sub(1, Ordering::Release);
+                note_due_change();
+            }
+            removed
+        } else {
+            None
+        }
+    };
+    if let Some(h) = removed {
         h.given_up(GAVE_UP_NOT_MADE);
     }
 }
@@ -3216,12 +3327,20 @@ pub(crate) fn slot_freed(handle: u64) {
     if showed {
         add(FREED_SHOWING, 1);
     }
-    if HOLDING.load(Relaxed) > 0
-        && let Some(h) = held().remove(&handle)
-    {
-        HOLDING.fetch_sub(1, Relaxed);
-        h.given_up(GAVE_UP_OTHER_VIEW);
-        add(FREED_HELD, 1);
+    if HOLDING.load(Ordering::Acquire) > 0 {
+        let removed = {
+            let mut guard = held();
+            let removed = guard.remove(&handle);
+            if removed.is_some() {
+                HOLDING.fetch_sub(1, Ordering::Release);
+                note_due_change();
+            }
+            removed
+        };
+        if let Some(h) = removed {
+            h.given_up(GAVE_UP_OTHER_VIEW);
+            add(FREED_HELD, 1);
+        }
     }
 }
 
@@ -6376,9 +6495,11 @@ mod shown_tests {
 
         // A hold of a slot that shows nothing of the registry ends all the
         // same, but only where the slot's view is another now.
+        let _due_serial = DUE_TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let hold = || Held { key: 1, hosted: hosted.clone(), started: 0, frame: 0, due: false, nothing: true };
         held().insert(slot, hold());
-        HOLDING.fetch_add(1, Relaxed);
+        HOLDING.fetch_add(1, Ordering::Release);
+        note_due_change();
         unshown(slot);
         assert!(held().contains_key(&slot));
         not_shown(slot);
@@ -6637,5 +6758,253 @@ mod shown_tests {
             "slot must retire cleanly once the recording list ends"
         );
         assert!(linger_over(slot));
+    }
+
+    static DUE_TEST_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn due_fast_path_skips_until_min_sent_and_wakes_on_set_sent_or_leave() {
+        let _serial = DUE_TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+
+        let slot = 0x7FFF_D010_0040u64;
+        assert!(held().is_empty());
+
+        // 1. Held unsent (`sent == 0`) texture: first scan caches `min_sent == u64::MAX`,
+        // subsequent `due_at(100)` skips cleanly, `set_sent(50)` wakes and tightens
+        // `min_sent == 50`, and `due_at(49)` marks due and clears `DUE_CLEAN_EPOCH`.
+        let tex1 = hosted();
+        {
+            let mut h = held();
+            h.insert(slot, Held { key: 1, hosted: tex1.clone(), started: 0, frame: 0, due: false, nothing: true });
+            HOLDING.fetch_add(1, Ordering::Release);
+            note_due_change();
+        }
+        assert!(due_at(10).is_empty());
+        let clean1 = DUE_CLEAN_EPOCH.load(Ordering::Acquire);
+        assert_ne!(clean1, 0);
+        assert_eq!(clean1, DUE_EPOCH.load(Ordering::Acquire));
+        assert_eq!(DUE_MIN_SENT.load(Ordering::Acquire), u64::MAX);
+
+        assert!(due_at(100).is_empty());
+        assert_eq!(DUE_CLEAN_EPOCH.load(Ordering::Acquire), clean1);
+
+        tex1.set_sent(50);
+        let epoch_after_sent = DUE_EPOCH.load(Ordering::Acquire);
+        assert!(epoch_after_sent > clean1);
+
+        assert!(due_at(48).is_empty());
+        assert_eq!(DUE_CLEAN_EPOCH.load(Ordering::Acquire), epoch_after_sent);
+        assert_eq!(DUE_MIN_SENT.load(Ordering::Acquire), 50);
+
+        assert_eq!(due_at(49), vec![slot]);
+        assert_eq!(DUE_CLEAN_EPOCH.load(Ordering::Acquire), 0);
+        assert!(held().get(&slot).is_some_and(|h| h.due));
+
+        let before_tried = DUE_EPOCH.load(Ordering::Acquire);
+        tried(slot);
+        assert!(!held().contains_key(&slot));
+        assert!(DUE_EPOCH.load(Ordering::Acquire) > before_tried);
+
+        // 2. Held unsent texture whose `leave()` fires bumps `DUE_EPOCH` and
+        // `due_at(0)` immediately returns `[slot]`.
+        let tex2 = hosted();
+        tex2.enter();
+        {
+            let mut h = held();
+            h.insert(slot, Held { key: 2, hosted: tex2.clone(), started: 0, frame: 0, due: false, nothing: true });
+            HOLDING.fetch_add(1, Ordering::Release);
+            note_due_change();
+        }
+        assert!(due_at(0).is_empty());
+        let clean2 = DUE_CLEAN_EPOCH.load(Ordering::Acquire);
+        assert_ne!(clean2, 0);
+        assert_eq!(DUE_MIN_SENT.load(Ordering::Acquire), u64::MAX);
+
+        tex2.leave();
+        assert!(DUE_EPOCH.load(Ordering::Acquire) > clean2);
+        assert_eq!(due_at(0), vec![slot]);
+        assert_eq!(DUE_CLEAN_EPOCH.load(Ordering::Acquire), 0);
+        not_held(slot);
+
+        // 3. Replacing a held slot via `hold()` with a texture that has an earlier
+        // `sent` bumps `DUE_EPOCH` and is observed immediately.
+        let insert_placed = |address: u64, sent: u64| -> View {
+            let key = [3, 0, 0, 0, 64, 0, 64, 0x70001, 28, 1, 0, 1, 0, 0];
+            let mut desc = [0; 16];
+            desc[..6].copy_from_slice(&[28, 4, 5768, 0, 0, 7]);
+            desc[10] = address as u32;
+            desc[11] = (address >> 32) as u32;
+            let shape = Arc::new(make_shape(&key, 0, true).unwrap());
+            let tex = Arc::new(Hosted::described(Default::default(), shape.desc, MIP_HANDLE));
+            tex.enter();
+            if sent != 0 {
+                tex.set_sent(sent);
+            }
+            with_registry(|r| {
+                assert!(r
+                    .entries
+                    .insert(
+                        address,
+                        Entry {
+                            key,
+                            first: 0,
+                            serial: 0,
+                            kind: 0,
+                            shape,
+                            hosted: tex,
+                            hash: None,
+                            frame: 0,
+                            #[cfg(feature = "diagnostics")]
+                            chain: Default::default(),
+                        },
+                    )
+                    .is_none());
+            });
+            View::Placed(false, key, desc)
+        };
+        let addr_late = crate::mips::HANDLE | (1 << 24) | 0x4c1;
+        let addr_early = crate::mips::HANDLE | (1 << 24) | 0x4c2;
+        let view_late = insert_placed(addr_late, 100);
+        let view_early = insert_placed(addr_early, 20);
+        assert!(matches!(hold(slot, 101, &view_late, false), Hold::Keep));
+        assert!(due_at(10).is_empty());
+        let clean3 = DUE_CLEAN_EPOCH.load(Ordering::Acquire);
+        assert_ne!(clean3, 0);
+        assert_eq!(DUE_MIN_SENT.load(Ordering::Acquire), 100);
+
+        assert!(matches!(hold(slot, 102, &view_early, false), Hold::Keep));
+        assert!(DUE_EPOCH.load(Ordering::Acquire) > clean3);
+        assert_eq!(due_at(19), vec![slot]);
+        assert_eq!(DUE_CLEAN_EPOCH.load(Ordering::Acquire), 0);
+        not_held(slot);
+        with_registry(|r| {
+            r.remove_entry(addr_late);
+            r.remove_entry(addr_early);
+        });
+
+        // 4. Concurrent-change preservation: if `DUE_EPOCH` advances after
+        // `scan_epoch` is captured, publishing `scan_epoch` must NOT suppress
+        // the next `due_at` scan.
+        let tex4 = hosted();
+        {
+            let mut h = held();
+            h.insert(slot, Held { key: 4, hosted: tex4.clone(), started: 0, frame: 0, due: false, nothing: true });
+            HOLDING.fetch_add(1, Ordering::Release);
+            note_due_change();
+        }
+        assert!(due_at(10).is_empty());
+        let stale_scan_epoch = DUE_CLEAN_EPOCH.load(Ordering::Acquire);
+        assert_ne!(stale_scan_epoch, 0);
+
+        // Concurrent `set_sent(5)` advances `DUE_EPOCH` past `stale_scan_epoch`.
+        tex4.set_sent(5);
+        assert!(DUE_EPOCH.load(Ordering::Acquire) > stale_scan_epoch);
+        // Even if the in-flight scan finishes and publishes `stale_scan_epoch`
+        // with stale `min_sent = u64::MAX`, the next `due_at` must see
+        // `live_epoch != clean1` and still scan.
+        DUE_MIN_SENT.store(u64::MAX, Ordering::Release);
+        DUE_CLEAN_EPOCH.store(stale_scan_epoch, Ordering::Release);
+
+        assert_eq!(due_at(4), vec![slot]);
+        assert_eq!(DUE_CLEAN_EPOCH.load(Ordering::Acquire), 0);
+        not_held(slot);
+        assert!(held().is_empty());
+    }
+
+    #[test]
+    fn lingered_fast_path_skips_only_unlatched_time_fence_ineligible_and_never_skips_retire_serial_reset() {
+        use crate::descriptor::stage;
+        let _linger_serial = LINGER_TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _due_serial = DUE_TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+
+        assert_eq!(LINGERING.load(Ordering::Acquire), 0);
+
+        // 1. Entry `(number=100, since=10)`: `(99, 12)` and `(100, 11)` skip cleanly
+        // without bumping `LINGER_EPOCH`.
+        let slot1 = 0x7FFF_D011_0040u64;
+        let addr1 = 0x7FFE_7000u32;
+        let tex1 = hosted();
+        set_up(slot1, addr1, Before::Released, &tex1);
+        linger_at(slot1, tex1.clone(), 100, 10);
+
+        let clean1 = LINGER_CLEAN_EPOCH.load(Ordering::Acquire);
+        assert_ne!(clean1, 0);
+        assert_eq!(LINGER_MIN_NUMBER.load(Ordering::Acquire), 100);
+        assert_eq!(LINGER_MIN_FRAME.load(Ordering::Acquire), 12);
+
+        assert!(lingered_at(99, 12).is_empty());
+        assert_eq!(LINGER_EPOCH.load(Ordering::Acquire), clean1);
+        assert_eq!(LINGER_CLEAN_EPOCH.load(Ordering::Acquire), clean1);
+
+        assert!(lingered_at(100, 11).is_empty());
+        assert_eq!(LINGER_EPOCH.load(Ordering::Acquire), clean1);
+        assert_eq!(LINGER_CLEAN_EPOCH.load(Ordering::Acquire), clean1);
+
+        // 2. Reaching `(100, 12)` while a `stage::Live` list is active latches
+        // `retire_serial` and disables the fast path (`LINGER_CLEAN_EPOCH == 0`),
+        // so calling `lingered_at(100, 12)` again in the SAME frame after
+        // `Live::end()` retires immediately.
+        let mut recording = stage::Live::default();
+        assert_ne!(recording.begin(), 0);
+        assert!(lingered_at(100, 12).is_empty());
+        assert_eq!(LINGER_CLEAN_EPOCH.load(Ordering::Acquire), 0);
+        assert!(LINGER
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|e| e.handle == slot1 && e.retire_serial.is_some()));
+
+        recording.end();
+        let expired = lingered_at(100, 12);
+        assert!(expired.iter().any(|(h, hst)| *h == slot1 && Arc::ptr_eq(hst, &tex1)));
+        assert!(linger_over(slot1));
+        assert_eq!(LINGERING.load(Ordering::Acquire), 0);
+
+        // 3. If a latched entry becomes guarded by `HELD`, even calling
+        // `lingered_at(50, 5)` still enters the scan and resets `retire_serial = None`.
+        let slot2 = 0x7FFF_D011_0080u64;
+        let addr2 = 0x7FFE_8000u32;
+        let tex2 = hosted();
+        set_up(slot2, addr2, Before::Released, &tex2);
+        linger_at(slot2, tex2.clone(), 100, 10);
+
+        let mut recording2 = stage::Live::default();
+        assert_ne!(recording2.begin(), 0);
+        assert!(lingered_at(100, 12).is_empty());
+        assert_eq!(LINGER_CLEAN_EPOCH.load(Ordering::Acquire), 0);
+        assert!(LINGER
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|e| e.handle == slot2 && e.retire_serial.is_some()));
+
+        {
+            let mut h = held();
+            h.insert(slot2, Held { key: 1, hosted: tex2.clone(), started: 0, frame: 0, due: false, nothing: false });
+            HOLDING.fetch_add(1, Ordering::Release);
+            note_due_change();
+        }
+        assert!(lingered_at(50, 5).is_empty());
+        assert!(
+            LINGER
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|e| e.handle == slot2 && e.retire_serial.is_none()),
+            "guarded latched entry must reset retire_serial = None even when called at (50, 5)"
+        );
+        assert_ne!(LINGER_CLEAN_EPOCH.load(Ordering::Acquire), 0);
+        assert_eq!(LINGER_MIN_NUMBER.load(Ordering::Acquire), 100);
+        assert_eq!(LINGER_MIN_FRAME.load(Ordering::Acquire), 12);
+
+        recording2.end();
+        // Still guarded by `HELD`: must not retire at `(100, 12)`.
+        assert!(lingered_at(100, 12).is_empty());
+        // Lift hold guard: retires cleanly at `(100, 12)`.
+        not_held(slot2);
+        let expired = lingered_at(100, 12);
+        assert!(expired.iter().any(|(h, hst)| *h == slot2 && Arc::ptr_eq(hst, &tex2)));
+        assert!(linger_over(slot2));
+        assert_eq!(LINGERING.load(Ordering::Acquire), 0);
     }
 }
