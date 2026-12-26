@@ -567,16 +567,17 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
     let mode = larp_game::hooks::hooks(hash).and_then(|h| h.upscaler_mode);
     if !dlss::wanted() {
         if let Some(mode) = mode {
-            crate::hooks::upscaler_mode_pick_only(image.base(), &mode);
+            crate::hooks::upscaler_mode_pick_only(image.base(), &mode).map_err(anyhow::Error::msg)?;
         }
         return Ok(());
     }
-    let not_used = |why: &str| {
+    let not_used = |why: &str| -> Result<()> {
         println!("dlss           not used: {why}");
         dlss::not_used(why);
         if let Some(mode) = mode {
-            crate::hooks::upscaler_mode_pick_only(image.base(), &mode);
+            crate::hooks::upscaler_mode_pick_only(image.base(), &mode).map_err(anyhow::Error::msg)?;
         }
+        Ok(())
     };
     let Some(mode) = mode else {
         println!("dlss           not used: no hooks for this build (the upscaler's pick)");
@@ -590,7 +591,7 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
         ("ffxQuery", dlss::query as *const () as usize),
     ];
     if let Some((missing, _)) = imports.iter().find(|(symbol, _)| image.bound_import(DLL, symbol).is_none()) {
-        not_used(&format!("no import {missing}"));
+        not_used(&format!("no import {missing}"))?;
         return Ok(());
     }
     // Each upscaler readied by itself: one missing leaves the other.
@@ -614,7 +615,7 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
         }
     }
     if !ready {
-        not_used("neither DLSS, FSR, DittoSR nor XeSS is there");
+        not_used("neither DLSS, FSR, DittoSR nor XeSS is there")?;
         // #4191: frame generation goes by the layer's upscaler, and the menu
         // still takes it; said here, with what an UPDATE package alone lacks.
         println!("dlss           no frame generation in this run either: it goes by the layer's upscaler");
@@ -630,7 +631,7 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
         image.hook_import(DLL, symbol, entry)?;
         tracing::debug!("hook: {symbol} (LARP_UPSCALER)");
     }
-    if crate::hooks::upscaler_mode(image.base(), &mode) {
+    if crate::hooks::upscaler_mode(image.base(), &mode).map_err(anyhow::Error::msg)? {
         crate::hooks::upscaler_masks(hash, image.base()).map_err(anyhow::Error::msg)?;
         // Frame generation goes by the upscaler dispatch's inputs.
         crate::hooks::camera_source(hash, image.base());

@@ -1542,6 +1542,30 @@ fn gc7_interface_valid(host: &HostShader) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Gc7Decision {
+    Allow,
+    SkipIneligibleHost,
+    Refuse(String),
+}
+
+fn gc7_evaluate(
+    caps_ok: bool,
+    wide_heap: bool,
+    approved: &[(bool, &str)],
+    file_bytes: &[u8],
+    clean_file: bool,
+    host: &HostShader,
+) -> Gc7Decision {
+    if !caps_ok {
+        return Gc7Decision::SkipIneligibleHost;
+    }
+    match gc7_verify_candidate(true, wide_heap, approved, file_bytes, clean_file, host) {
+        Ok(()) => Gc7Decision::Allow,
+        Err(why) => Gc7Decision::Refuse(why),
+    }
+}
+
 /// Full fail-closed eligibility gate for `GC_7` (`90f66a7ce8cd6085`), evaluated
 /// on the final selected DXIL bytes and original `HostShader` BEFORE any mutation.
 fn gc7_verify_candidate(
@@ -1684,7 +1708,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     };
     if policy == ComputePolicy::Gc7Strict {
         let clean_file = !file.digest_set && file.views.is_empty() && !file.heap && file.interface.is_none();
-        if let Err(why) = gc7_verify_candidate(
+        match gc7_evaluate(
             crate::host::gc7_host_eligible(),
             wide,
             GC7_APPROVED_DIGESTS,
@@ -1692,14 +1716,25 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
             clean_file,
             host,
         ) {
-            REFUSED.fetch_add(1, Relaxed);
-            tracing::warn!(
-                hash,
-                stage,
-                file = %file.path.display(),
-                "shader replacement refused: {why}; the translation is used"
-            );
-            return None;
+            Gc7Decision::Allow => {}
+            Gc7Decision::SkipIneligibleHost => {
+                tracing::debug!(
+                    hash,
+                    stage,
+                    "shader replacement skipped: host is not B580 GC_7 eligible; using translation"
+                );
+                return None;
+            }
+            Gc7Decision::Refuse(why) => {
+                REFUSED.fetch_add(1, Relaxed);
+                tracing::warn!(
+                    hash,
+                    stage,
+                    file = %file.path.display(),
+                    "shader replacement refused: {why}; the translation is used"
+                );
+                return None;
+            }
         }
     }
     if let Some(why) = wave_range_refusal(stage, wave_lanes(&file.bytes), crate::host::wave_lane_range()) {
@@ -2361,15 +2396,31 @@ mod shadow_ray_tile_sync_tests {
         code.matches('{').count() - code.matches('}').count()
     }
 
+    // Anchors on `write`, splits at the first `SYNC` AFTER `write`, verifies full-body
+    // brace depth at that sync equals `level`, no intervening `pending_forbidden` occurs
+    // between `write` and `SYNC`, and `read` appears after `SYNC`.
+    fn ordered_handoff(
+        code: &str,
+        write: &str,
+        pending_forbidden: &str,
+        read: &str,
+        level: usize,
+    ) -> bool {
+        let Some((before_write, tail)) = code.split_once(write) else {
+            return false;
+        };
+        let Some((pending, after)) = tail.split_once(SYNC) else {
+            return false;
+        };
+        let prefix_len = before_write.len() + write.len() + pending.len();
+        depth(&code[..prefix_len]) == level
+            && !pending.contains(pending_forbidden)
+            && after.contains(read)
+    }
+
     // Checkerboard runs at function scope. The other passes have one uniform mode check.
     fn ordered(code: &str, write: &str, read: &str, level: usize) -> bool {
-        let Some((before, after)) = code.split_once(SYNC) else {
-            return false;
-        };
-        let Some((_, pending)) = before.split_once(write) else {
-            return false;
-        };
-        depth(before) == level && !pending.contains(read) && after.contains(read)
+        ordered_handoff(code, write, read, read, level)
     }
 
     #[test]
@@ -2377,7 +2428,36 @@ mod shadow_ray_tile_sync_tests {
         let code = body(include_str!(
             "../../../shaders/replace/559d9f0184e15fe3.compute.hlsl"
         ));
-        assert!(ordered(&code, "_67[0u] = _5529;", "_67[0u]", 1));
+        assert!(ordered_handoff(
+            &code,
+            "tile_hdr = _5529;",
+            "tile_hdr",
+            "uint _5692 = tile_hdr;",
+            1
+        ));
+
+        // Negative: removing the post-write barrier before `uint _5692 = tile_hdr;` must fail.
+        let target = format!("{SYNC}uint _5692 = tile_hdr;");
+        let removed = code.replacen(&target, "uint _5692 = tile_hdr;", 1);
+        assert_ne!(removed, code, "expected barrier immediately before `uint _5692 = tile_hdr;`");
+        assert!(!ordered_handoff(
+            &removed,
+            "tile_hdr = _5529;",
+            "tile_hdr",
+            "uint _5692 = tile_hdr;",
+            1
+        ));
+
+        // Negative: moving the barrier after `uint _5692 = tile_hdr;` must also fail.
+        let delayed = code.replacen(&target, &format!("uint _5692 = tile_hdr;{SYNC}"), 1);
+        assert_ne!(delayed, code);
+        assert!(!ordered_handoff(
+            &delayed,
+            "tile_hdr = _5529;",
+            "tile_hdr",
+            "uint _5692 = tile_hdr;",
+            1
+        ));
     }
 
     fn assert_tile_handoff(source: &str, value: &str, leader: &str, old: &str) {
@@ -3675,12 +3755,27 @@ mod shadow_ray_tile_sync_tests {
             assert!(gc7_verify_candidate(caps, true, GC7_APPROVED_DIGESTS, &wide_bytes, true, &host).is_err());
         }
 
-        // Refusal restoration: host DXIL and metadata stay intact when candidate is refused.
+        // Refusal restoration: host DXIL and metadata stay intact when candidate is refused,
+        // and non-eligible host policy exclusion does NOT increment `REFUSED`.
         let mut preserved = valid_gc7_host();
         let orig_dxil = preserved.dxil.clone();
         assert!(gc7_verify_candidate(false, false, GC7_APPROVED_DIGESTS, &default_bytes, true, &preserved).is_err());
+        assert_eq!(
+            super::gc7_evaluate(false, false, GC7_APPROVED_DIGESTS, &default_bytes, true, &preserved),
+            super::Gc7Decision::SkipIneligibleHost
+        );
+        assert!(matches!(
+            super::gc7_evaluate(true, true, GC7_APPROVED_DIGESTS, &default_bytes, true, &preserved),
+            super::Gc7Decision::Refuse(_)
+        ));
         assert_eq!(preserved.dxil, orig_dxil);
+        let refused_before = super::REFUSED.load(std::sync::atomic::Ordering::Relaxed);
         assert!(super::apply("90f66a7ce8cd6085", "compute", &mut preserved).is_none());
+        assert_eq!(
+            super::REFUSED.load(std::sync::atomic::Ordering::Relaxed),
+            refused_before,
+            "non-eligible host policy exclusion must not increment REFUSED"
+        );
         assert_eq!(preserved.dxil, orig_dxil);
     }
 }

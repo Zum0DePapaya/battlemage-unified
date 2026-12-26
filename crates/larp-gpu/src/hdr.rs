@@ -20,7 +20,8 @@ use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
     DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_TYPE, DXGI_FORMAT,
-    DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
+    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM,
+    DXGI_FORMAT_R16G16B16A16_FLOAT,
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ERROR_NOT_FOUND, IDXGIFactory1, IDXGIOutput6, IDXGISwapChain3,
@@ -601,6 +602,91 @@ mod tests {
         assert_eq!(verdict, ChainVerdict::RefusedRestoreFailed);
         assert_eq!(attempts, 5);
     }
+
+    #[test]
+    fn s6_live_capability_drop_on_same_monitor_falls_back_to_sdr_and_fails_closed_on_restore_error() {
+        use super::{OutputCandidate, live_capability_from_outputs};
+        let cap = Capability::Capable([0.001, 1000.0, 1000.0]);
+        let hdr_out = OutputCandidate {
+            monitor: 100,
+            attached: true,
+            color_space: DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
+            min_nits: 0.001,
+            max_nits: 1000.0,
+            max_full_nits: 1000.0,
+        };
+        let sdr_out = OutputCandidate {
+            color_space: DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+            ..hdr_out
+        };
+
+        // 1. Live probe stays Capable while Windows HDR is on, drops to DisplaySdr / NoDxgiOutput
+        //    when toggled off or detached on the SAME monitor (no monitor mismatch).
+        assert_eq!(live_capability_from_outputs(cap, Some(100), &[hdr_out]), cap);
+        let live_sdr = live_capability_from_outputs(cap, Some(100), &[sdr_out]);
+        assert_eq!(live_sdr, Capability::DisplaySdr);
+        assert_eq!(
+            live_capability_from_outputs(cap, Some(100), &[]),
+            Capability::NoDxgiOutput
+        );
+
+        // 2. Active HDR10 chain on same monitor after live drop to DisplaySdr restores G22/709
+        //    instead of re-applying stale STARTUP PQ.
+        let mut calls = Vec::new();
+        let (v_drop, est_drop) = chain_after(
+            live_sdr,
+            ChainVerdict::Active,
+            false,
+            DXGI_FORMAT_R10G10B10A2_UNORM,
+            |cs| {
+                calls.push(cs);
+                true
+            },
+        );
+        assert!(est_drop);
+        assert_eq!(v_drop, ChainVerdict::Pending);
+        assert_eq!(calls, vec![DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709]);
+
+        // 3. If SDR restore fails from Active (or RefusedRestoreFailed), fail closed!
+        for prev in [ChainVerdict::Active, ChainVerdict::RefusedRestoreFailed] {
+            let (v_fail, est_fail) = chain_after(
+                live_sdr,
+                prev,
+                false,
+                DXGI_FORMAT_R10G10B10A2_UNORM,
+                |_| false,
+            );
+            assert!(!est_fail);
+            assert_eq!(v_fail, ChainVerdict::RefusedRestoreFailed);
+
+            let (v_fail_8, est_fail_8) = chain_after(
+                live_sdr,
+                prev,
+                false,
+                DXGI_FORMAT_R8G8B8A8_UNORM,
+                |_| false,
+            );
+            assert!(!est_fail_8);
+            assert_eq!(v_fail_8, ChainVerdict::RefusedRestoreFailed);
+        }
+
+        // 4. Never-HDR standard SDR 8-bit formats (RGBA8/BGRA8) tolerate SetColorSpace1 failure;
+        //    non-SDR formats (R10G10B10A2 / FP16) require SetColorSpace1 to succeed.
+        for fmt in [DXGI_FORMAT_R8G8B8A8_UNORM, super::DXGI_FORMAT_B8G8R8A8_UNORM] {
+            let (v_ok, est_ok) = chain_after(Capability::DisplaySdr, ChainVerdict::Pending, false, fmt, |_| false);
+            assert!(est_ok);
+            assert_eq!(v_ok, ChainVerdict::Pending);
+        }
+        for fmt in [DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT] {
+            let (v_bad, est_bad) = chain_after(Capability::DisplaySdr, ChainVerdict::Pending, false, fmt, |_| false);
+            assert!(!est_bad);
+            assert_eq!(v_bad, ChainVerdict::RefusedRestoreFailed);
+        }
+        let (v_fp16_bad, est_fp16_bad) =
+            chain_after(cap, ChainVerdict::Pending, false, DXGI_FORMAT_R16G16B16A16_FLOAT, |_| false);
+        assert!(!est_fp16_bad);
+        assert_eq!(v_fp16_bad, ChainVerdict::RefusedRestoreFailed);
+    }
 }
 
 /// Whether the swap chain is currently presenting in HDR10 (PQ / BT.2020).
@@ -712,6 +798,34 @@ fn early_monitor_mismatch(startup: Option<isize>, provisional: bool, actual: Opt
     } else {
         provisional || startup.is_some()
     }
+}
+
+/// Evaluates live DXGI output HDR capability for `actual_monitor` against the
+/// immutable startup capability so same-monitor `WM_DISPLAYCHANGE` HDR toggles
+/// downgrade `apply_swap_chain` to SDR without mutating `STARTUP`.
+fn live_capability_from_outputs(
+    startup_cap: Capability,
+    actual_monitor: Option<isize>,
+    outputs: &[OutputCandidate],
+) -> Capability {
+    let Capability::Capable(info) = startup_cap else {
+        return startup_cap;
+    };
+    let Some(d) = pick_output(actual_monitor, outputs) else {
+        return Capability::NoDxgiOutput;
+    };
+    if d.color_space != DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 {
+        return Capability::DisplaySdr;
+    }
+    Capability::Capable(info)
+}
+
+fn live_capability_for(startup_cap: Capability, actual_monitor: Option<isize>) -> Capability {
+    if !hdr_enabled() || !matches!(startup_cap, Capability::Capable(_)) {
+        return startup_cap;
+    }
+    let outputs = enumerate_outputs();
+    live_capability_from_outputs(startup_cap, actual_monitor, &outputs)
 }
 
 fn startup_decision(explicit_hwnd: Option<HWND>) -> StartupDecision {
@@ -892,6 +1006,13 @@ fn non_hdr_color_space(format: DXGI_FORMAT) -> DXGI_COLOR_SPACE_TYPE {
     }
 }
 
+fn is_standard_sdr_format(format: DXGI_FORMAT) -> bool {
+    matches!(
+        format,
+        DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM
+    )
+}
+
 fn chain_after(
     cap: Capability,
     prev: ChainVerdict,
@@ -900,8 +1021,12 @@ fn chain_after(
     mut set_cs: impl FnMut(DXGI_COLOR_SPACE_TYPE) -> bool,
 ) -> (ChainVerdict, bool) {
     let fallback_cs = non_hdr_color_space(format);
+    let was_hdr_or_broken = matches!(prev, ChainVerdict::Active | ChainVerdict::RefusedRestoreFailed);
     if !matches!(cap, Capability::Capable(_)) {
-        let _ = set_cs(fallback_cs);
+        let restored = set_cs(fallback_cs);
+        if !restored && (was_hdr_or_broken || !is_standard_sdr_format(format)) {
+            return (ChainVerdict::RefusedRestoreFailed, false);
+        }
         return (ChainVerdict::Pending, true);
     }
     if monitor_mismatch {
@@ -922,7 +1047,7 @@ fn chain_after(
         return (ChainVerdict::RefusedRestoreFailed, false);
     }
     let restored = set_cs(fallback_cs);
-    if !restored && matches!(prev, ChainVerdict::Active | ChainVerdict::RefusedRestoreFailed) {
+    if !restored && (was_hdr_or_broken || !is_standard_sdr_format(format)) {
         return (ChainVerdict::RefusedRestoreFailed, false);
     }
     let next = if prev == ChainVerdict::RefusedRestoreFailed {
@@ -960,12 +1085,27 @@ pub(crate) fn apply_swap_chain(swap_chain: &IDXGISwapChain3, hwnd: HWND, format:
     let actual_monitor = monitor_for_hwnd(hwnd);
     let mismatch = matches!(decision.capability, Capability::Capable(_))
         && early_monitor_mismatch(decision.monitor, decision.provisional, actual_monitor);
+    let live_cap = if mismatch {
+        decision.capability
+    } else {
+        live_capability_for(decision.capability, actual_monitor)
+    };
     let prev = load_verdict();
-    let (next, established) = chain_after(decision.capability, prev, mismatch, format, |cs| {
+    let (next, established) = chain_after(live_cap, prev, mismatch, format, |cs| {
         // SAFETY: live swap chain at creation or immediately after successful ResizeBuffers.
         unsafe { swap_chain.SetColorSpace1(cs) }.is_ok()
     });
     store_verdict(next);
+    if matches!(decision.capability, Capability::Capable(_))
+        && !mismatch
+        && !matches!(live_cap, Capability::Capable(_))
+    {
+        tracing::warn!(
+            monitor = ?actual_monitor,
+            live_capability = ?live_cap,
+            "swap chain: Windows HDR is no longer active on target display; falling back to SDR"
+        );
+    }
     match next {
         ChainVerdict::Active => {
             tracing::info!("swap chain: HDR10 (DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) active");

@@ -802,6 +802,7 @@ fn apply_worker_thread_priority(boosted: bool) -> bool {
 struct WorkerBoostGuard<'a> {
     counter: &'a AtomicUsize,
     boosted: bool,
+    idle_demote_failed: bool,
 }
 
 impl<'a> WorkerBoostGuard<'a> {
@@ -810,6 +811,7 @@ impl<'a> WorkerBoostGuard<'a> {
         Self {
             counter,
             boosted: false,
+            idle_demote_failed: false,
         }
     }
 
@@ -823,6 +825,7 @@ impl<'a> WorkerBoostGuard<'a> {
             Self {
                 counter,
                 boosted: false,
+                idle_demote_failed: false,
             }
         } else {
             counter.fetch_add(1, Ordering::AcqRel);
@@ -832,12 +835,25 @@ impl<'a> WorkerBoostGuard<'a> {
             Self {
                 counter,
                 boosted: true,
+                idle_demote_failed: false,
             }
         }
     }
 
     fn is_boosted(&self) -> bool {
         self.boosted
+    }
+
+    /// True when the worker is boosted and has not just failed an idle demotion
+    /// attempt (so the idle loop should attempt demotion before parking).
+    fn needs_idle_demote(&self) -> bool {
+        self.boosted && !self.idle_demote_failed
+    }
+
+    /// Resets the idle demotion backoff after parking or running a job so the
+    /// worker retries demotion once on the next idle opportunity.
+    fn clear_idle_demote_backoff(&mut self) {
+        self.idle_demote_failed = false;
     }
 
     #[cfg(test)]
@@ -859,6 +875,9 @@ impl<'a> WorkerBoostGuard<'a> {
         mut set_priority: impl FnMut(bool) -> bool,
     ) -> bool {
         if want == self.boosted {
+            if !want {
+                self.idle_demote_failed = false;
+            }
             return self.boosted;
         }
         if want {
@@ -873,14 +892,17 @@ impl<'a> WorkerBoostGuard<'a> {
             }
             if set_priority(true) {
                 self.boosted = true;
+                self.idle_demote_failed = false;
             } else {
                 self.counter.fetch_sub(1, Ordering::AcqRel);
                 tracing::warn!("dstorage: SetThreadPriority(NORMAL) failed; released boost token");
             }
         } else if set_priority(false) {
             self.boosted = false;
+            self.idle_demote_failed = false;
             self.counter.fetch_sub(1, Ordering::AcqRel);
         } else {
+            self.idle_demote_failed = true;
             tracing::warn!(
                 "dstorage: SetThreadPriority(BELOW_NORMAL) failed; retaining boost token until demotion succeeds"
             );
@@ -911,7 +933,7 @@ fn work(scheduler: &'static Scheduler) {
     let mut lanes = scheduler.lock();
     loop {
         let Some(mut job) = lanes.start() else {
-            if boost.is_boosted() {
+            if boost.needs_idle_demote() {
                 // Drop the scheduler lock before releasing the boost token and
                 // invoking Win32 priority syscalls, then re-lock and re-check
                 // so no wakeup is missed.
@@ -920,7 +942,18 @@ fn work(scheduler: &'static Scheduler) {
                 lanes = scheduler.lock();
                 continue;
             }
-            lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
+            if boost.is_boosted() {
+                // Idle demotion failed: park with a bounded timeout instead of
+                // spinning 100% CPU, then retry demotion on wakeup or timeout.
+                let (guard, _) = scheduler
+                    .work
+                    .wait_timeout(lanes, std::time::Duration::from_millis(250))
+                    .unwrap_or_else(|e| e.into_inner());
+                lanes = guard;
+                boost.clear_idle_demote_backoff();
+            } else {
+                lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
+            }
             continue;
         };
         let pending: usize = lanes.lanes.values().map(|l| l.reads.len()).sum();
@@ -2399,12 +2432,47 @@ mod queue_tests {
         let counter_init = AtomicUsize::new(0);
         let mut init_fail = WorkerBoostGuard::new_with_initial(&counter_init, false);
         assert!(init_fail.is_boosted());
+        assert!(init_fail.needs_idle_demote());
         assert_eq!(counter_init.load(Ordering::Acquire), 1);
         assert!(!init_fail.apply_with(false, MAX_BOOSTED_WORKERS, |_| true));
+        assert!(!init_fail.needs_idle_demote());
         assert_eq!(counter_init.load(Ordering::Acquire), 0);
 
         drop(w1);
         drop(w2);
+        assert_eq!(counter.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn m1_idle_demote_failure_backs_off_without_losing_token_accounting() {
+        let counter = AtomicUsize::new(0);
+        let mut w = WorkerBoostGuard::new_with_initial(&counter, false);
+        assert!(w.is_boosted());
+        assert!(w.needs_idle_demote());
+        assert_eq!(counter.load(Ordering::Acquire), 1);
+
+        // First idle demotion attempt fails: retains token and stops immediate retry
+        // so the idle loop parks on `wait_timeout` instead of spinning 100% CPU.
+        assert!(w.apply_with(false, MAX_BOOSTED_WORKERS, |_| false));
+        assert!(w.is_boosted());
+        assert!(!w.needs_idle_demote());
+        assert_eq!(counter.load(Ordering::Acquire), 1);
+
+        // After parking wakes up, backoff clears for one retry; persistent failure
+        // re-engages backoff without drifting token accounting.
+        w.clear_idle_demote_backoff();
+        assert!(w.needs_idle_demote());
+        assert!(w.apply_with(false, MAX_BOOSTED_WORKERS, |_| false));
+        assert!(w.is_boosted());
+        assert!(!w.needs_idle_demote());
+        assert_eq!(counter.load(Ordering::Acquire), 1);
+
+        // Once OS demotion later succeeds, token releases cleanly and worker parks unboosted.
+        w.clear_idle_demote_backoff();
+        assert!(w.needs_idle_demote());
+        assert!(!w.apply_with(false, MAX_BOOSTED_WORKERS, |_| true));
+        assert!(!w.is_boosted());
+        assert!(!w.needs_idle_demote());
         assert_eq!(counter.load(Ordering::Acquire), 0);
     }
 

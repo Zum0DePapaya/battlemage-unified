@@ -2392,93 +2392,113 @@ pub fn upscaler_masks(blake3_hex: &str, base: usize) -> Result<bool, String> {
     Ok(installed)
 }
 
+fn finish_upscaler_detour(
+    name: &str,
+    rva: usize,
+    optional: bool,
+    res: Result<(), larp_loader::DetourError>,
+    on_clean_err: impl FnOnce(&larp_loader::DetourError),
+) -> Result<bool, String> {
+    match res {
+        Ok(()) => Ok(true),
+        Err(e) if e.is_uncertain_write() => Err(format!(
+            "upscaler: {name} at title+{rva:#x} failed after patching image memory: {e}"
+        )),
+        Err(e) => {
+            on_clean_err(&e);
+            Ok(optional)
+        }
+    }
+}
+
 /// Detours only `frame_upscaler_pick_mode` in the image at `base` so that
 /// Series S falls back from FidelityFX (7) to the title's own TAA2 (6)
 /// when no PC upscaler is active (`LARP_UPSCALER=off` or none ready).
-pub fn upscaler_mode_pick_only(base: usize, mode: &larp_game::hooks::UpscalerMode) -> bool {
+/// Returns `Err` if a detour fails after patching image memory (`is_uncertain_write`).
+pub fn upscaler_mode_pick_only(base: usize, mode: &larp_game::hooks::UpscalerMode) -> Result<bool, String> {
     if PICK_MODE.load(Ordering::Acquire) != 0 {
-        return true;
+        return Ok(true);
     }
     UPSCALER_CAPS.store(base + mode.caps, Ordering::Relaxed);
     let f = &mode.pick;
     let entry = upscaler_mode_picked as *const () as usize;
     // SAFETY: the table is for this exact image (its hash), mapped at
     // `base`, and no title code runs yet.
-    match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, entry, &PICK_MODE) } {
-        Ok(()) => {
-            tracing::debug!(
-                "hook: frame_upscaler_pick_mode at title+{:#x}: fallback to the title's own upscaler when PC upscalers are off",
-                f.rva
-            );
-            true
-        }
-        Err(e) => {
-            tracing::warn!("upscaler: frame_upscaler_pick_mode at title+{:#x} not placed: {e}", f.rva);
-            false
-        }
+    let res = unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, entry, &PICK_MODE) };
+    let placed = finish_upscaler_detour("frame_upscaler_pick_mode", f.rva, false, res, |e| {
+        tracing::warn!("upscaler: frame_upscaler_pick_mode at title+{:#x} not placed: {e}", f.rva);
+    })?;
+    if placed {
+        tracing::debug!(
+            "hook: frame_upscaler_pick_mode at title+{:#x}: fallback to the title's own upscaler when PC upscalers are off",
+            f.rva
+        );
     }
+    Ok(placed)
 }
 
 /// Detours the title's upscaler pick in the image at `base` so that the
 /// FidelityFX path is taken (`LARP_UPSCALER`), and that path's render size;
-/// false if not placed, which leaves the pick as it was. Call before the
-/// title runs.
-pub fn upscaler_mode(base: usize, mode: &larp_game::hooks::UpscalerMode) -> bool {
+/// `Ok(false)` on a clean preflight refusal, which leaves the pick as it was,
+/// or `Err` if any detour (including optional `reset_sizes`) fails after
+/// patching image memory (`is_uncertain_write`). Call before the title runs.
+pub fn upscaler_mode(base: usize, mode: &larp_game::hooks::UpscalerMode) -> Result<bool, String> {
     UPSCALER_CAPS.store(base + mode.caps, Ordering::Relaxed);
     // The render size first: the path is not taken without it.
     let f = &mode.render_size;
     let entry = fsr_render_size as *const () as usize;
     // SAFETY: the table is for this exact image (its hash), mapped at
     // `base`, and no title code runs yet.
-    match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, entry, &FSR_RENDER_SIZE) } {
-        Ok(()) => tracing::debug!(
-            "hook: frame_upscaler_fsr_render_size at title+{:#x} (LARP_UPSCALER): the settings' part of the output size",
-            f.rva
-        ),
-        Err(e) => {
-            println!("dlss           not used: frame_upscaler_fsr_render_size at title+{:#x} not placed: {e}", f.rva);
-            larp_hle::dlss::not_used("a hook of the title's upscaler was not placed");
-            return false;
-        }
+    let res = unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, entry, &FSR_RENDER_SIZE) };
+    if !finish_upscaler_detour("frame_upscaler_fsr_render_size", f.rva, false, res, |e| {
+        println!("dlss           not used: frame_upscaler_fsr_render_size at title+{:#x} not placed: {e}", f.rva);
+        larp_hle::dlss::not_used("a hook of the title's upscaler was not placed");
+    })? {
+        return Ok(false);
     }
+    tracing::debug!(
+        "hook: frame_upscaler_fsr_render_size at title+{:#x} (LARP_UPSCALER): the settings' part of the output size",
+        f.rva
+    );
     let f = &mode.pick;
     let entry = upscaler_mode_picked as *const () as usize;
     // SAFETY: the table is for this exact image (its hash), mapped at
     // `base`, and no title code runs yet.
-    match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, entry, &PICK_MODE) } {
-        Ok(()) => {
-            tracing::debug!(
-                "hook: frame_upscaler_pick_mode at title+{:#x} (LARP_UPSCALER): the FidelityFX path, answered by DLSS or FSR",
-                f.rva
-            );
-            // The frame reset last: a change of the settings while the
-            // title runs needs it, the start does not.
-            let f = &mode.reset_sizes;
-            let entry = reset_sizes as *const () as usize;
-            // SAFETY: as above.
-            match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, entry, &RESET_SIZES) } {
-                Ok(()) => {
-                    larp_hle::dlss::reset_hooked(base + mode.reset_request);
-                    tracing::debug!(
-                        "hook: frame_reset_cb_output_render_size at title+{:#x} (LARP_UPSCALER): the settings' \
-                         upscaler and render size taken at the title's frame reset",
-                        f.rva
-                    );
-                }
-                Err(e) => tracing::warn!(
-                    "upscaler: frame_reset_cb_output_render_size at title+{:#x} not placed: {e}; a change of upscaler \
-                     or its render size waits for the next start",
-                    f.rva
-                ),
-            }
-            true
-        }
-        Err(e) => {
-            println!("dlss           not used: frame_upscaler_pick_mode at title+{:#x} not placed: {e}", f.rva);
-            larp_hle::dlss::not_used("a hook of the title's upscaler was not placed");
-            false
-        }
+    let res = unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, entry, &PICK_MODE) };
+    if !finish_upscaler_detour("frame_upscaler_pick_mode", f.rva, false, res, |e| {
+        println!("dlss           not used: frame_upscaler_pick_mode at title+{:#x} not placed: {e}", f.rva);
+        larp_hle::dlss::not_used("a hook of the title's upscaler was not placed");
+    })? {
+        return Ok(false);
     }
+    tracing::debug!(
+        "hook: frame_upscaler_pick_mode at title+{:#x} (LARP_UPSCALER): the FidelityFX path, answered by DLSS or FSR",
+        f.rva
+    );
+    // The frame reset last: a change of the settings while the
+    // title runs needs it, the start does not.
+    let f = &mode.reset_sizes;
+    let entry = reset_sizes as *const () as usize;
+    // SAFETY: as above.
+    let res = unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, entry, &RESET_SIZES) };
+    let mut reset_refused = false;
+    finish_upscaler_detour("frame_reset_cb_output_render_size", f.rva, true, res, |e| {
+        reset_refused = true;
+        tracing::warn!(
+            "upscaler: frame_reset_cb_output_render_size at title+{:#x} not placed: {e}; a change of upscaler \
+             or its render size waits for the next start",
+            f.rva
+        );
+    })?;
+    if !reset_refused {
+        larp_hle::dlss::reset_hooked(base + mode.reset_request);
+        tracing::debug!(
+            "hook: frame_reset_cb_output_render_size at title+{:#x} (LARP_UPSCALER): the settings' \
+             upscaler and render size taken at the title's frame reset",
+            f.rva
+        );
+    }
+    Ok(true)
 }
 
 /// `xmem_alloc_wc_256_or_break` and `xmem_free_bvh` as they were.
@@ -3771,6 +3791,72 @@ mod tests {
         );
         assert_eq!(ok, Ok(true));
         assert!(flag.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn s4_upscaler_detours_propagate_uncertain_writes_and_preserve_clean_refusals() {
+        use larp_loader::DetourError;
+        use super::finish_upscaler_detour;
+
+        // 1. Required detours (`pick`, `render_size`): clean preflight refusal -> Ok(false) + callback.
+        let mut clean_called = false;
+        let res = finish_upscaler_detour(
+            "frame_upscaler_fsr_render_size",
+            0x1000,
+            false,
+            Err(DetourError::OtherCode(0x1000)),
+            |_| clean_called = true,
+        );
+        assert_eq!(res, Ok(false));
+        assert!(clean_called);
+
+        // 2. Required detours: uncertain post-write failure -> Err(...) immediately (no clean fallback).
+        let mut clean_called = false;
+        let res = finish_upscaler_detour(
+            "frame_upscaler_pick_mode",
+            0x2000,
+            false,
+            Err(DetourError::Flush(0x2000)),
+            |_| clean_called = true,
+        );
+        assert!(res.is_err());
+        assert!(!clean_called);
+
+        // 3. Optional `reset_sizes`: clean preflight refusal -> Ok(true) + warning callback.
+        let mut clean_called = false;
+        let res = finish_upscaler_detour(
+            "frame_reset_cb_output_render_size",
+            0x3000,
+            true,
+            Err(DetourError::OtherCode(0x3000)),
+            |_| clean_called = true,
+        );
+        assert_eq!(res, Ok(true));
+        assert!(clean_called);
+
+        // 4. Optional `reset_sizes`: uncertain post-write failure -> Err(...) (never Ok(true)!).
+        let mut clean_called = false;
+        let res = finish_upscaler_detour(
+            "frame_reset_cb_output_render_size",
+            0x3000,
+            true,
+            Err(DetourError::RestoreProtect(0x3000)),
+            |_| clean_called = true,
+        );
+        assert!(res.is_err());
+        assert!(!clean_called);
+
+        // 5. Success -> Ok(true) without invoking error callback.
+        let mut clean_called = false;
+        let res = finish_upscaler_detour(
+            "frame_reset_cb_output_render_size",
+            0x3000,
+            true,
+            Ok(()),
+            |_| clean_called = true,
+        );
+        assert_eq!(res, Ok(true));
+        assert!(!clean_called);
     }
 }
 

@@ -4861,7 +4861,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     l.used_pipeline("[layer: host ray-tracing builds]");
     // The copies of the positions, from what the builds read.
     if !writes.is_empty() {
-        write_copies(&ready.copies, l, &jobs, &writes);
+        write_copies(&ready.copies, l, &jobs, &writes, enhanced);
         passes = true;
     }
     crate::cardzones::own(l, "layer: ray-tracing structure builds");
@@ -5093,16 +5093,55 @@ fn triangle_copy_groups(triangles: u32) -> u32 {
     (3 * triangles).div_ceil(64).clamp(1, MOST_GROUPS)
 }
 
+/// Tracks active `[start, end)` pool ranges written by `TRIANGLES` position-copy dispatches
+/// since the last barrier in [`write_copies`]. Returns `true` when `next` overlaps any range
+/// already in `active` (clearing `active` and recording `next` for the new epoch), or `false`
+/// when `next` is disjoint and can batch without a barrier. Zero-length ranges are treated as
+/// `[start, start + 1)` because even an empty geometry writes its header at `start`.
+fn position_copy_needs_barrier(active: &mut Vec<(u64, u64)>, next: (u64, u64)) -> bool {
+    let next = (
+        next.0,
+        if next.1 > next.0 {
+            next.1
+        } else {
+            next.0.saturating_add(1)
+        },
+    );
+    let overlaps = active.iter().any(|&prev| prev.0 < next.1 && next.0 < prev.1);
+    if overlaps {
+        active.clear();
+    }
+    active.push(next);
+    overlaps
+}
+
 /// Records [`TRIANGLES`] for each bottom level of `writes` (its job in `jobs`, its range):
 /// one dispatch a geometry, from the geometry descriptions as the build takes them (the
 /// decoded indices and positions in place of the console's formats).
-fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, Arc<Range>)]) {
+fn write_copies(
+    copies: &Copies,
+    l: &HostList,
+    jobs: &[Job],
+    writes: &[(usize, Arc<Range>)],
+    enhanced: bool,
+) {
     l.used_pipeline("[layer: position copies]");
     crate::cardzones::own(l, "layer: position copies for the builds");
     copies.triangles.bind(l);
     let align = |a: u64| (a & !15, (a & 15) as u32);
+    let mut active: Vec<(u64, u64)> = Vec::new();
     for (k, range) in writes {
         let job = &jobs[*k];
+        if !job.geometries.is_empty()
+            && position_copy_needs_barrier(&mut active, (range.at, range.at.saturating_add(range.len)))
+        {
+            if enhanced {
+                crate::barriers::wait(l, crate::barriers::Wait::RtBeforePositionPass);
+            } else {
+                // SAFETY: an open list; the pool lives as long as the process.
+                unsafe { l.list().ResourceBarrier(&[uav_barrier_for(&copies._pool)]) };
+            }
+        }
         let geometries = job.geometries.len() as u32;
         let mut first = 0u32;
         for (g, d) in job.geometries.iter().enumerate() {
@@ -8538,5 +8577,43 @@ mod w6b1_rt_t1_t2_tests {
         assert!(!inherited_kept_origin_valid(Some(KeptOrigin::InBatch(3)), true, None, Some(2)));
         // Downgraded from update to full build -> rejected.
         assert!(!inherited_kept_origin_valid(Some(KeptOrigin::InBatch(3)), false, None, Some(3)));
+    }
+
+    #[test]
+    fn b1_position_copy_barrier_orders_overlapping_writes_and_batches_disjoint() {
+        use super::position_copy_needs_barrier;
+
+        // 1. Same-address repeat (A, A) requires a barrier before the second write.
+        let mut active = Vec::new();
+        assert!(!position_copy_needs_barrier(&mut active, (0x1000, 0x1080)));
+        assert!(position_copy_needs_barrier(&mut active, (0x1000, 0x1080)));
+        assert_eq!(active, vec![(0x1000, 0x1080)]);
+
+        // 2. A / B / A overlap: disjoint B batches with A, second A inserts barrier and resets epoch.
+        let mut active = Vec::new();
+        assert!(!position_copy_needs_barrier(&mut active, (0x1000, 0x1080)));
+        assert!(!position_copy_needs_barrier(&mut active, (0x2000, 0x2080)));
+        assert!(position_copy_needs_barrier(&mut active, (0x1000, 0x1080)));
+        assert_eq!(active, vec![(0x1000, 0x1080)]);
+        // After epoch reset, B is disjoint from active [A] and batches without a barrier.
+        assert!(!position_copy_needs_barrier(&mut active, (0x2000, 0x2080)));
+
+        // 3. Partial overlap requires barrier; half-open adjacent boundary [end, next_end) is disjoint.
+        let mut active = Vec::new();
+        assert!(!position_copy_needs_barrier(&mut active, (0, 64)));
+        assert!(position_copy_needs_barrier(&mut active, (32, 96)));
+        assert!(!position_copy_needs_barrier(&mut active, (96, 128)));
+
+        // 4. Disjoint ranges batch with zero barriers.
+        let mut active = Vec::new();
+        assert!(!position_copy_needs_barrier(&mut active, (0, 64)));
+        assert!(!position_copy_needs_barrier(&mut active, (64, 128)));
+        assert!(!position_copy_needs_barrier(&mut active, (256, 320)));
+        assert_eq!(active.len(), 3);
+
+        // 5. Zero-length header-only write at same offset still orders properly.
+        let mut active = Vec::new();
+        assert!(!position_copy_needs_barrier(&mut active, (64, 64)));
+        assert!(position_copy_needs_barrier(&mut active, (64, 64)));
     }
 }

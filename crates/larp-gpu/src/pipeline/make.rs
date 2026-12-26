@@ -986,8 +986,22 @@ fn defer_cached_compute_enabled() -> bool {
 /// quad variant without eagerly reading/queueing the full 93k listed catalog.
 static KNOWN_QUAD_KEYS: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
 
+fn known_quad_keys_from<F>(
+    cell: &OnceLock<std::collections::HashSet<String>>,
+    load: F,
+) -> &std::collections::HashSet<String>
+where
+    F: FnOnce() -> std::collections::HashSet<String>,
+{
+    cell.get_or_init(load)
+}
+
+fn known_quad_keys() -> &'static std::collections::HashSet<String> {
+    known_quad_keys_from(&KNOWN_QUAD_KEYS, super::created::quads)
+}
+
 fn known_quad_key(key: &str) -> bool {
-    KNOWN_QUAD_KEYS.get().is_some_and(|set| set.contains(key))
+    known_quad_keys().contains(key)
 }
 
 fn should_queue_quad_at_creation(
@@ -2714,9 +2728,7 @@ fn listed() {
             needs_listed_residency,
             total_ram_gib(),
         ) {
-            let known_quads = super::created::quads();
-            let known_quad_count = known_quads.len();
-            let _ = KNOWN_QUAD_KEYS.set(known_quads);
+            let known_quad_count = known_quad_keys().len();
             tracing::info!(
                 ram_gib = total_ram_gib().unwrap_or(0),
                 known_quads = known_quad_count,
@@ -2725,7 +2737,7 @@ fn listed() {
             LISTED_QUEUED.store(true, Ordering::Relaxed);
             return;
         }
-        let with_variant = super::created::quads();
+        let with_variant = known_quad_keys();
         let [mut queued, mut variants] = [0u64; 2];
         // What is read here is also what the first save of the list needs
         // of the files (`super::created::seed`), so that the blobs' writer
@@ -5435,6 +5447,20 @@ mod tests {
         assert!(!should_queue_quad_at_creation(false, false, false, true));
         assert!(should_queue_quad_at_creation(true, false, false, true));
         assert!(!should_queue_quad_at_creation(true, false, true, true));
+
+        // S7 follow-up: early creation lookup BEFORE `listed()` lazily initializes the
+        // OnceLock once and immediately sees known quad keys (zero publication race), and
+        // subsequent `listed()` calls reuse the same set without re-reading `quad-pipelines.txt`.
+        let cell: OnceLock<HashSet<String>> = OnceLock::new();
+        let loads = AtomicUsize::new(0);
+        let load = || {
+            loads.fetch_add(1, Ordering::Relaxed);
+            HashSet::from(["known-quad-base".to_owned()])
+        };
+        assert!(known_quad_keys_from(&cell, load).contains("known-quad-base"));
+        assert!(!known_quad_keys_from(&cell, load).contains("other-base"));
+        assert_eq!(known_quad_keys_from(&cell, load).len(), 1);
+        assert_eq!(loads.load(Ordering::Relaxed), 1, "quad-pipelines.txt must be read at most once");
     }
 
     #[test]
