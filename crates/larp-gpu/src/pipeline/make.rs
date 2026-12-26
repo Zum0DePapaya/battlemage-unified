@@ -619,7 +619,19 @@ impl Pending {
         // Only defer a cached compute pipeline when dispatch is guaranteed to wait.
         // The heartbeat may not yet be installed when the first warm-up workers start.
         static DEFER_COMPUTE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-            std::env::var("LARP_DEFER_CACHED_COMPUTE").as_deref() == Ok("1")
+            let env_value = std::env::var("LARP_DEFER_CACHED_COMPUTE").ok();
+            let ram_gib = total_ram_gib();
+            let defer = defer_cached_compute_for(env_value.as_deref(), ram_gib);
+            if defer
+                && !env_value.as_deref().is_some_and(|v| !v.trim().is_empty())
+                && is_low_ram_pc(ram_gib)
+            {
+                tracing::info!(
+                    ram_gib = ram_gib.unwrap_or(0),
+                    "pipeline: <=16 GiB RAM detected; auto-deferring cached compute PSOs (set LARP_DEFER_CACHED_COMPUTE=0 to override)"
+                );
+            }
+            defer
         });
         // In resident mode an existing blob must still become a live D3D12
         // object during warmup, including for a quad-mask variant. Graphics
@@ -924,10 +936,31 @@ static GUARDED_BUILDS: AtomicU64 = AtomicU64::new(0);
 static DRAWN_COMMIT_LOW: AtomicBool = AtomicBool::new(false);
 static DRAWN_COMMIT_WARNED: AtomicBool = AtomicBool::new(false);
 
+fn is_low_ram_pc(ram_gib: Option<u64>) -> bool {
+    matches!(ram_gib, Some(gb) if gb <= 16)
+}
+
 fn parse_keep_drawn_pipelines(value: Option<&str>) -> bool {
     !value.is_some_and(|v| {
         matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
     })
+}
+
+fn keep_drawn_pipelines_for(preload: bool, env_value: Option<&str>, ram_gib: Option<u64>) -> bool {
+    if preload {
+        return false;
+    }
+    if let Some(v) = env_value.filter(|v| !v.trim().is_empty()) {
+        return parse_keep_drawn_pipelines(Some(v));
+    }
+    !is_low_ram_pc(ram_gib)
+}
+
+fn defer_cached_compute_for(env_value: Option<&str>, ram_gib: Option<u64>) -> bool {
+    if let Some(v) = env_value.filter(|v| !v.trim().is_empty()) {
+        return matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes");
+    }
+    is_low_ram_pc(ram_gib)
 }
 
 fn keep_drawn_pipelines_enabled() -> bool {
@@ -936,7 +969,17 @@ fn keep_drawn_pipelines_enabled() -> bool {
         // The same reading as the preload run's own check (`preload_asked`),
         // so `LARP_PRELOAD=0 ` (cmd keeps the space) is a normal run here too.
         let preload = preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref());
-        !preload && parse_keep_drawn_pipelines(std::env::var("LARP_KEEP_DRAWN_PIPELINES").ok().as_deref())
+        let env_value = std::env::var("LARP_KEEP_DRAWN_PIPELINES").ok();
+        let ram_gib = total_ram_gib();
+        let explicit = env_value.as_deref().is_some_and(|v| !v.trim().is_empty());
+        let enabled = keep_drawn_pipelines_for(preload, env_value.as_deref(), ram_gib);
+        if !preload && !explicit && !enabled && is_low_ram_pc(ram_gib) {
+            tracing::info!(
+                ram_gib = ram_gib.unwrap_or(0),
+                "pipeline: <=16 GiB RAM detected; auto-disabling drawn-pipeline residency to avoid boot paging (set LARP_KEEP_DRAWN_PIPELINES=1 to override)"
+            );
+        }
+        enabled
     })
 }
 
@@ -5199,6 +5242,57 @@ mod tests {
         assert!(drawn_commit_headroom_low(DRAWN_LOW_COMMIT_HEADROOM_BYTES - 1));
         assert!(!drawn_commit_headroom_low(DRAWN_LOW_COMMIT_HEADROOM_BYTES));
         assert!(!drawn_commit_headroom_low(16 << 30));
+    }
+
+    #[test]
+    fn low_ram_pc_detection_matches_16_gib_threshold() {
+        assert!(is_low_ram_pc(Some(15)));
+        assert!(is_low_ram_pc(Some(16)));
+        assert!(!is_low_ram_pc(Some(17)));
+        assert!(!is_low_ram_pc(Some(31)));
+        assert!(!is_low_ram_pc(Some(32)));
+        assert!(!is_low_ram_pc(None));
+    }
+
+    #[test]
+    fn keep_drawn_pipelines_gates_low_ram_and_honors_explicit_overrides() {
+        // Preload always disables residency regardless of env or RAM.
+        for env in [None, Some(""), Some("1"), Some("0"), Some("off")] {
+            for ram in [Some(16), Some(31), None] {
+                assert!(!keep_drawn_pipelines_for(true, env, ram));
+            }
+        }
+
+        // Unset or empty env auto-disables on <=16 GiB and stays enabled on >16 GiB / unknown.
+        for env in [None, Some(""), Some("   ")] {
+            assert!(!keep_drawn_pipelines_for(false, env, Some(16)));
+            assert!(keep_drawn_pipelines_for(false, env, Some(31)));
+            assert!(keep_drawn_pipelines_for(false, env, None));
+        }
+
+        // Explicit opt-in / opt-out overrides RAM detection on all machines.
+        for ram in [Some(16), Some(31), None] {
+            assert!(keep_drawn_pipelines_for(false, Some("1"), ram));
+            assert!(!keep_drawn_pipelines_for(false, Some("0"), ram));
+            assert!(!keep_drawn_pipelines_for(false, Some("off"), ram));
+        }
+    }
+
+    #[test]
+    fn defer_cached_compute_gates_low_ram_and_honors_explicit_overrides() {
+        // Unset or empty env defaults on for <=16 GiB and off for >16 GiB / unknown.
+        for env in [None, Some(""), Some("   ")] {
+            assert!(defer_cached_compute_for(env, Some(16)));
+            assert!(!defer_cached_compute_for(env, Some(31)));
+            assert!(!defer_cached_compute_for(env, None));
+        }
+
+        // Explicit opt-in / opt-out overrides RAM detection on all machines.
+        for ram in [Some(16), Some(31), None] {
+            assert!(defer_cached_compute_for(Some("1"), ram));
+            assert!(!defer_cached_compute_for(Some("0"), ram));
+            assert!(!defer_cached_compute_for(Some("off"), ram));
+        }
     }
 
     #[test]

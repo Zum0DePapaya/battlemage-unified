@@ -1157,7 +1157,7 @@ pub(crate) fn swap_chain(
     NEXT_XELL_ID.fetch_max(start.saturating_add(1), Relaxed);
     *next_id = start;
     let mut running = held();
-    *running = Some(Running {
+    let prev = running.replace(Running {
         fg,
         xell,
         cycle: MarkerCycle::new(start),
@@ -1175,6 +1175,12 @@ pub(crate) fn swap_chain(
     ACTIVE_UI_MODE.0.store(params.ui_mode, Release);
     PRESENTS.store(true, Release);
     drop(running);
+    if let Some(mut prev) = prev {
+        tracing::warn!(
+            "XeSS frame generation: replacing active context without prior destroy; cleaning up previous handles"
+        );
+        destroy_handles(api, &mut prev);
+    }
     if params.ui_mode == UI_MODE_AUTO {
         crate::hudless::discard_captures();
     }
@@ -1218,7 +1224,11 @@ pub(crate) fn destroy() {
         NEXT_XELL_ID.fetch_max(next, Relaxed);
     }
     let Some(api) = api() else { return };
-    set_enabled(api, &mut r, false);
+    destroy_handles(api, &mut r);
+}
+
+fn destroy_handles(api: &Api, r: &mut Running) {
+    set_enabled(api, r, false);
     // SAFETY: swap chain COM references have been released and GPU settled by caller.
     let fg_res = unsafe { (api.destroy)(r.fg) };
     let xell_res = unsafe { (api.xell_destroy)(r.xell) };
