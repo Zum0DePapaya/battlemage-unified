@@ -15843,20 +15843,33 @@ impl<'a> Lower<'a> {
             }
             "v_mad_u32_u24" | "v_mad_i32_i24" => {
                 let (a, b, d) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
-                let (sh, op) = (
-                    k(self, 8),
-                    if name == "v_mad_i32_i24" {
-                        Bin::AShr
-                    } else {
-                        Bin::LShr
-                    },
-                );
-                let a = self.s.m.bin(c, Bin::Shl, a, sh);
-                let a = self.s.m.bin(c, op, a, sh);
-                let b = self.s.m.bin(c, Bin::Shl, b, sh);
-                let b = self.s.m.bin(c, op, b, sh);
-                let m = self.s.m.bin(c, Bin::Mul, a, b);
-                self.s.m.bin(c, Bin::Add, m, d)
+                let signed = name == "v_mad_i32_i24";
+                if intel_xe2_idiom_gate() {
+                    let a = self
+                        .bfe_const_width(a, Ok(0), 24, signed)
+                        .expect("24-bit offset-0 BFE is always admitted");
+                    let b = self
+                        .bfe_const_width(b, Ok(0), 24, signed)
+                        .expect("24-bit offset-0 BFE is always admitted");
+                    let op = if signed { 48 } else { 49 };
+                    self.s
+                        .op(c, "tertiary.i32", Attr::ReadNone, self.s.t.i32, op, &[a, b, d])
+                } else {
+                    let (sh, op) = (
+                        k(self, 8),
+                        if signed {
+                            Bin::AShr
+                        } else {
+                            Bin::LShr
+                        },
+                    );
+                    let a = self.s.m.bin(c, Bin::Shl, a, sh);
+                    let a = self.s.m.bin(c, op, a, sh);
+                    let b = self.s.m.bin(c, Bin::Shl, b, sh);
+                    let b = self.s.m.bin(c, op, b, sh);
+                    let m = self.s.m.bin(c, Bin::Mul, a, b);
+                    self.s.m.bin(c, Bin::Add, m, d)
+                }
             }
             "v_min3_i32" | "v_max3_i32" | "v_min3_u32" | "v_max3_u32" | "v_med3_i32"
             | "v_med3_u32" => {
@@ -24595,6 +24608,128 @@ mod gate6_xe2_idiom_tests {
                 let ctrl = (o & 31) | ((w & 0x7F) << 16);
                 let want = bfe_oracle(a, o & 31, w & 0x7F, signed);
                 assert_eq!(eval_dxil_single_block(&xe2, [a, ctrl, 0, 0], false), want);
+            }
+        }
+    }
+
+    #[test]
+    fn mad24_both_factors_wrap() {
+        let low24: [u32; 5] = [0, 1, 0x7F_FFFF, 0x80_0000, 0xFF_FFFF];
+        let hi_bytes: [u32; 3] = [0x00, 0x55, 0xFF];
+        let ds: [u32; 5] = [0, 1, 0x7FFF_FFFF, 0x8000_0000, 0xFFFF_FFFF];
+
+        let mut factors = Vec::with_capacity(low24.len() * hi_bytes.len());
+        for &hi in &hi_bytes {
+            for &lo in &low24 {
+                factors.push((hi << 24) | lo);
+            }
+        }
+
+        let oracle = |a: u32, b: u32, d: u32, signed: bool| -> u32 {
+            if signed {
+                let sa = (((a & 0xFF_FFFF) ^ 0x80_0000).wrapping_sub(0x80_0000)) as i32 as i64;
+                let sb = (((b & 0xFF_FFFF) ^ 0x80_0000).wrapping_sub(0x80_0000)) as i32 as i64;
+                ((sa * sb).wrapping_add(i64::from(d as i32))) as u32
+            } else {
+                let ua = u64::from(a & 0xFF_FFFF);
+                let ub = u64::from(b & 0xFF_FFFF);
+                (ua * ub).wrapping_add(u64::from(d)) as u32
+            }
+        };
+
+        for (op, signed, want_dxil_ops) in [
+            (0x143u32, false, vec![49u32]),        // v_mad_u32_u24 -> UMad (49)
+            (0x142u32, true, vec![51, 51, 48u32]), // v_mad_i32_i24 -> 2x Ibfe (51) + IMad (48)
+        ] {
+            let mut body = vec![vop1(0x01, 1, 0), vop1(0x01, 2, 1), vop1(0x01, 3, 2)];
+            body.extend_from_slice(&vop3(op, 0, 256 + 1, 256 + 2, 256 + 3));
+
+            let xe2 = {
+                let _g = HostGuard::set(
+                    false, false, true, false, 16, true, INTEL_WAVE16_AGNOSTIC, Some(opt::ALL),
+                );
+                lower_cs(&body)
+            };
+            let nv = {
+                let _g = HostGuard::set(false, false, false, false, 32, true, 0, Some(opt::ALL));
+                lower_cs(&body)
+            };
+            let amd = {
+                let _g = HostGuard::set(true, true, false, false, 32, false, 0, Some(opt::ALL));
+                lower_cs(&body)
+            };
+            let alch = {
+                let _g = HostGuard::set(false, false, true, true, 8, true, 0, Some(opt::ALL));
+                lower_cs(&body)
+            };
+            let wine = {
+                let _g = HostGuard::set(false, false, false, false, 16, true, 0, Some(opt::ALL));
+                lower_cs(&body)
+            };
+            let unk = {
+                let _g = HostGuard::set(false, false, true, false, 0, true, 0, Some(opt::ALL));
+                lower_cs(&body)
+            };
+
+            assert_eq!(amd, nv, "signed={signed}: AMD excluded 0-byte identity");
+            assert_eq!(alch, nv, "signed={signed}: Alchemist excluded 0-byte identity");
+            assert_eq!(wine, nv, "signed={signed}: Wine excluded 0-byte identity");
+            assert_eq!(unk, nv, "signed={signed}: unknown min_wave excluded 0-byte identity");
+            assert_ne!(xe2, nv, "signed={signed}: admitted Xe2 must emit native IMad/UMad");
+
+            // FOLD=0 fallback matches denied FOLD=0 verbatim (no tertiary.i32).
+            let xe2_no_fold = {
+                let _g = HostGuard::set(
+                    false, false, true, false, 16, true, INTEL_WAVE16_AGNOSTIC, Some(0),
+                );
+                lower_cs(&body)
+            };
+            let veto_no_fold = {
+                let _g = HostGuard::set(
+                    true, true, true, false, 16, true, INTEL_WAVE16_AGNOSTIC, Some(0),
+                );
+                lower_cs(&body)
+            };
+            assert_eq!(xe2_no_fold, veto_no_fold, "signed={signed}: FOLD=0 0-byte identity");
+            assert!(!dxil_names(&nv).iter().any(|n| n == "dx.op.tertiary.i32"));
+            assert!(!dxil_names(&xe2_no_fold).iter().any(|n| n == "dx.op.tertiary.i32"));
+
+            let (calls, _) = inspect_dxil_calls_and_extracts(&xe2, "dx.op.tertiary.i32");
+            let tert_ops: Vec<u32> = calls
+                .iter()
+                .filter(|(n, _)| n == "dx.op.tertiary.i32")
+                .map(|(_, c)| *c)
+                .collect();
+            assert_eq!(tert_ops, want_dxil_ops, "signed={signed}: expected exact tertiary ops");
+
+            // Gate 6 §3 explicit witness: 0xff800000 * 2 + 1.
+            let witness_want = if signed { 0xFF00_0001 } else { 0x0100_0001 };
+            assert_eq!(
+                eval_dxil_single_block(&xe2, [0xFF80_0000, 2, 1, 0], false),
+                witness_want
+            );
+            assert_eq!(
+                eval_dxil_single_block(&nv, [0xFF80_0000, 2, 1, 0], false),
+                witness_want
+            );
+
+            // Full 15 × 15 × 5 cross-product of independent high bytes × low-24 edges × d.
+            for &a in &factors {
+                for &b in &factors {
+                    for &d in &ds {
+                        let want = oracle(a, b, d, signed);
+                        assert_eq!(
+                            eval_dxil_single_block(&xe2, [a, b, d, 0], false),
+                            want,
+                            "mad24 xe2 signed={signed} a={a:#x} b={b:#x} d={d:#x}"
+                        );
+                        assert_eq!(
+                            eval_dxil_single_block(&nv, [a, b, d, 0], false),
+                            want,
+                            "mad24 baseline signed={signed} a={a:#x} b={b:#x} d={d:#x}"
+                        );
+                    }
+                }
             }
         }
     }
