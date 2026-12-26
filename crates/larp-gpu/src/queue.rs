@@ -96,17 +96,17 @@ enum PixOp {
 }
 
 /// One thing a waiting queue holds back.
-enum Held {
+enum Held<V = crate::list::ValueWait, L = crate::list::Detached> {
     /// The queue waits for the fence to reach the value.
     Wait(crate::fence::FenceRef, u64),
     /// A list of the next submission waits for a memory value.
-    Value(crate::list::ValueWait),
+    Value(V),
     /// A submission: the lists' host sides, taken from the title's lists
     /// (which it may reset meanwhile), and the order they run in; and per
     /// host queue (`crate::queues`) the fence value from which the card has
     /// run what came before the bottom-of-pipe write that met a wait before
     /// it ([`value_met`]; 0: none).
-    Run(Vec<crate::list::Detached>, Vec<usize>, [u64; 2]),
+    Run(Vec<L>, Vec<usize>, [u64; 2]),
     /// A signal of the queue's, due after what it holds before it.
     Signal(crate::fence::FenceRef, u64),
     /// A PIX marker/event operation ordered behind held waits/submissions.
@@ -399,6 +399,97 @@ fn can_coalesce_after(
     (merged[other_q] <= current[other_q]).then_some(merged)
 }
 
+fn can_skip_between_runs<V, L>(all: bool, item: &Held<V, L>) -> bool {
+    matches!(item, Held::Value(_)) || (all && matches!(item, Held::Wait(..)))
+}
+
+fn lists_may_write_wait(lists: &[crate::list::Detached], wait: &crate::list::ValueWait) -> bool {
+    let (start, bytes) = wait.place();
+    let end = start.saturating_add(bytes);
+    lists.iter().any(|l| l.host().may_write_range(start, end))
+}
+
+fn warn_unmet_value_at_present(q: usize, wait: &crate::list::ValueWait) {
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    if SEEN.fetch_add(1, Ordering::Relaxed) < 16 {
+        tracing::warn!(
+            queue = format_args!("{q:#x}"),
+            ?wait,
+            "queues: a wait for a memory value was not met at a present; the queue runs on"
+        );
+    }
+}
+
+/// Coalesces subsequent `Held::Run` parts in `held` into `(lists, order, after)`
+/// across skippable waits when cross-queue wait ordering and (in forced drain)
+/// the 6-source write guard permit. Returns how many merged parts crossed at
+/// least one intervening wait (`C::PartsTogether`).
+fn coalesce_held_runs<V, L>(
+    all: bool,
+    held: &mut Vec<Held<V, L>>,
+    lists: &mut Vec<L>,
+    order: &mut Vec<usize>,
+    after: &mut [u64; 2],
+    other_q: usize,
+    mut check_value: impl FnMut(&V) -> Option<[u64; 2]>,
+    mut may_write: impl FnMut(&[L], &V) -> bool,
+    mut on_unmet_value: impl FnMut(&V),
+) -> u64 {
+    let mut merged_across_gaps = 0u64;
+    loop {
+        let between = held
+            .iter()
+            .take_while(|h| can_skip_between_runs(all, h))
+            .count();
+        let Some(Held::Run(_, _, next_after)) = held.get(between) else {
+            break;
+        };
+        let mut waits_after = Vec::with_capacity(between);
+        let mut unmet = Vec::new();
+        let mut can_merge = true;
+        for (idx, h) in held[..between].iter().enumerate() {
+            if let Held::Value(w) = h {
+                if let Some(a) = check_value(w) {
+                    waits_after.push(a);
+                } else if !all || may_write(lists, w) {
+                    can_merge = false;
+                    break;
+                } else {
+                    unmet.push(idx);
+                }
+            }
+        }
+        if !can_merge {
+            break;
+        }
+        let Some(merged_after) = can_coalesce_after(*after, &waits_after, *next_after, other_q)
+        else {
+            break;
+        };
+        let mut unmet_pos = 0usize;
+        for (idx, item) in held.drain(..between).enumerate() {
+            if all
+                && unmet.get(unmet_pos) == Some(&idx)
+                && let Held::Value(w) = item
+            {
+                unmet_pos += 1;
+                on_unmet_value(&w);
+            }
+        }
+        let Held::Run(next_lists, next_order, _) = held.remove(0) else {
+            unreachable!();
+        };
+        if between > 0 {
+            merged_across_gaps += 1;
+        }
+        let base = lists.len();
+        lists.extend(next_lists);
+        order.extend(next_order.into_iter().map(|i| i + base));
+        *after = merged_after;
+    }
+    merged_across_gaps
+}
+
 fn drain_held(all: bool, evicted: &mut crate::host::RecycledBindBuffers) {
     drain_held_with(all, evicted, emit_pix_op);
 }
@@ -453,14 +544,7 @@ fn drain_held_with(
                         // Passed at a present without being met: what the
                         // queue stood at.
                         if all && met.is_none() {
-                            static SEEN: AtomicU64 = AtomicU64::new(0);
-                            if SEEN.fetch_add(1, Ordering::Relaxed) < 16 {
-                                tracing::warn!(
-                                    queue = format_args!("{q:#x}"),
-                                    ?wait,
-                                    "queues: a wait for a memory value was not met at a present; the queue runs on"
-                                );
-                            }
+                            warn_unmet_value_at_present(q, &wait);
                         }
                     }
                     Held::Run(mut lists, mut order, mut after) => {
@@ -482,48 +566,28 @@ fn drain_held_with(
                             let kind = unsafe { (*(q as *const Queue)).kind };
                             let host_q = crate::queues::for_kind(kind);
                             let other_q = 1 - host_q;
-                            // Coalesce adjacent ready `Held::Run` parts separated only by
-                            // already-met `Held::Value` waits that do not raise the cross-queue
-                            // wait on `other_q`. Stops on `all` (force), unmet `Held::Value`,
-                            // `Held::Signal`, `Held::Pix`, `Held::Wait`, or `other_q` increase.
-                            while !all {
-                                let waits = held.iter().take_while(|h| matches!(h, Held::Value(_))).count();
-                                let Some(Held::Run(_, _, next_after)) = held.get(waits) else {
-                                    break;
-                                };
-                                let mut waits_after = Vec::with_capacity(waits);
-                                let mut all_met = true;
-                                for h in &held[..waits] {
-                                    if let Held::Value(w) = h
-                                        && let Some(a) = value_met(w)
-                                    {
-                                        waits_after.push(a);
-                                    } else {
-                                        all_met = false;
-                                        break;
-                                    }
-                                }
-                                if !all_met {
-                                    break;
-                                }
-                                let Some(merged_after) =
-                                    can_coalesce_after(after, &waits_after, *next_after, other_q)
-                                else {
-                                    break;
-                                };
-                                held.drain(..waits);
-                                let Held::Run(next_lists, next_order, _) = held.remove(0) else {
-                                    unreachable!();
-                                };
-                                #[cfg(feature = "diagnostics")]
-                                if waits > 0 {
-                                    crate::copystat::add(crate::copystat::C::PartsTogether, 1);
-                                }
-                                let base = lists.len();
-                                lists.extend(next_lists);
-                                order.extend(next_order.into_iter().map(|i| i + base));
-                                after = merged_after;
+                            // Coalesce adjacent `Held::Run` parts across ready `Held::Value`
+                            // waits — and during forced present drain (`all`), also across
+                            // `Held::Wait` and disjoint unmet `Held::Value` waits — while
+                            // stopping on `Held::Signal`, `Held::Pix`, `other_q` wait increase,
+                            // or any unmet `Held::Value` whose range `lists` may write.
+                            let merged = coalesce_held_runs(
+                                all,
+                                &mut held,
+                                &mut lists,
+                                &mut order,
+                                &mut after,
+                                other_q,
+                                value_met,
+                                lists_may_write_wait,
+                                |wait| warn_unmet_value_at_present(q, wait),
+                            );
+                            #[cfg(feature = "diagnostics")]
+                            if merged > 0 {
+                                crate::copystat::add(crate::copystat::C::PartsTogether, merged);
                             }
+                            #[cfg(not(feature = "diagnostics"))]
+                            let _ = merged;
                             // Not waited for: the host keeps the lists
                             // until they are settled.
                             host.execute_late(lists, order, host_q, after, evicted);
@@ -2005,6 +2069,246 @@ mod tests {
         // Symmetric when other_q is queue 0.
         assert_eq!(can_coalesce_after([5, 10], &[[5, 14]], [4, 20], 0), Some([5, 20]));
         assert_eq!(can_coalesce_after([5, 10], &[[6, 10]], [5, 10], 0), None);
+    }
+
+    #[test]
+    fn can_skip_between_runs_gates_wait_to_forced_and_rejects_signal_and_pix() {
+        use super::{Held, PixOp, can_skip_between_runs};
+
+        let mut fence: This = std::ptr::null();
+        assert_eq!(
+            crate::fence::create(
+                std::ptr::null(),
+                0,
+                0,
+                &crate::fence::FENCE_IIDS[0],
+                &mut fence,
+            ),
+            S_OK
+        );
+        let wait_item: Held<u64, u64> = Held::Wait(crate::fence::FenceRef::retain(fence), 1);
+        let value_item: Held<u64, u64> = Held::Value(0x1000);
+        let signal_item: Held<u64, u64> = Held::Signal(crate::fence::FenceRef::retain(fence), 2);
+        let pix_item: Held<u64, u64> = Held::Pix(PixOp::EndEvent);
+        let run_item: Held<u64, u64> = Held::Run(vec![1], vec![0], [0; 2]);
+
+        assert!(can_skip_between_runs(false, &value_item));
+        assert!(can_skip_between_runs(true, &value_item));
+        assert!(!can_skip_between_runs(false, &wait_item));
+        assert!(can_skip_between_runs(true, &wait_item));
+        assert!(!can_skip_between_runs(false, &signal_item));
+        assert!(!can_skip_between_runs(true, &signal_item));
+        assert!(!can_skip_between_runs(false, &pix_item));
+        assert!(!can_skip_between_runs(true, &pix_item));
+        assert!(!can_skip_between_runs(false, &run_item));
+        assert!(!can_skip_between_runs(true, &run_item));
+
+        drop(wait_item);
+        drop(signal_item);
+        let rel: extern "system" fn(This) -> u32 =
+            unsafe { std::mem::transmute(*(*fence).table().add(2)) };
+        assert_eq!(rel(fence), 0);
+    }
+
+    #[test]
+    fn forced_present_drain_coalesces_safe_gaps_and_stops_on_barriers_or_writes() {
+        use super::{Held, PixOp, coalesce_held_runs};
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        struct FakeWait {
+            id: u32,
+            met: Option<[u64; 2]>,
+            written_by: Option<u32>,
+        }
+
+        let make_fence = || -> This {
+            let mut f: This = std::ptr::null();
+            assert_eq!(
+                crate::fence::create(
+                    std::ptr::null(),
+                    0,
+                    0,
+                    &crate::fence::FENCE_IIDS[0],
+                    &mut f,
+                ),
+                S_OK
+            );
+            f
+        };
+        let release_com = |obj: This| -> u32 {
+            let rel: extern "system" fn(This) -> u32 =
+                unsafe { std::mem::transmute(*(*obj).table().add(2)) };
+            rel(obj)
+        };
+
+        // 1. [Run1, Value(met), Run2] merges in forced drain without unmet warnings.
+        let mut lists = vec![10u32];
+        let mut order = vec![0usize];
+        let mut after = [10u64, 5];
+        let mut held = vec![
+            Held::Value(FakeWait { id: 1, met: Some([12, 5]), written_by: None }),
+            Held::Run(vec![20u32], vec![0], [15, 4]),
+        ];
+        let mut warned = Vec::new();
+        let merged = coalesce_held_runs(
+            true,
+            &mut held,
+            &mut lists,
+            &mut order,
+            &mut after,
+            1,
+            |w| w.met,
+            |ls, w| w.written_by.is_some_and(|id| ls.contains(&id)),
+            |w| warned.push(w.id),
+        );
+        assert_eq!(merged, 1);
+        assert_eq!(lists, vec![10, 20]);
+        assert_eq!(order, vec![0, 1]);
+        assert_eq!(after, [15, 5]);
+        assert!(held.is_empty());
+        assert!(warned.is_empty());
+
+        // 2. [Run1, Wait, Run2] skips Wait only when forced (and releases FenceRef).
+        let fence = make_fence();
+        let mut lists = vec![1u32];
+        let mut order = vec![0usize];
+        let mut after = [2u64, 3];
+        let mut held: Vec<Held<FakeWait, u32>> = vec![
+            Held::Wait(crate::fence::FenceRef::retain(fence), 9),
+            Held::Run(vec![2u32, 3u32], vec![1, 0], [4, 3]),
+        ];
+        let merged_non_forced = coalesce_held_runs(
+            false,
+            &mut held,
+            &mut lists,
+            &mut order,
+            &mut after,
+            1,
+            |w| w.met,
+            |_, _| false,
+            |_| {},
+        );
+        assert_eq!(merged_non_forced, 0);
+        assert_eq!(held.len(), 2);
+        let merged_forced = coalesce_held_runs(
+            true,
+            &mut held,
+            &mut lists,
+            &mut order,
+            &mut after,
+            1,
+            |w| w.met,
+            |_, _| false,
+            |_| {},
+        );
+        assert_eq!(merged_forced, 1);
+        assert_eq!(lists, vec![1, 2, 3]);
+        assert_eq!(order, vec![0, 2, 1]);
+        assert_eq!(after, [4, 3]);
+        assert!(held.is_empty());
+        assert_eq!(release_com(fence), 0);
+
+        // 3. [Run1, Value(unmet_disjoint), Run2] merges in forced drain and warns once,
+        //    then stops before Value(unmet_written_by_Run2) + Run3 without warning on id=4.
+        let mut lists = vec![100u32];
+        let mut order = vec![0usize];
+        let mut after = [1u64, 1];
+        let mut held = vec![
+            Held::Value(FakeWait { id: 3, met: None, written_by: None }),
+            Held::Run(vec![200u32], vec![0], [2, 1]),
+            Held::Value(FakeWait { id: 4, met: None, written_by: Some(200) }),
+            Held::Run(vec![300u32], vec![0], [3, 1]),
+        ];
+        let mut warned = Vec::new();
+        let merged = coalesce_held_runs(
+            true,
+            &mut held,
+            &mut lists,
+            &mut order,
+            &mut after,
+            1,
+            |w| w.met,
+            |ls, w| w.written_by.is_some_and(|id| ls.contains(&id)),
+            |w| warned.push(w.id),
+        );
+        assert_eq!(merged, 1);
+        assert_eq!(lists, vec![100, 200]);
+        assert_eq!(order, vec![0, 1]);
+        assert_eq!(warned, vec![3]);
+        assert_eq!(held.len(), 2, "must stop before unmet wait written by coalesced Run2");
+
+        // 4. Stops on other_q wait increase, Held::Signal, and Held::Pix without draining or warning.
+        let mut lists = vec![1u32];
+        let mut order = vec![0usize];
+        let mut after = [10u64, 5];
+        let mut held = vec![
+            Held::Value(FakeWait { id: 5, met: None, written_by: None }),
+            Held::Run(vec![2u32], vec![0], [10, 6]),
+        ];
+        let mut warned = Vec::new();
+        assert_eq!(
+            coalesce_held_runs(
+                true,
+                &mut held,
+                &mut lists,
+                &mut order,
+                &mut after,
+                1,
+                |w| w.met,
+                |_, _| false,
+                |w| warned.push(w.id),
+            ),
+            0
+        );
+        assert!(warned.is_empty());
+        assert_eq!(held.len(), 2);
+
+        let sig_fence = make_fence();
+        let mut held = vec![
+            Held::Value(FakeWait { id: 6, met: None, written_by: None }),
+            Held::Signal(crate::fence::FenceRef::retain(sig_fence), 1),
+            Held::Run(vec![2u32], vec![0], [10, 5]),
+        ];
+        assert_eq!(
+            coalesce_held_runs(
+                true,
+                &mut held,
+                &mut lists,
+                &mut order,
+                &mut after,
+                1,
+                |w| w.met,
+                |_, _| false,
+                |w| warned.push(w.id),
+            ),
+            0
+        );
+        assert!(warned.is_empty());
+        assert_eq!(held.len(), 3);
+        drop(held);
+        assert_eq!(release_com(sig_fence), 0);
+
+        let mut held = vec![
+            Held::Value(FakeWait { id: 7, met: None, written_by: None }),
+            Held::Pix(PixOp::SetMarker("Split".to_owned())),
+            Held::Run(vec![2u32], vec![0], [10, 5]),
+        ];
+        assert_eq!(
+            coalesce_held_runs(
+                true,
+                &mut held,
+                &mut lists,
+                &mut order,
+                &mut after,
+                1,
+                |w| w.met,
+                |_, _| false,
+                |w| warned.push(w.id),
+            ),
+            0
+        );
+        assert!(warned.is_empty());
+        assert_eq!(held.len(), 3);
     }
 
     #[test]

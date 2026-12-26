@@ -19693,6 +19693,43 @@ impl HostList {
         self.deferred.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Whether any deferred CPU/GPU write recorded on this list may touch
+    /// title memory in `[start, end)`.
+    pub(crate) fn may_write_range(&self, start: usize, end: usize) -> bool {
+        if start >= end {
+            return false;
+        }
+        let d = self.deferred();
+        let overlaps =
+            |at: usize, len: usize| len > 0 && at < end && at.saturating_add(len) > start;
+        if d.writes.iter().any(|&(at, _, n)| overlaps(at, n)) {
+            return true;
+        }
+        for step in &d.copies {
+            match *step {
+                Step::GpuWrite(_, at, len) | Step::Copy(at, _, len, _) if overlaps(at, len) => {
+                    return true;
+                }
+                Step::Run(_) => return true,
+                _ => {}
+            }
+        }
+        for &(_, at, [row, rows, pitch]) in &d.backs {
+            if row > 0 && rows > 0 {
+                let span = rows
+                    .saturating_sub(1)
+                    .saturating_mul(pitch)
+                    .saturating_add(row);
+                if overlaps(at, span) {
+                    return true;
+                }
+            }
+        }
+        d.readbacks
+            .iter()
+            .any(|writes| writes.ranges.iter().any(|&(a, b)| a < b && a < end && b > start))
+    }
+
     /// Copies `len` bytes from `src` to `dst` when the list is submitted.
     ///
     /// Each copy is done at submission through the kernel, which reports a
@@ -30986,5 +31023,91 @@ mod mips_send_batch_and_copy_tests {
             card_constants_debug_enabled(),
             cfg!(feature = "diagnostics") || tracing::level_enabled!(tracing::Level::DEBUG)
         );
+    }
+
+    #[test]
+    fn may_write_range_covers_all_six_sources_and_ignores_disjoint_or_read_only_steps() {
+        use super::pix_test_support::mock_host_list;
+
+        static SHADOW_BYTES: [u8; 64] = [0; 64];
+        let shadow = crate::shadow::Shadow::test_fed(&SHADOW_BYTES);
+
+        // Empty list and empty/inverted query ranges never overlap.
+        let (list, _) = mock_host_list();
+        assert!(!list.may_write_range(0x1000, 0x1008));
+        assert!(!list.may_write_range(0x1008, 0x1008));
+        assert!(!list.may_write_range(0x1010, 0x1008));
+
+        // Read-only steps (Step::Fill, Step::Refresh) never trigger.
+        {
+            let mut d = list.deferred();
+            d.copies.push(Step::Fill(0x1000, 0x1000, 16, StepFrom::FillTable));
+            d.copies.push(Step::Refresh(
+                shadow.clone(),
+                0x1000,
+                16,
+                Ask::sized(crate::askwhy::Who::Vertex, 16),
+            ));
+        }
+        assert!(!list.may_write_range(0x1000, 0x1008));
+
+        // 1. d.writes
+        let (list, _) = mock_host_list();
+        list.deferred()
+            .writes
+            .push((0x2000, crate::queue::Written::Value(7), 8));
+        assert!(list.may_write_range(0x2004, 0x200c));
+        assert!(!list.may_write_range(0x1ff8, 0x2000));
+        assert!(!list.may_write_range(0x2008, 0x2010));
+
+        // 2. Step::GpuWrite
+        let (list, _) = mock_host_list();
+        list.deferred()
+            .copies
+            .push(Step::GpuWrite(shadow.clone(), 0x3000, 16));
+        assert!(list.may_write_range(0x300c, 0x3014));
+        assert!(!list.may_write_range(0x2ff8, 0x3000));
+        assert!(!list.may_write_range(0x3010, 0x3018));
+
+        // 3. Step::Copy (destination range writes title memory; source does not)
+        let (list, _) = mock_host_list();
+        list.deferred()
+            .copies
+            .push(Step::Copy(0x4000, 0x9000, 8, StepFrom::CopyRegion));
+        assert!(list.may_write_range(0x4000, 0x4004));
+        assert!(!list.may_write_range(0x4008, 0x4010));
+        assert!(!list.may_write_range(0x9000, 0x9008));
+
+        // 4. Step::Run (conservative true for any non-empty range)
+        let (list, _) = mock_host_list();
+        list.deferred().copies.push(Step::Run(Box::new(|| {})));
+        assert!(list.may_write_range(0x5000, 0x5004));
+        assert!(!list.may_write_range(0x5000, 0x5000));
+
+        // 5. d.backs (span = (rows - 1) * pitch + row)
+        let (list, _) = mock_host_list();
+        let dummy_res = unsafe { ID3D12Resource::from_raw(list.cmd.clone().into_raw()) };
+        let dummy_zero = unsafe { ID3D12Resource::from_raw(list.cmd.clone().into_raw()) };
+        {
+            let mut d = list.deferred();
+            d.backs.push((dummy_zero, 0x6400, [0, 4, 64]));
+            d.backs.push((dummy_res, 0x6000, [16, 3, 64]));
+        }
+        // span = 2 * 64 + 16 = 144 = 0x90 -> [0x6000, 0x6090)
+        assert!(list.may_write_range(0x6088, 0x6094));
+        assert!(!list.may_write_range(0x6090, 0x6098));
+        assert!(!list.may_write_range(0x6400, 0x6410));
+
+        // 6. d.readbacks
+        let (list, _) = mock_host_list();
+        list.deferred()
+            .readbacks
+            .push(crate::copyback::readbacks::Writes {
+                shadow,
+                ranges: vec![(0x7000, 0x7020)],
+            });
+        assert!(list.may_write_range(0x701c, 0x7024));
+        assert!(!list.may_write_range(0x6ff8, 0x7000));
+        assert!(!list.may_write_range(0x7020, 0x7028));
     }
 }
