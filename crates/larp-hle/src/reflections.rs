@@ -22,7 +22,7 @@
 //! image, zero title reads, zero writes, and zero detours occur.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 
 use larp_game::hooks::{self, RETAIL_BLAKE3, Reflections};
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
@@ -96,9 +96,6 @@ impl CoreState {
 struct ReflectionCore {
     ready: AtomicBool,
     frame_diverged: AtomicBool,
-    reset_tid: AtomicU32,
-    tier_addr: AtomicUsize,
-    upscale_addr: AtomicUsize,
     orig: AtomicUsize,
     state: Mutex<CoreState>,
 }
@@ -108,9 +105,6 @@ impl ReflectionCore {
         Self {
             ready: AtomicBool::new(false),
             frame_diverged: AtomicBool::new(false),
-            reset_tid: AtomicU32::new(0),
-            tier_addr: AtomicUsize::new(0),
-            upscale_addr: AtomicUsize::new(0),
             orig: AtomicUsize::new(0),
             state: Mutex::new(CoreState::new()),
         }
@@ -134,9 +128,6 @@ impl ReflectionCore {
         st.saved_buffers = [0; 3];
         st.saved_views = [0; 3];
         st.generation = st.generation.wrapping_add(1);
-        self.tier_addr.store(addrs.tier, Ordering::Release);
-        self.upscale_addr.store(addrs.upscale, Ordering::Release);
-        self.reset_tid.store(0, Ordering::Release);
         self.frame_diverged.store(false, Ordering::Release);
         self.ready.store(false, Ordering::Release);
     }
@@ -184,7 +175,6 @@ impl ReflectionCore {
                 }
                 if st.reset_tid == 0 {
                     st.reset_tid = tid;
-                    self.reset_tid.store(tid, Ordering::Release);
                 } else if st.reset_tid != tid && !st.frame_diverged {
                     st.frame_diverged = true;
                     self.frame_diverged.store(true, Ordering::Release);
@@ -262,34 +252,11 @@ impl ReflectionCore {
     }
 
     /// Frame-boundary C2 drift correction (`apps/larp/src/hooks.rs` after
-    /// `render_frame_begins`). Fast-path unlocked when no drift; re-reads under
-    /// the reset lock on mismatch and latches out on thread divergence.
+    /// `render_frame_begins`). Serializes all guest global reads/writes under
+    /// `self.state` (never reading guest globals unlocked), records `frame_tid`
+    /// even when upscale already matches, and latches out on thread divergence.
     fn on_frame_begins(&self, tid: u32) {
         if !self.ready.load(Ordering::Acquire) || self.frame_diverged.load(Ordering::Acquire) {
-            return;
-        }
-        let rtid = self.reset_tid.load(Ordering::Acquire);
-        if rtid != 0 && rtid != tid {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let first = !st.frame_diverged;
-            st.frame_diverged = true;
-            self.frame_diverged.store(true, Ordering::Release);
-            drop(st);
-            if first {
-                tracing::warn!("reflections: frame thread diverged from reset thread; disabling frame drift check");
-            }
-            return;
-        }
-
-        let tier_addr = self.tier_addr.load(Ordering::Acquire);
-        let upscale_addr = self.upscale_addr.load(Ordering::Acquire);
-        if tier_addr == 0 || upscale_addr == 0 {
-            return;
-        }
-        // SAFETY: validated globals published before `ready`.
-        let fast_tier = unsafe { read_u32(tier_addr) };
-        let fast_upscale = unsafe { read_u8(upscale_addr) };
-        if expected_upscale(fast_tier) == Some(fast_upscale) {
             return;
         }
 
@@ -297,7 +264,7 @@ impl ReflectionCore {
         let mut corrected: Option<(u32, u8, u8)> = None;
         {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if !st.ready || st.in_reset || st.frame_diverged {
+            if !st.ready || st.frame_diverged {
                 return;
             }
             if st.reset_tid != 0 && st.reset_tid != tid {
@@ -308,11 +275,10 @@ impl ReflectionCore {
                 st.frame_diverged = true;
                 self.frame_diverged.store(true, Ordering::Release);
                 diverged_now = true;
-            } else {
+            } else if !st.in_reset {
                 st.frame_tid = tid;
                 let addrs = st.addrs;
-                // Re-read under the same lock before writing.
-                // SAFETY: validated globals.
+                // SAFETY: validated globals accessed strictly under `self.state` lock.
                 let tier = unsafe { read_u32(addrs.tier) };
                 let cur = unsafe { read_u8(addrs.upscale) };
                 if let Some(want) = expected_upscale(tier)
@@ -1084,5 +1050,65 @@ mod tests {
         h_reset.join().unwrap();
         h_frame.join().unwrap();
         assert!(!core2.frame_diverged.load(Ordering::Acquire));
+
+        // 8. S5: Simultaneous first `on_frame_begins` (matching upscale) and first `on_reset`
+        //    on different threads serializes under lock, records `frame_tid` even on match,
+        //    and latches `frame_diverged` cleanly with zero unlocked race.
+        for iter in 0..32u32 {
+            let f_race = Arc::new(Fixture::new());
+            let core_race = Arc::new(ReflectionCore::new());
+            // SAFETY: owned fixture.
+            assert!(unsafe {
+                install_core(
+                    &core_race,
+                    &f_race.spec,
+                    f_race.base(),
+                    f_race.size,
+                    noop_hook as *const () as usize,
+                )
+                .unwrap()
+            });
+            // Set tier=2 (High) and upscale=0 (already matching expected_upscale(2) == Some(0))
+            // after stock preflight passes.
+            f_race.write_u32s(0x2010, &[2]);
+            f_race.write_u8(0x2020, 0);
+
+            // Verify matching first `on_frame_begins` records `frame_tid` even when no drift occurred.
+            if iter == 0 {
+                core_race.on_frame_begins(101);
+                assert_eq!(core_race.state.lock().unwrap().frame_tid, 101);
+                assert!(!core_race.frame_diverged.load(Ordering::Acquire));
+                // Subsequent reset on a different thread must immediately latch divergence.
+                // SAFETY: owned fixture.
+                unsafe {
+                    core_race.on_reset(1, 202, |_| {});
+                }
+                assert!(core_race.frame_diverged.load(Ordering::Acquire));
+                continue;
+            }
+
+            let barrier = Arc::new(Barrier::new(2));
+            let c1 = Arc::clone(&core_race);
+            let b1 = Arc::clone(&barrier);
+            let t_frame = std::thread::spawn(move || {
+                b1.wait();
+                c1.on_frame_begins(101);
+            });
+            let c2 = Arc::clone(&core_race);
+            let b2 = Arc::clone(&barrier);
+            let t_reset = std::thread::spawn(move || {
+                b2.wait();
+                // SAFETY: owned fixture.
+                unsafe {
+                    c2.on_reset(iter as usize, 202, |_| {});
+                }
+            });
+            t_frame.join().unwrap();
+            t_reset.join().unwrap();
+            assert!(
+                core_race.frame_diverged.load(Ordering::Acquire),
+                "simultaneous first frame (tid 101) and first reset (tid 202) must latch divergence (iter {iter})"
+            );
+        }
     }
 }

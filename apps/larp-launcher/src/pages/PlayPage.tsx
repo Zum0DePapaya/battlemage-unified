@@ -25,6 +25,11 @@ import {
 } from "lucide-react";
 import { useLauncher } from "../context";
 import { ipc, type ConfiguredPaths, type PathValidationKind, type PresetId } from "../ipc-contract";
+import {
+  detectActivePreset,
+  formatConsoleProfileLabel,
+  resolveConsoleProfile,
+} from "../lib/presets";
 import { errText, fmtBytes, fmtEpoch } from "../lib/format";
 import {
   effectiveDispatchOverlap,
@@ -492,33 +497,18 @@ export default function PlayPage() {
     }
   };
 
-  // Detect active quick profile accurately from real settings.ini values
-  const activeProfileLabel = useMemo(() => {
-    const s = ctx.snap?.settings ?? {};
-    const consoleVal = (ctx.state?.launch.consoleOverride ?? ctx.snap?.menu.console ?? "series-x").toLowerCase();
-    const gi = (s.global_illumination_quality ?? "").toLowerCase();
-    const rtDyn = (s.rt_dynamic_shadows ?? "").toLowerCase();
-    const wx = s.water_reflection_res_x ?? "";
-    const vol = (s.volumetrics_quality ?? "").toLowerCase();
-    const bvh = (s.bvh_quality ?? "").toLowerCase();
-    const waterLight = (s.water_lighting_quality ?? "").toLowerCase();
-    const lighting = (s.lighting_quality ?? "").toLowerCase();
-    if (gi === "medium" && rtDyn === "off" && wx === "512" && vol === "low") return "b580Smooth";
-    if (consoleVal === "series-x" && gi === "high" && vol === "medium" && bvh === "ultra" && waterLight === "high") {
-      return "ps5Pro";
-    }
-    if ((!gi || gi === "default") && (!vol || vol === "default") && (!lighting || lighting === "default")) {
-      return consoleVal === "series-s" ? "seriesS" : "seriesX";
-    }
-    if (gi === "medium" && vol === "medium") return "medium";
-    if (gi === "high" && vol === "high") return "high";
-    return "custom";
-  }, [ctx.snap, ctx.state?.launch.consoleOverride]);
+  const consoleProfileId = resolveConsoleProfile(
+    ctx.state?.launch.consoleOverride,
+    ctx.snap?.menu.console,
+  );
 
-  const consoleProfile =
-    (ctx.state?.launch.consoleOverride ?? ctx.snap?.menu.console ?? "series-s").toLowerCase() === "series-x"
-      ? "Series X"
-      : "Series S";
+  // Detect active quick profile unambiguously from real settings.ini values
+  const activeProfileLabel = useMemo(
+    () => detectActivePreset(ctx.snap?.settings, consoleProfileId),
+    [ctx.snap, consoleProfileId],
+  );
+
+  const consoleProfile = formatConsoleProfileLabel(consoleProfileId);
 
   // Smart Startup System Check alert (uses already-loaded ctx.doctor, zero extra cost)
   const doctorAlerts = useMemo(() => {

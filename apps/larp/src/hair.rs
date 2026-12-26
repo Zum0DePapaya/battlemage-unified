@@ -27,25 +27,33 @@ fn matches(base: usize, size: usize, at: usize, bytes: &[u8]) -> bool {
 }
 
 /// Called once before title entry, with the mapped image.
-pub(crate) fn install(base: usize, size: usize) {
-    tracing::info!("title patch: {}", hair_tile_shadows(base, size));
+pub(crate) fn install(base: usize, size: usize) -> Result<(), String> {
+    let msg = hair_tile_shadows(base, size)?;
+    tracing::info!("title patch: {msg}");
+    Ok(())
 }
 
-fn hair_tile_shadows(base: usize, size: usize) -> String {
+fn classify_hair_patch_result(res: Result<(), larp_loader::DetourError>) -> Result<String, String> {
+    match res {
+        Ok(()) => Ok("hair tile shadows enabled".into()),
+        Err(e) if e.is_uncertain_write() => Err(format!(
+            "hair tile shadows: title+{BIT28_AT:#x} left uncertain executable state: {e}"
+        )),
+        Err(e) => Ok(format!("hair tile shadows: title+{BIT28_AT:#x} not patched: {e}")),
+    }
+}
+
+fn hair_tile_shadows(base: usize, size: usize) -> Result<String, String> {
     if !matches(base, size, BIT28_AT, &BIT28) {
-        return "hair tile shadows left out: the title's bytes are not the ones expected (another build?)".into();
+        return Ok("hair tile shadows left out: the title's bytes are not the ones expected (another build?)".into());
     }
     // SAFETY: the start of a block of this image, compared above, that the title enters only at
     // its first byte (a `jmp` from +0x3b10a1 and the fall-through; nothing else in the image
     // branches into it). The fifteen bytes replaced are three whole instructions, and those
     // written are whole instructions ending in a jump to where the block ends (and a `nop` never
     // reached); no title code runs yet.
-    if let Err(e) =
-        unsafe { larp_loader::patch(base + BIT28_AT, &BIT28[..SET_BIT28.len()], &SET_BIT28) }
-    {
-        return format!("hair tile shadows: title+{BIT28_AT:#x} not patched: {e}");
-    }
-    "hair tile shadows enabled".into()
+    let res = unsafe { larp_loader::patch(base + BIT28_AT, &BIT28[..SET_BIT28.len()], &SET_BIT28) };
+    classify_hair_patch_result(res)
 }
 
 #[cfg(test)]
@@ -80,10 +88,21 @@ mod tests {
     }
 
     #[test]
+    fn s4_hair_patch_propagates_uncertain_writes_and_allows_clean_refusals() {
+        use larp_loader::DetourError;
+        assert!(hair_tile_shadows(0, 0).is_ok());
+        assert!(classify_hair_patch_result(Ok(())).is_ok());
+        assert!(classify_hair_patch_result(Err(DetourError::OtherCode(BIT28_AT))).is_ok());
+        assert!(classify_hair_patch_result(Err(DetourError::Protect(BIT28_AT))).is_ok());
+        assert!(classify_hair_patch_result(Err(DetourError::RestoreProtect(BIT28_AT))).is_err());
+        assert!(classify_hair_patch_result(Err(DetourError::Flush(BIT28_AT))).is_err());
+    }
+
+    #[test]
     fn other_bytes_are_left_alone() {
         let image = vec![0xccu8; 0x40_0000];
         let base = image.as_ptr() as usize;
-        assert!(hair_tile_shadows(base, image.len()).contains("left out"));
-        assert!(hair_tile_shadows(base, 0x3b_10c0).contains("left out"));
+        assert!(hair_tile_shadows(base, image.len()).unwrap().contains("left out"));
+        assert!(hair_tile_shadows(base, 0x3b_10c0).unwrap().contains("left out"));
     }
 }

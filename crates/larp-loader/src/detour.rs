@@ -456,7 +456,10 @@ pub unsafe fn patch_group<const N: usize>(
     }
 }
 
-fn patch_group_with<const N: usize>(
+/// Testable core of [`patch_group`] allowing callers and unit tests to inject
+/// site readers and single-site patch writers while keeping the exact overlap,
+/// preflight, post-write readback, and reverse-order rollback logic.
+pub fn patch_group_with<const N: usize>(
     sites: &[(usize, [u8; N], [u8; N])],
     mut read_site: impl FnMut(usize) -> [u8; N],
     mut apply_one: impl FnMut(usize, &[u8; N], &[u8; N]) -> Result<(), DetourError>,
@@ -908,5 +911,55 @@ mod tests {
             assert!(matches!(e_flush, DetourError::Flush(a) if a == ptr));
             assert!(e_flush.is_uncertain_write());
         }
+    }
+
+    #[test]
+    fn s4_patch_group_three_sites_propagates_post_write_and_rollback_failures() {
+        let mut buf = [0u8; 21];
+        let sites: [(usize, [u8; 7], [u8; 7]); 3] = [
+            (0, [0x80, 0xBF, 0x98, 0x00, 0x00, 0x00, 0x01], [0x80, 0xBF, 0x98, 0x00, 0x00, 0x00, 0x00]),
+            (7, [0x80, 0xBE, 0x98, 0x00, 0x00, 0x00, 0x01], [0x80, 0xBE, 0x98, 0x00, 0x00, 0x00, 0x00]),
+            (14, [0x80, 0xBF, 0x98, 0x00, 0x00, 0x00, 0x01], [0x80, 0xBF, 0x98, 0x00, 0x00, 0x00, 0x00]),
+        ];
+        for &(off, old, _) in &sites {
+            buf[off..off + 7].copy_from_slice(&old);
+        }
+
+        // 1. Post-write RestoreProtect failure on site 2 returns uncertain error without silent swallow.
+        let mem = std::cell::RefCell::new(buf);
+        let err = patch_group_with(
+            &sites,
+            |off| mem.borrow()[off..off + 7].try_into().unwrap(),
+            |off, _old, new| {
+                mem.borrow_mut()[off..off + 7].copy_from_slice(new);
+                if off == 14 {
+                    return Err(DetourError::RestoreProtect(off));
+                }
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, DetourError::RestoreProtect(14)));
+        assert!(err.is_uncertain_write());
+
+        // 2. Pre-write failure on site 2 + rollback failure on site 1 returns RollbackFailed (uncertain).
+        let mem = std::cell::RefCell::new(buf);
+        let err = patch_group_with(
+            &sites,
+            |off| mem.borrow()[off..off + 7].try_into().unwrap(),
+            |off, old, new| {
+                if off == 14 {
+                    return Err(DetourError::Protect(14));
+                }
+                if off == 7 && old == &sites[1].2 {
+                    return Err(DetourError::Flush(7));
+                }
+                mem.borrow_mut()[off..off + 7].copy_from_slice(new);
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, DetourError::RollbackFailed { failed_at: 14, at: 7, .. }));
+        assert!(err.is_uncertain_write());
     }
 }

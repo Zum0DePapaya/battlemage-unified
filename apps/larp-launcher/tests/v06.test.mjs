@@ -13,6 +13,11 @@ import {
   formatDiscordMarkdown,
   formatLocalBenchTimestamp,
 } from "../src/lib/bench.ts";
+import {
+  detectActivePreset,
+  formatConsoleProfileLabel,
+  resolveConsoleProfile,
+} from "../src/lib/presets.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "../../..");
@@ -502,4 +507,83 @@ test("W7-Launcher: numbered local-time benchmark labels, console presets wiring,
   const benchPage = readSrc("pages/BenchmarkPage.tsx");
   assert.ok(benchPage.includes("assignBenchRunNumbers"));
   assert.ok(benchPage.includes("formatDiscordMarkdown(runA, runB, runNumbers)"));
+});
+
+test("W7G-M7: unified console resolver and unambiguous preset detection (Low vs B580 Smooth, Series S/X, PS5 Pro, Custom)", () => {
+  // Missing console field defaults consistently to Series S (never conflicting X vs S).
+  assert.equal(resolveConsoleProfile(null, undefined), "series-s");
+  assert.equal(resolveConsoleProfile(undefined, ""), "series-s");
+  assert.equal(formatConsoleProfileLabel(resolveConsoleProfile(null, undefined)), "Series S");
+  assert.equal(detectActivePreset({}, resolveConsoleProfile(null, undefined)), "seriesS");
+
+  // Explicit Series X override or menu value resolves consistently to Series X.
+  assert.equal(resolveConsoleProfile("series-x", "series-s"), "series-x");
+  assert.equal(resolveConsoleProfile(null, "series-x"), "series-x");
+  assert.equal(formatConsoleProfileLabel("series-x"), "Series X");
+  assert.equal(
+    detectActivePreset(
+      { global_illumination_quality: "default", volumetrics_quality: "default", lighting_quality: "default" },
+      "series-x",
+    ),
+    "seriesX",
+  );
+
+  // Shared Low preset (object_detail_distance=0.75) MUST NEVER be mislabeled as b580Smooth.
+  const lowSettings = {
+    global_illumination_quality: "medium",
+    lighting_quality: "low",
+    directional_shadow_quality: "medium",
+    local_shadow_quality: "low",
+    shadow_soft_shadows: "low",
+    rt_dynamic_shadows: "off",
+    reflection_quality: "low",
+    volumetrics_quality: "low",
+    water_reflection_res_x: "512",
+    object_detail_distance: "0.75",
+  };
+  assert.equal(detectActivePreset(lowSettings, "series-s"), "low");
+  assert.equal(detectActivePreset(lowSettings, "series-x"), "low");
+
+  // B580 Smooth preset (object_detail_distance=1, hair_gpu_memory_budget=high, motion_blur=off, frame_rate=60, series-s).
+  const b580SmoothSettings = {
+    ...lowSettings,
+    object_detail_distance: "1",
+    hair_gpu_memory_budget: "high",
+    motion_blur: "off",
+    frame_rate: "60",
+  };
+  assert.equal(detectActivePreset(b580SmoothSettings, "series-s"), "b580Smooth");
+  // Same settings on Series X or missing B580 Smooth distinguishers -> custom (unambiguous).
+  assert.equal(detectActivePreset(b580SmoothSettings, "series-x"), "custom");
+  assert.equal(detectActivePreset({ ...b580SmoothSettings, frame_rate: "120" }, "series-s"), "custom");
+
+  // PS5 Pro requires Series X + its distinguishing high/medium/ultra overrides.
+  const ps5ProSettings = {
+    global_illumination_quality: "high",
+    lighting_quality: "high",
+    directional_shadow_quality: "high",
+    local_shadow_quality: "high",
+    reflection_quality: "high",
+    volumetrics_quality: "medium",
+    bvh_quality: "ultra",
+    water_lighting_quality: "high",
+  };
+  assert.equal(detectActivePreset(ps5ProSettings, "series-x"), "ps5Pro");
+  assert.equal(detectActivePreset(ps5ProSettings, "series-s"), "custom");
+
+  // Ambiguous partial/mixed settings return "custom".
+  assert.equal(
+    detectActivePreset(
+      { global_illumination_quality: "medium", volumetrics_quality: "medium", lighting_quality: "low" },
+      "series-s",
+    ),
+    "custom",
+  );
+
+  // Both PlayPage and GraphicsPage share the unified helper from src/lib/presets.
+  const srcRoot = path.join(repoRoot, "apps/larp-launcher/src");
+  const play = fs.readFileSync(path.join(srcRoot, "pages/PlayPage.tsx"), "utf8");
+  const gfx = fs.readFileSync(path.join(srcRoot, "pages/GraphicsPage.tsx"), "utf8");
+  assert.ok(play.includes('from "../lib/presets"'));
+  assert.ok(gfx.includes('from "../lib/presets"'));
 });

@@ -749,6 +749,7 @@ fn next_worker_boost(boosted: bool, pending: usize) -> bool {
 
 /// Acquires, retains, or releases a worker's boost token against `counter`,
 /// capping concurrently boosted workers at `max_boosted`.
+#[cfg(test)]
 fn acquire_or_keep_boost(
     counter: &AtomicUsize,
     currently_boosted: bool,
@@ -771,9 +772,9 @@ fn acquire_or_keep_boost(
         .is_ok()
 }
 
-/// Applies worker thread priority changes. Must be called without holding
-/// `scheduler.lock()`.
-fn apply_worker_thread_priority(boosted: bool) {
+/// Applies worker thread priority changes, returning whether the OS accepted
+/// the priority change. Must be called without holding `scheduler.lock()`.
+fn apply_worker_thread_priority(boosted: bool) -> bool {
     #[cfg(windows)]
     // SAFETY: pseudo-handle is valid for the current thread.
     unsafe {
@@ -785,20 +786,26 @@ fn apply_worker_thread_priority(boosted: bool) {
         windows_sys::Win32::System::Threading::SetThreadPriority(
             windows_sys::Win32::System::Threading::GetCurrentThread(),
             prio,
-        );
+        ) != 0
     }
     #[cfg(not(windows))]
-    let _ = boosted;
+    {
+        let _ = boosted;
+        true
+    }
 }
 
 /// RAII guard for one worker's boost token, ensuring a held token is always
-/// returned to `counter` on drop (including panics and thread exit).
+/// returned to `counter` on drop (including panics and thread exit), and that
+/// the OS thread priority transition is confirmed before releasing a token
+/// (preventing > `MAX_BOOSTED_WORKERS` overlapping `NORMAL` workers).
 struct WorkerBoostGuard<'a> {
     counter: &'a AtomicUsize,
     boosted: bool,
 }
 
 impl<'a> WorkerBoostGuard<'a> {
+    #[cfg(test)]
     fn new(counter: &'a AtomicUsize) -> Self {
         Self {
             counter,
@@ -806,23 +813,85 @@ impl<'a> WorkerBoostGuard<'a> {
         }
     }
 
+    /// Creates a guard reflecting whether the worker's initial startup demotion
+    /// to `BELOW_NORMAL` succeeded. If initial demotion failed, the worker is
+    /// still running at `NORMAL` priority, so reserve a token immediately so
+    /// other workers do not silently exceed `MAX_BOOSTED_WORKERS`; the worker
+    /// will retry demotion on the next idle/low-queue check.
+    fn new_with_initial(counter: &'a AtomicUsize, initial_demoted: bool) -> Self {
+        if initial_demoted {
+            Self {
+                counter,
+                boosted: false,
+            }
+        } else {
+            counter.fetch_add(1, Ordering::AcqRel);
+            tracing::warn!(
+                "dstorage: initial worker SetThreadPriority(BELOW_NORMAL) failed; holding boost token until demotion succeeds"
+            );
+            Self {
+                counter,
+                boosted: true,
+            }
+        }
+    }
+
     fn is_boosted(&self) -> bool {
         self.boosted
     }
 
+    #[cfg(test)]
     fn update_token(&mut self, want: bool, max_boosted: usize) -> bool {
         self.boosted = acquire_or_keep_boost(self.counter, self.boosted, want, max_boosted);
+        self.boosted
+    }
+
+    /// Updates this worker's boost token and OS thread priority using `set_priority`.
+    /// Must be called without holding `scheduler.lock()`:
+    /// - Promoting (`false -> true`): reserve token first; on OS failure, immediately
+    ///   return the token and stay unboosted.
+    /// - Demoting (`true -> false`): demote OS priority FIRST; release the token ONLY
+    ///   after OS demotion succeeds so > `max_boosted` `NORMAL` workers never overlap.
+    fn apply_with(
+        &mut self,
+        want: bool,
+        max_boosted: usize,
+        mut set_priority: impl FnMut(bool) -> bool,
+    ) -> bool {
+        if want == self.boosted {
+            return self.boosted;
+        }
+        if want {
+            let reserved = self
+                .counter
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                    (n < max_boosted).then_some(n + 1)
+                })
+                .is_ok();
+            if !reserved {
+                return false;
+            }
+            if set_priority(true) {
+                self.boosted = true;
+            } else {
+                self.counter.fetch_sub(1, Ordering::AcqRel);
+                tracing::warn!("dstorage: SetThreadPriority(NORMAL) failed; released boost token");
+            }
+        } else if set_priority(false) {
+            self.boosted = false;
+            self.counter.fetch_sub(1, Ordering::AcqRel);
+        } else {
+            tracing::warn!(
+                "dstorage: SetThreadPriority(BELOW_NORMAL) failed; retaining boost token until demotion succeeds"
+            );
+        }
         self.boosted
     }
 
     /// Updates this worker's boost token and OS thread priority. Must be
     /// called without holding `scheduler.lock()`.
     fn apply(&mut self, want: bool, max_boosted: usize) {
-        let prev = self.boosted;
-        let next = self.update_token(want, max_boosted);
-        if prev != next {
-            apply_worker_thread_priority(next);
-        }
+        self.apply_with(want, max_boosted, apply_worker_thread_priority);
     }
 }
 
@@ -837,17 +906,8 @@ impl Drop for WorkerBoostGuard<'_> {
 
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
-    #[cfg(windows)]
-    // SAFETY: pseudo-handle is valid for the current thread; keep steady-state
-    // decompression below title threads, boosting to NORMAL when area-load
-    // bursts back up.
-    unsafe {
-        windows_sys::Win32::System::Threading::SetThreadPriority(
-            windows_sys::Win32::System::Threading::GetCurrentThread(),
-            windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
-        );
-    }
-    let mut boost = WorkerBoostGuard::new(&BOOSTED_WORKERS);
+    let initial_demoted = apply_worker_thread_priority(false);
+    let mut boost = WorkerBoostGuard::new_with_initial(&BOOSTED_WORKERS, initial_demoted);
     let mut lanes = scheduler.lock();
     loop {
         let Some(mut job) = lanes.start() else {
@@ -2288,6 +2348,63 @@ mod queue_tests {
         drop(w2);
         drop(w3);
         drop(w0);
+        assert_eq!(counter.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn m1_worker_boost_confirms_os_priority_before_releasing_token() {
+        let counter = AtomicUsize::new(0);
+        let mut w0 = WorkerBoostGuard::new(&counter);
+        let mut w1 = WorkerBoostGuard::new(&counter);
+        let mut w2 = WorkerBoostGuard::new(&counter);
+
+        // 1. Promotion failure immediately returns the reserved token and stays unboosted.
+        assert!(!w0.apply_with(true, MAX_BOOSTED_WORKERS, |boosted| {
+            assert!(boosted);
+            assert_eq!(counter.load(Ordering::Acquire), 1, "token must be reserved during promotion syscall");
+            false
+        }));
+        assert!(!w0.is_boosted());
+        assert_eq!(counter.load(Ordering::Acquire), 0);
+
+        // 2. Two workers promote cleanly to the cap (2).
+        assert!(w0.apply_with(true, MAX_BOOSTED_WORKERS, |b| b));
+        assert!(w1.apply_with(true, MAX_BOOSTED_WORKERS, |b| b));
+        assert_eq!(counter.load(Ordering::Acquire), 2);
+
+        // 3. Demotion failure retains the token so a 3rd worker CANNOT overlap at NORMAL.
+        assert!(w0.apply_with(false, MAX_BOOSTED_WORKERS, |boosted| {
+            assert!(!boosted);
+            assert_eq!(counter.load(Ordering::Acquire), 2, "token must still be held during demotion syscall");
+            false
+        }));
+        assert!(w0.is_boosted());
+        assert_eq!(counter.load(Ordering::Acquire), 2);
+        assert!(!w2.apply_with(true, MAX_BOOSTED_WORKERS, |_| panic!("must not promote past cap")));
+        assert!(!w2.is_boosted());
+
+        // 4. Successful demotion releases token ONLY AFTER OS demotion returns true,
+        //    allowing w2 to promote without overlapping >2 NORMAL workers.
+        assert!(!w0.apply_with(false, MAX_BOOSTED_WORKERS, |boosted| {
+            assert!(!boosted);
+            assert_eq!(counter.load(Ordering::Acquire), 2, "token must remain held until OS demotion confirms");
+            true
+        }));
+        assert!(!w0.is_boosted());
+        assert_eq!(counter.load(Ordering::Acquire), 1);
+        assert!(w2.apply_with(true, MAX_BOOSTED_WORKERS, |b| b));
+        assert_eq!(counter.load(Ordering::Acquire), 2);
+
+        // 5. Initial startup demotion failure accounts for the NORMAL worker until demoted.
+        let counter_init = AtomicUsize::new(0);
+        let mut init_fail = WorkerBoostGuard::new_with_initial(&counter_init, false);
+        assert!(init_fail.is_boosted());
+        assert_eq!(counter_init.load(Ordering::Acquire), 1);
+        assert!(!init_fail.apply_with(false, MAX_BOOSTED_WORKERS, |_| true));
+        assert_eq!(counter_init.load(Ordering::Acquire), 0);
+
+        drop(w1);
+        drop(w2);
         assert_eq!(counter.load(Ordering::Acquire), 0);
     }
 

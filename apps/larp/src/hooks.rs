@@ -1448,6 +1448,10 @@ extern "system" fn ingame_ticking(state: usize) -> usize {
 
 /// `frame_post_frame_token` as it was.
 static POST_FRAME_TOKEN: AtomicUsize = AtomicUsize::new(0);
+/// Set `true` ONLY after `larp_loader::detour` returns `Ok(())` for
+/// `frame_post_frame_token`, so a failed detour that already published a
+/// trampoline into `POST_FRAME_TOKEN` never reports `frame_token_hooked() == true`.
+static POST_FRAME_TOKEN_INSTALLED: AtomicBool = AtomicBool::new(false);
 
 /// In place of `frame_post_frame_token(token)`, which the render thread
 /// calls as it begins a frame: the frame takes its number
@@ -1456,7 +1460,35 @@ static POST_FRAME_TOKEN: AtomicUsize = AtomicUsize::new(0);
 /// the function, which posts the item the submit thread runs.
 /// Whether `frame_post_frame_token` is hooked on the render thread.
 pub fn frame_token_hooked() -> bool {
-    POST_FRAME_TOKEN.load(Ordering::Acquire) != 0
+    POST_FRAME_TOKEN_INSTALLED.load(Ordering::Acquire)
+}
+
+fn finish_reflex_detour(
+    name: &str,
+    rva: usize,
+    without: &str,
+    is_post_frame_token: bool,
+    installed_flag: &AtomicBool,
+    result: Result<(), larp_loader::DetourError>,
+) -> Result<bool, String> {
+    match result {
+        Ok(()) => {
+            tracing::debug!("hook: {name} at title+{rva:#x} (Reflex)");
+            if is_post_frame_token {
+                installed_flag.store(true, Ordering::Release);
+                larp_hle::dlss::render_thread_hooked();
+                larp_hle::clarity::render_thread_hooked();
+            }
+            Ok(true)
+        }
+        Err(e) if e.is_uncertain_write() => Err(format!(
+            "hook: {name} at title+{rva:#x} failed with uncertain executable state: {e}"
+        )),
+        Err(e) => {
+            tracing::warn!("hook: {name} at title+{rva:#x} not placed: {e}; {without}");
+            Ok(false)
+        }
+    }
 }
 
 extern "system" fn frame_token_posting(token: u64) -> u64 {
@@ -1478,7 +1510,7 @@ extern "system" fn frame_token_posting(token: u64) -> u64 {
 /// the render thread's frame begin is where the upscaler asks for a frame reset
 /// (the third place, the frame heaps' flip, is a heap event's hook). Call
 /// before the title runs.
-pub fn reflex(blake3_hex: &str, base: usize) {
+pub fn reflex(blake3_hex: &str, base: usize) -> Result<(), String> {
     let hooks = larp_game::hooks::hooks(blake3_hex);
     const NO_TICK: &str = "Reflex's markers have no simulation and its sleep is not called";
     const NO_POST: &str = "no present carries its tick's frame number, and a change of upscaler waits for the next start";
@@ -1493,17 +1525,17 @@ pub fn reflex(blake3_hex: &str, base: usize) {
         };
         // SAFETY: the table is for this exact image (its hash), mapped at
         // `base`, and no title code runs yet.
-        match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, replacement, original) } {
-            Ok(()) => {
-                tracing::debug!("hook: {name} at title+{:#x} (Reflex)", f.rva);
-                if std::ptr::eq(original, &POST_FRAME_TOKEN) {
-                    larp_hle::dlss::render_thread_hooked();
-                    larp_hle::clarity::render_thread_hooked();
-                }
-            }
-            Err(e) => tracing::warn!("hook: {name} at title+{:#x} not placed: {e}; {without}", f.rva),
-        }
+        let res = unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, replacement, original) };
+        let _ = finish_reflex_detour(
+            name,
+            f.rva,
+            without,
+            std::ptr::eq(original, &POST_FRAME_TOKEN),
+            &POST_FRAME_TOKEN_INSTALLED,
+            res,
+        )?;
     }
+    Ok(())
 }
 
 /// Graphics and compute share one written byte per block, cleared by the
@@ -2318,63 +2350,46 @@ const UPSCALER_MASK_SITES: [(usize, [u8; 7], [u8; 7]); 3] = [
     ),
 ];
 
-/// Verifies every site matches its expected bytes before patching any site; if
-/// any write fails, rolls back already-patched sites to their original bytes.
-fn patch_sites_atomically<E: std::fmt::Display>(
-    sites: &[(usize, [u8; 7], [u8; 7])],
-    mut matches_old: impl FnMut(usize, &[u8; 7]) -> bool,
-    mut apply: impl FnMut(usize, &[u8; 7], &[u8; 7]) -> Result<(), E>,
-) -> Result<(), String> {
-    for &(rva, ref old, _) in sites {
-        if !matches_old(rva, old) {
-            return Err(format!("unexpected bytes at title+{rva:#x}"));
-        }
-    }
-    let mut patched = 0usize;
-    for &(rva, ref old, ref new) in sites {
-        if let Err(e) = apply(rva, old, new) {
-            for &(prev_rva, ref prev_old, ref prev_new) in &sites[..patched] {
-                let _ = apply(prev_rva, prev_new, prev_old);
-            }
-            return Err(format!("patch failed at title+{rva:#x}: {e}"));
-        }
-        patched += 1;
-    }
-    Ok(())
-}
-
-/// Patches the three retail-build FidelityFX reactive/transparency mask gates
-/// (`cmp byte ptr [rsi/rdi+98h], 1` -> `0`) so the title populates reactive and
-/// composition masks for the upscaler (`ref-mothercore@7fb93ab`). Call before
-/// the title runs.
-pub fn upscaler_masks(blake3_hex: &str, base: usize) -> bool {
-    if blake3_hex != RETAIL_BUILD {
-        tracing::debug!("hook: upscaler reactive/transparency masks unavailable for this build");
-        return false;
-    }
-    let res = patch_sites_atomically(
-        &UPSCALER_MASK_SITES,
-        |rva, old| {
-            // SAFETY: `RETAIL_BUILD` is mapped at `base`, these RVAs lie inside
-            // its `.text` section, and no title thread runs yet.
-            unsafe { std::slice::from_raw_parts((base + rva) as *const u8, old.len()) == old }
-        },
-        |rva, old, new| {
-            // SAFETY: same as above; `larp_loader::patch` verifies bytes, sets
-            // RWX, restores protection, and flushes the instruction cache.
-            unsafe { larp_loader::patch(base + rva, old, new) }
-        },
-    );
+fn classify_upscaler_masks_result(res: Result<(), larp_loader::DetourError>) -> Result<bool, String> {
     match res {
-        Ok(()) => {
-            tracing::info!("hook: installed upscaler reactive/transparency masks (3 sites)");
-            true
+        Ok(()) => Ok(true),
+        Err(e) if e.is_uncertain_write() || matches!(e, larp_loader::DetourError::RollbackFailed { .. }) => {
+            Err(format!("upscaler reactive/transparency masks left uncertain executable state: {e}"))
         }
         Err(e) => {
             tracing::warn!("hook: upscaler reactive/transparency masks not installed: {e}");
-            false
+            Ok(false)
         }
     }
+}
+
+/// Patches the three retail-build FidelityFX reactive/transparency mask gates
+/// (`cmp byte ptr [rsi/rdi+98h], 1` -> `0`) using the checked `larp_loader::patch_group`
+/// helper so the title populates reactive and composition masks for the upscaler
+/// (`ref-mothercore@7fb93ab`). Clean preflight refusals return `Ok(false)`; uncertain
+/// post-write or rollback failures return `Err(...)` to abort startup. Call before
+/// the title runs.
+pub fn upscaler_masks(blake3_hex: &str, base: usize) -> Result<bool, String> {
+    if blake3_hex != RETAIL_BUILD {
+        tracing::debug!("hook: upscaler reactive/transparency masks unavailable for this build");
+        return Ok(false);
+    }
+    let mut sites = [(0usize, [0u8; 7], [0u8; 7]); 3];
+    for (slot, &(rva, old, new)) in sites.iter_mut().zip(&UPSCALER_MASK_SITES) {
+        let Some(addr) = base.checked_add(rva) else {
+            tracing::warn!("hook: upscaler reactive/transparency masks address overflow at title+{rva:#x}");
+            return Ok(false);
+        };
+        *slot = (addr, old, new);
+    }
+    // SAFETY: `RETAIL_BUILD` is mapped at `base`, these RVAs lie inside its
+    // `.text` section, and no title thread runs yet.
+    let res = unsafe { larp_loader::patch_group(&sites) };
+    let installed = classify_upscaler_masks_result(res)?;
+    if installed {
+        tracing::info!("hook: installed upscaler reactive/transparency masks (3 sites)");
+    }
+    Ok(installed)
 }
 
 /// Detours only `frame_upscaler_pick_mode` in the image at `base` so that
@@ -3528,10 +3543,10 @@ pub fn speech(blake3_hex: &str, base: usize) {
 #[cfg(test)]
 mod tests {
     use super::{
-        UPSCALER_MASK_SITES, fence_reached, map_upscaler_mode, patch_sites_atomically,
-        should_report_audio_change, upscaler_masks,
+        UPSCALER_MASK_SITES, classify_upscaler_masks_result, fence_reached, finish_reflex_detour,
+        frame_token_hooked, map_upscaler_mode, should_report_audio_change, upscaler_masks,
     };
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     #[test]
     fn fence_wait_uses_the_titles_wrapping_comparison() {
@@ -3575,9 +3590,11 @@ mod tests {
     }
 
     #[test]
-    fn upscaler_masks_verifies_sites_patches_and_rolls_back_on_error() {
-        // Non-retail hashes are rejected before touching memory.
-        assert!(!upscaler_masks("0000", 0));
+    fn upscaler_masks_verifies_sites_patches_and_propagates_uncertain_failures() {
+        use larp_loader::{DetourError, patch_group_with};
+
+        // Non-retail hashes are cleanly refused (Ok(false)) before touching memory.
+        assert_eq!(upscaler_masks("0000", 0), Ok(false));
 
         // Verify the three retail RVAs and 7-byte cmp-imm8 encodings.
         assert_eq!(UPSCALER_MASK_SITES[0].0, 0x028F_094E);
@@ -3600,77 +3617,160 @@ mod tests {
             buf
         };
 
-        // 1. Mismatch on site 2 aborts before writing sites 0 or 1.
+        // 1. Clean preflight mismatch on site 2 aborts before writing sites 0 or 1 and returns Ok(false).
         let buf = std::cell::RefCell::new(make_buf());
         let bad_off = UPSCALER_MASK_SITES[2].0 - min_rva + 6;
         buf.borrow_mut()[bad_off] = 0xFF;
-        let res = patch_sites_atomically(
+        let res = patch_group_with(
             &UPSCALER_MASK_SITES,
-            |rva, old| &buf.borrow()[rva - min_rva..rva - min_rva + old.len()] == old,
-            |rva, old, new| -> Result<(), &'static str> {
+            |rva| buf.borrow()[rva - min_rva..rva - min_rva + 7].try_into().unwrap(),
+            |rva, old, new| {
                 let mut b = buf.borrow_mut();
-                let slot = &mut b[rva - min_rva..rva - min_rva + old.len()];
+                let slot = &mut b[rva - min_rva..rva - min_rva + 7];
                 if slot != old {
-                    return Err("mismatch");
+                    return Err(DetourError::OtherCode(rva));
                 }
                 slot.copy_from_slice(new);
                 Ok(())
             },
         );
-        assert!(res.is_err());
+        assert!(matches!(res, Err(DetourError::OtherCode(_))));
+        assert_eq!(classify_upscaler_masks_result(res), Ok(false));
         assert_eq!(
             &buf.borrow()[UPSCALER_MASK_SITES[0].0 - min_rva..UPSCALER_MASK_SITES[0].0 - min_rva + 7],
             &UPSCALER_MASK_SITES[0].1
         );
-        assert_eq!(
-            &buf.borrow()[UPSCALER_MASK_SITES[1].0 - min_rva..UPSCALER_MASK_SITES[1].0 - min_rva + 7],
-            &UPSCALER_MASK_SITES[1].1
-        );
 
-        // 2. Write/VirtualProtect failure on site 2 rolls back sites 0 and 1.
+        // 2. Clean pre-write Protect failure on site 2 rolls back sites 0 and 1 -> Ok(false).
         let buf = std::cell::RefCell::new(make_buf());
         let mut calls = 0usize;
-        let res = patch_sites_atomically(
+        let res = patch_group_with(
             &UPSCALER_MASK_SITES,
-            |rva, old| &buf.borrow()[rva - min_rva..rva - min_rva + old.len()] == old,
-            |rva, old, new| -> Result<(), &'static str> {
+            |rva| buf.borrow()[rva - min_rva..rva - min_rva + 7].try_into().unwrap(),
+            |rva, old, new| {
                 calls += 1;
                 if calls == 3 {
-                    return Err("VirtualProtect failed");
+                    return Err(DetourError::Protect(rva));
                 }
                 let mut b = buf.borrow_mut();
-                let slot = &mut b[rva - min_rva..rva - min_rva + old.len()];
+                let slot = &mut b[rva - min_rva..rva - min_rva + 7];
                 if slot != old {
-                    return Err("mismatch");
+                    return Err(DetourError::OtherCode(rva));
                 }
                 slot.copy_from_slice(new);
                 Ok(())
             },
         );
-        assert!(res.is_err());
+        assert!(matches!(res, Err(DetourError::Protect(_))));
+        assert_eq!(classify_upscaler_masks_result(res), Ok(false));
         for &(rva, old, _) in &UPSCALER_MASK_SITES {
             assert_eq!(&buf.borrow()[rva - min_rva..rva - min_rva + 7], &old);
         }
 
-        // 3. All 3 sites matching succeeds and writes all 3 new byte slices.
+        // 3. Post-write RestoreProtect failure on site 2 is uncertain -> Err(...) must propagate!
         let buf = std::cell::RefCell::new(make_buf());
-        let res = patch_sites_atomically(
+        let mut calls = 0usize;
+        let res = patch_group_with(
             &UPSCALER_MASK_SITES,
-            |rva, old| &buf.borrow()[rva - min_rva..rva - min_rva + old.len()] == old,
-            |rva, old, new| -> Result<(), &'static str> {
+            |rva| buf.borrow()[rva - min_rva..rva - min_rva + 7].try_into().unwrap(),
+            |rva, _old, new| {
+                calls += 1;
+                buf.borrow_mut()[rva - min_rva..rva - min_rva + 7].copy_from_slice(new);
+                if calls == 3 {
+                    return Err(DetourError::RestoreProtect(rva));
+                }
+                Ok(())
+            },
+        );
+        assert!(res.as_ref().is_err_and(DetourError::is_uncertain_write));
+        assert!(classify_upscaler_masks_result(res).is_err());
+
+        // 4. Rollback failure after site 2 Protect error returns RollbackFailed -> Err(...) must propagate!
+        let buf = std::cell::RefCell::new(make_buf());
+        let mut calls = 0usize;
+        let res = patch_group_with(
+            &UPSCALER_MASK_SITES,
+            |rva| buf.borrow()[rva - min_rva..rva - min_rva + 7].try_into().unwrap(),
+            |rva, _old, new| {
+                calls += 1;
+                if calls == 3 {
+                    return Err(DetourError::Protect(rva));
+                }
+                if calls == 4 {
+                    // Fail while rolling back site 1.
+                    return Err(DetourError::Flush(rva));
+                }
+                buf.borrow_mut()[rva - min_rva..rva - min_rva + 7].copy_from_slice(new);
+                Ok(())
+            },
+        );
+        assert!(matches!(res, Err(DetourError::RollbackFailed { .. })));
+        assert!(classify_upscaler_masks_result(res).is_err());
+
+        // 5. All 3 sites matching succeeds and writes all 3 new byte slices -> Ok(true).
+        let buf = std::cell::RefCell::new(make_buf());
+        let res = patch_group_with(
+            &UPSCALER_MASK_SITES,
+            |rva| buf.borrow()[rva - min_rva..rva - min_rva + 7].try_into().unwrap(),
+            |rva, old, new| {
                 let mut b = buf.borrow_mut();
-                let slot = &mut b[rva - min_rva..rva - min_rva + old.len()];
+                let slot = &mut b[rva - min_rva..rva - min_rva + 7];
                 if slot != old {
-                    return Err("mismatch");
+                    return Err(DetourError::OtherCode(rva));
                 }
                 slot.copy_from_slice(new);
                 Ok(())
             },
         );
-        assert!(res.is_ok());
+        assert_eq!(classify_upscaler_masks_result(res), Ok(true));
         for &(rva, _, new) in &UPSCALER_MASK_SITES {
             assert_eq!(&buf.borrow()[rva - min_rva..rva - min_rva + 7], &new);
         }
+    }
+
+    #[test]
+    fn s4_reflex_failed_detour_never_publishes_frame_token_hooked_and_propagates_uncertain() {
+        use larp_loader::DetourError;
+
+        // Global `frame_token_hooked()` starts false even if only trampoline were ever populated.
+        assert!(!frame_token_hooked());
+
+        let flag = AtomicBool::new(false);
+        // Clean preflight miss stays Ok(false) and leaves installed flag false.
+        let clean = finish_reflex_detour(
+            "frame_post_frame_token",
+            0x1234,
+            "none",
+            true,
+            &flag,
+            Err(DetourError::OtherCode(0x1234)),
+        );
+        assert_eq!(clean, Ok(false));
+        assert!(!flag.load(Ordering::Acquire));
+
+        // Post-write failure (even when `detour` already stored `original`) leaves flag false AND returns Err.
+        let uncertain = finish_reflex_detour(
+            "frame_post_frame_token",
+            0x1234,
+            "none",
+            true,
+            &flag,
+            Err(DetourError::Flush(0x1234)),
+        );
+        assert!(uncertain.is_err());
+        assert!(!flag.load(Ordering::Acquire));
+
+        // Only `Ok(())` sets the installed flag true.
+        let ok = finish_reflex_detour(
+            "frame_post_frame_token",
+            0x1234,
+            "none",
+            true,
+            &flag,
+            Ok(()),
+        );
+        assert_eq!(ok, Ok(true));
+        assert!(flag.load(Ordering::Acquire));
     }
 }
 

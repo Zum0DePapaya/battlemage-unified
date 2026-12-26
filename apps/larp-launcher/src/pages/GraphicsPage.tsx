@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import { useLauncher } from "../context";
 import { ipc, type PresetId, type SettingDto, type StartDto } from "../ipc-contract";
+import { detectActivePreset, resolveConsoleProfile } from "../lib/presets";
 import { errText, humanizeKey } from "../lib/format";
 import {
   computeVramEstimate,
@@ -604,27 +605,11 @@ export default function GraphicsPage() {
   const inspectedRow = rowByKey.get(inspectKey) ?? visibleRows[0] ?? null;
 
   const activePreset = useMemo<PresetId | "custom">(() => {
-    const s = ctx.snap?.settings ?? {};
-    const consoleVal = (ctx.state?.launch.consoleOverride ?? ctx.snap?.menu.console ?? "series-x").toLowerCase();
-    const gi = (s.global_illumination_quality ?? "").toLowerCase();
-    const rtDyn = (s.rt_dynamic_shadows ?? "").toLowerCase();
-    const wx = s.water_reflection_res_x ?? "";
-    const vol = (s.volumetrics_quality ?? "").toLowerCase();
-    const bvh = (s.bvh_quality ?? "").toLowerCase();
-    const waterLight = (s.water_lighting_quality ?? "").toLowerCase();
-    const lighting = (s.lighting_quality ?? "").toLowerCase();
-    if (gi === "medium" && rtDyn === "off" && wx === "512" && vol === "low") return "b580Smooth";
-    if (consoleVal === "series-x" && gi === "high" && vol === "medium" && bvh === "ultra" && waterLight === "high") {
-      return "ps5Pro";
-    }
-    if ((!gi || gi === "default") && (!vol || vol === "default") && (!lighting || lighting === "default")) {
-      return consoleVal === "series-s" ? "seriesS" : "seriesX";
-    }
-    if (gi === "low" && vol === "low") return "low";
-    if (gi === "medium" && vol === "medium") return "medium";
-    if (gi === "high" && vol === "high") return "high";
-    if (gi === "ultra" && vol === "ultra") return "ultra";
-    return "custom";
+    const consoleProfile = resolveConsoleProfile(
+      ctx.state?.launch.consoleOverride,
+      ctx.snap?.menu.console,
+    );
+    return detectActivePreset(ctx.snap?.settings, consoleProfile);
   }, [ctx.snap, ctx.state?.launch.consoleOverride]);
 
   const effectiveGpuVramMb = useMemo(() => {

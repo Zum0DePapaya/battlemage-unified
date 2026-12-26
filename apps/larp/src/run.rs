@@ -294,7 +294,7 @@ pub fn run(
     crate::hooks::streamed_final(&hash, image.base());
     crate::hooks::render_phases(&hash, image.base());
     crate::hooks::render_phases_create(&hash, image.base());
-    crate::hooks::reflex(&hash, image.base());
+    crate::hooks::reflex(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::global_tables(&hash, image.base());
     crate::hooks::descriptor_tables(&hash, image.base());
     crate::hooks::wcheap_final(&hash, image.base());
@@ -324,7 +324,7 @@ pub fn run(
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::weather::install(&hash, image.base(), image_size) };
     if hash.eq_ignore_ascii_case(larp_game::hooks::RETAIL_BLAKE3) {
-        crate::hair::install(image.base(), image_size);
+        crate::hair::install(image.base(), image_size).map_err(anyhow::Error::msg)?;
     }
     let frame_hook_available = crate::hooks::frame_token_hooked();
     // Retail clarity hooks (DoF off, live heat haze, underwater glass), before the title runs.
@@ -631,7 +631,7 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
         tracing::debug!("hook: {symbol} (LARP_UPSCALER)");
     }
     if crate::hooks::upscaler_mode(image.base(), &mode) {
-        crate::hooks::upscaler_masks(hash, image.base());
+        crate::hooks::upscaler_masks(hash, image.base()).map_err(anyhow::Error::msg)?;
         // Frame generation goes by the upscaler dispatch's inputs.
         crate::hooks::camera_source(hash, image.base());
         // Each generator's answer: NGX's where DLSS's prepare made it
