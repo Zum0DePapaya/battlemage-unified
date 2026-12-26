@@ -2855,4 +2855,25 @@ mod shadow_ray_tile_sync_tests {
         assert!(!declared(&host, &other, 99));
         assert!(!declared(&host, &rtas, u32::from(SLOT_STRIDES)));
     }
+
+    #[test]
+    fn replacement_prefix_24() {
+        for lane in 0u32..128 {
+            let mask = if lane >= 32 { u32::MAX } else { (1u32 << (lane & 31)) - 1 };
+            assert_eq!(mask.count_ones(), lane.min(32), "lane {lane}");
+        }
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+        let old = "countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u))";
+        let new = "min(WaveGetLaneIndex(), 32u)";
+        let cases = [
+            ("1250dc0656b3c091.compute.hlsl", 13usize),
+            ("381ef16494cc782d.compute.hlsl", 7usize),
+            ("3592426e3e9142d8.compute.hlsl", 4usize),
+        ];
+        for (file, expected) in cases {
+            let src = std::fs::read_to_string(dir.join(file)).expect(file);
+            assert_eq!(src.matches(old).count(), 0, "{file} still has unclipped all-ones prefix");
+            assert_eq!(src.matches(new).count(), expected, "{file} clipped prefix count");
+        }
+    }
 }
