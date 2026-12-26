@@ -1454,12 +1454,19 @@ static POST_FRAME_TOKEN: AtomicUsize = AtomicUsize::new(0);
 /// (`larp_gpu::reflex`), a change of upscaler not yet taken asks for the
 /// title's frame reset (`larp_gpu::dlss` `render_frame_begins`), then
 /// the function, which posts the item the submit thread runs.
+/// Whether `frame_post_frame_token` is hooked on the render thread.
+pub fn frame_token_hooked() -> bool {
+    POST_FRAME_TOKEN.load(Ordering::Acquire) != 0
+}
+
 extern "system" fn frame_token_posting(token: u64) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(POST_FRAME_TOKEN.load(Ordering::Acquire)) };
     larp_hle::reflex::frame_posted(token);
     larp_gpu::xefg::frame_posted(token);
     larp_hle::dlss::render_frame_begins();
+    larp_hle::clarity::frame_begins();
+    larp_hle::reflections::frame_begins();
     crate::hud_virtual::frame_begins();
     original(token)
 }
@@ -1491,6 +1498,7 @@ pub fn reflex(blake3_hex: &str, base: usize) {
                 tracing::debug!("hook: {name} at title+{:#x} (Reflex)", f.rva);
                 if std::ptr::eq(original, &POST_FRAME_TOKEN) {
                     larp_hle::dlss::render_thread_hooked();
+                    larp_hle::clarity::render_thread_hooked();
                 }
             }
             Err(e) => tracing::warn!("hook: {name} at title+{:#x} not placed: {e}; {without}", f.rva),

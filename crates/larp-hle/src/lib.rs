@@ -28,11 +28,14 @@ macro_rules! assert_layout {
     }};
 }
 
+pub mod clarity;
 pub mod firstperson;
 pub mod fov;
 mod host;
 pub mod mousehook;
+pub mod reflections;
 pub mod screenfx;
+pub mod sunreach;
 pub mod modules;
 pub mod inputnames;
 mod registry;

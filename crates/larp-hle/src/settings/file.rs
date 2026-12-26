@@ -223,6 +223,7 @@ fn localize_start_reason(why: &str) -> &str {
         "switching to or from Intel XeSS frame generation takes effect at the next start" => {
             "setting.start_reason.xefg_swap_chain"
         }
+        "the hook is placed once, before the title starts" => "setting.start_reason.title_hook",
         _ => return why,
     };
     larp_core::i18n::text(key)
@@ -445,6 +446,10 @@ mod tests {
             (
                 "switching to or from Intel XeSS frame generation takes effect at the next start",
                 "setting.start_reason.xefg_swap_chain",
+            ),
+            (
+                "the hook is placed once, before the title starts",
+                "setting.start_reason.title_hook",
             ),
         ] {
             assert!(

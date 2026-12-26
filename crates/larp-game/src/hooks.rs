@@ -1400,6 +1400,9 @@ pub struct Hooks {
     pub audio_mix_unlock: Option<AudioMixUnlock>,
     pub spatial_audio_init: Option<SpatialAudioInit>,
     pub first_person: Option<FirstPerson>,
+    pub clarity: Option<Clarity>,
+    pub sun_reach: Option<SunReach>,
+    pub reflections: Option<Reflections>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -1415,8 +1418,56 @@ pub struct Hooks {
     pub constant_alignments: &'static [usize],
 }
 
+/// Exact BLAKE3 hash of retail build 1.0.2.1.
+pub const RETAIL_BLAKE3: &str =
+    "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+
+/// Retail clarity sites: depth-of-field mode store, heat-haze predicate, and
+/// underwater glass pass-flag test (`larp_hle::clarity`).
+#[derive(Debug, Clone, Copy)]
+pub struct Clarity {
+    /// `mov [rsi+1B8h], eax` (`89 86 B8 01 00 00`) -> 6-byte NOP when DoF is off.
+    pub dof_mode_store_rva: usize,
+    pub dof_mode_store_old: [u8; 6],
+    pub dof_mode_store_new: [u8; 6],
+    /// Heat haze predicate (`extern "win64" fn(*const u8) -> u8`): `push rsi; sub rsp, 20h`.
+    pub heat_haze: Function,
+    /// Underwater glass pass/flag test (`0x0020_5046`, 8 bytes) followed by `je 0x0020_533E`.
+    pub glass_rva: usize,
+    pub glass_old: [u8; 8],
+    pub glass_new: [u8; 8],
+    pub glass_je_rva: usize,
+    pub glass_je_bytes: [u8; 6],
+    pub glass_je_target: usize,
+}
+
+/// Retail sun-shadow sharpness sites (`larp_hle::sunreach`): two `vmulss`
+/// instructions that load the shared sun-radius constant at `constant_rva`.
+#[derive(Debug, Clone, Copy)]
+pub struct SunReach {
+    pub sites: [(usize, [u8; 8]); 2],
+    pub constant_rva: usize,
+    pub constant_bits: u32,
+}
+
+/// Retail shared C2/C7 reflection reset sites (`larp_hle::reflections`):
+/// one `extern "system" fn(usize)` reset wrapper plus High/Ultra shift tables,
+/// reflection tier/upscale globals, and the four reflection tile-slot arrays.
+#[derive(Debug, Clone, Copy)]
+pub struct Reflections {
+    pub reset: Function,
+    pub high_shifts_rva: usize,
+    pub ultra_shifts_rva: usize,
+    pub tier_rva: usize,
+    pub upscale_rva: usize,
+    pub tile_buffers_first_rva: usize,
+    pub tile_buffers_second_rva: usize,
+    pub tile_views_first_rva: usize,
+    pub tile_views_second_rva: usize,
+}
+
 const HOOKS: &[Hooks] = &[Hooks {
-    blake3: "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93",
+    blake3: RETAIL_BLAKE3,
     fence_wait: Some(FenceWait {
         wait: Function {
             rva: 0x4FB_0AD0,
@@ -2163,6 +2214,45 @@ const HOOKS: &[Hooks] = &[Hooks {
         view_state: 0x507_3C20,
         view_mode_at: 0x98,
     }),
+    clarity: Some(Clarity {
+        dof_mode_store_rva: 0x0574_5131,
+        dof_mode_store_old: [0x89, 0x86, 0xB8, 0x01, 0x00, 0x00],
+        dof_mode_store_new: [0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00],
+        heat_haze: Function {
+            rva: 0x00AA_1290,
+            entry: &[0x56, 0x48, 0x83, 0xEC, 0x20],
+            rip_relative: &[],
+        },
+        glass_rva: 0x0020_5046,
+        glass_old: [0x89, 0xF0, 0x83, 0xC8, 0x20, 0x83, 0xF8, 0x2B],
+        glass_new: [0x8D, 0x46, 0xF5, 0x24, 0xDF, 0x40, 0x08, 0xF8],
+        glass_je_rva: 0x0020_504E,
+        glass_je_bytes: [0x0F, 0x84, 0xEA, 0x02, 0x00, 0x00],
+        glass_je_target: 0x0020_533E,
+    }),
+    sun_reach: Some(SunReach {
+        sites: [
+            (0x0097_FEB0, [0xC5, 0xFA, 0x59, 0x05, 0x68, 0xBF, 0x7D, 0x05]),
+            (0x0097_EB10, [0xC5, 0xFA, 0x59, 0x05, 0x08, 0xD3, 0x7D, 0x05]),
+        ],
+        constant_rva: 0x0615_BE20,
+        constant_bits: 0x3C0E_FA35,
+    }),
+    reflections: Some(Reflections {
+        reset: Function {
+            rva: 0x01EE_A9E0,
+            entry: &[0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55],
+            rip_relative: &[],
+        },
+        high_shifts_rva: 0x06B4_D980,
+        ultra_shifts_rva: 0x06B4_DA80,
+        tier_rva: 0x06B4_DEF4,
+        upscale_rva: 0x06B4_DF58,
+        tile_buffers_first_rva: 0x0876_E640,
+        tile_buffers_second_rva: 0x0876_E680,
+        tile_views_first_rva: 0x0876_E660,
+        tile_views_second_rva: 0x0876_E6A0,
+    }),
 }];
 
 /// The title's first-person view, which no control of its reaches
@@ -2273,6 +2363,100 @@ mod tests {
         assert!(phases.names.contains(&(78, "g-buffer, ray-tracing structures")));
         for pair in phases.names.windows(2) {
             assert!(pair[0].0 < pair[1].0, "phase IDs must stay strictly sorted and unique");
+        }
+    }
+
+    #[test]
+    fn retail_sites_are_disjoint() {
+        let h = hooks(RETAIL_BLAKE3).expect("retail build hooks");
+        let clarity = h.clarity.expect("clarity sites");
+        let sun = h.sun_reach.expect("sun_reach sites");
+        let refl = h.reflections.expect("reflection sites");
+
+        // Verify Underwater Glass `je` instruction follows immediately and targets 0x0020_533E.
+        assert_eq!(clarity.glass_je_rva, clarity.glass_rva + clarity.glass_old.len());
+        assert_eq!(&clarity.glass_je_bytes[..2], &[0x0F, 0x84]);
+        let je_disp = i32::from_le_bytes(clarity.glass_je_bytes[2..6].try_into().unwrap()) as isize;
+        assert_eq!(
+            (clarity.glass_je_rva + 6).checked_add_signed(je_disp),
+            Some(clarity.glass_je_target)
+        );
+
+        // Verify both SunReach VMULSS sites target the exact shared constant RVA.
+        for (rva, bytes) in sun.sites {
+            assert_eq!(&bytes[..4], &[0xC5, 0xFA, 0x59, 0x05]);
+            let disp = i32::from_le_bytes(bytes[4..8].try_into().unwrap()) as isize;
+            assert_eq!(
+                (rva + 8).checked_add_signed(disp),
+                Some(sun.constant_rva),
+                "VMULSS at {rva:#x} must target shared constant {:#x}",
+                sun.constant_rva
+            );
+        }
+
+        // Verify Reflection reset prologue meets detour invariants.
+        assert!((5..=19).contains(&refl.reset.entry.len()));
+        assert!(refl.reset.rip_relative.is_empty());
+        assert!((5..=19).contains(&clarity.heat_haze.entry.len()));
+        assert!(clarity.heat_haze.rip_relative.is_empty());
+
+        // Collect all Commit 1 sites plus existing retail patch sites (hair C9, C3 upscaler masks,
+        // and retail hook entries) and verify every interval [start, start + len) is strictly disjoint.
+        let mut spans: Vec<(&str, usize, usize)> = vec![
+            ("dof_mode_store", clarity.dof_mode_store_rva, clarity.dof_mode_store_old.len()),
+            ("heat_haze", clarity.heat_haze.rva, clarity.heat_haze.entry.len()),
+            ("glass_patch_and_je", clarity.glass_rva, clarity.glass_old.len() + clarity.glass_je_bytes.len()),
+            ("hair_c9", 0x003B_10A5, 35),
+            ("sun_site_0", sun.sites[0].0, 8),
+            ("sun_site_1", sun.sites[1].0, 8),
+            ("sun_constant", sun.constant_rva, 4),
+            ("refl_reset", refl.reset.rva, refl.reset.entry.len()),
+            ("refl_high_shifts", refl.high_shifts_rva, 12),
+            ("refl_ultra_shifts", refl.ultra_shifts_rva, 12),
+            ("refl_tier", refl.tier_rva, 4),
+            ("refl_upscale", refl.upscale_rva, 1),
+            ("refl_tile_buf_first", refl.tile_buffers_first_rva, 24),
+            ("refl_tile_buf_second", refl.tile_buffers_second_rva, 24),
+            ("refl_tile_view_first", refl.tile_views_first_rva, 24),
+            ("refl_tile_view_second", refl.tile_views_second_rva, 24),
+            ("c3_mask_0", 0x028F_094E, 7),
+            ("c3_mask_1", 0x028E_F77F, 7),
+            ("c3_mask_2", 0x028F_003C, 7),
+        ];
+
+        // Include existing retail detour/patch entries from `Hooks` to ensure zero collisions.
+        if let Some(f) = h.fence_wait {
+            spans.push(("fence_wait", f.wait.rva, f.wait.entry.len()));
+        }
+        if let Some(f) = h.post_frame_token {
+            spans.push(("post_frame_token", f.rva, f.entry.len()));
+        }
+        if let Some(f) = h.ingame_tick {
+            spans.push(("ingame_tick", f.rva, f.entry.len()));
+        }
+        if let Some(f) = h.first_person {
+            spans.push(("first_person", f.select.rva, f.select.entry.len()));
+        }
+        if let Some(f) = h.audio_mix_unlock {
+            spans.push(("audio_mix_unlock", f.rva, f.bytes.len()));
+            spans.push(("audio_mix_tail", f.tail, f.tail_bytes.len()));
+        }
+        if let Some(f) = h.spatial_audio_init {
+            spans.push(("spatial_audio_init", f.init.rva, f.init.entry.len()));
+        }
+        for &rva in h.constant_alignments {
+            spans.push(("constant_alignment", rva, 6));
+        }
+
+        spans.sort_by_key(|&(_, start, _)| start);
+        for w in spans.windows(2) {
+            let (name_a, start_a, len_a) = w[0];
+            let (name_b, start_b, _) = w[1];
+            let end_a = start_a.checked_add(len_a).expect("span end overflow");
+            assert!(
+                end_a <= start_b,
+                "retail site overlap: {name_a} [{start_a:#x}, {end_a:#x}) overlaps {name_b} at {start_b:#x}"
+            );
         }
     }
 }

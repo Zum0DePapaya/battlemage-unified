@@ -58,12 +58,36 @@ pub enum DetourError {
     Displacement(usize),
     #[error("the code at {0:#x} is not the code the hook was written for")]
     OtherCode(usize),
+    #[error("patch site at {0:#x} overlaps another site in the same transaction")]
+    Overlap(usize),
     #[error("no free page near {0:#x}")]
     NoRoom(usize),
     #[error("{0:#x} is out of reach of a 32-bit displacement")]
     Reach(usize),
     #[error("the code at {0:#x} cannot be made writable")]
     Protect(usize),
+    #[error("the code protection at {0:#x} could not be restored after patching")]
+    RestoreProtect(usize),
+    #[error("the instruction cache at {0:#x} could not be flushed after patching")]
+    Flush(usize),
+    #[error("rollback failed at {at:#x} after patch failure at {failed_at:#x}: {reason}")]
+    RollbackFailed {
+        failed_at: usize,
+        at: usize,
+        reason: String,
+    },
+}
+
+impl DetourError {
+    /// Returns `true` when memory or page protection may already have been
+    /// modified and the caller cannot assume the image remains cleanly in its
+    /// stock state. Callers must abort startup before title entry on `true`.
+    pub fn is_uncertain_write(&self) -> bool {
+        matches!(
+            self,
+            Self::RestoreProtect(_) | Self::Flush(_) | Self::RollbackFailed { .. }
+        )
+    }
 }
 
 /// Puts `hook` in place of the function at `target`, whose first bytes are
@@ -151,16 +175,27 @@ unsafe fn detour_in(
         }
         let mut page_old = 0u32;
         if VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READWRITE, &mut page_old) == 0 {
-            VirtualProtect(target as *const _, len, target_old, &mut target_old);
+            let mut restored = 0u32;
+            if VirtualProtect(target as *const _, len, target_old, &mut restored) == 0 {
+                return Err(DetourError::RestoreProtect(target));
+            }
             return Err(DetourError::Protect(page));
         }
         std::ptr::copy_nonoverlapping(code.as_ptr(), relay as *mut u8, code.len());
-        VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READ, &mut page_old);
-        FlushInstructionCache(GetCurrentProcess(), relay as *const _, code.len());
-
-        // Commit the relay slot and publish `original` only after both
-        // `VirtualProtect` calls succeed, and before patching `target`.
+        // Reserve the slot once written so a relay page slot is never reused or freed.
         pages[index].1 = used + SLOT;
+        if VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READ, &mut page_old) == 0 {
+            let mut restored = 0u32;
+            let _ = VirtualProtect(target as *const _, len, target_old, &mut restored);
+            return Err(DetourError::RestoreProtect(page));
+        }
+        if FlushInstructionCache(GetCurrentProcess(), relay as *const _, code.len()) == 0 {
+            let mut restored = 0u32;
+            let _ = VirtualProtect(target as *const _, len, target_old, &mut restored);
+            return Err(DetourError::Flush(relay));
+        }
+
+        // Publish `original` only after the relay is finalized, and before patching `target`.
         original.store(copy, Ordering::Release);
 
         let entry = std::slice::from_raw_parts_mut(target as *mut u8, len);
@@ -168,8 +203,12 @@ unsafe fn detour_in(
         entry[0] = 0xE9;
         entry[1..5].copy_from_slice(&jump.to_le_bytes());
         entry[5..].fill(0xCC);
-        VirtualProtect(target as *const _, len, target_old, &mut target_old);
-        FlushInstructionCache(GetCurrentProcess(), target as *const _, len);
+        if VirtualProtect(target as *const _, len, target_old, &mut target_old) == 0 {
+            return Err(DetourError::RestoreProtect(target));
+        }
+        if FlushInstructionCache(GetCurrentProcess(), target as *const _, len) == 0 {
+            return Err(DetourError::Flush(target));
+        }
     }
     tracing::trace!(
         target = format_args!("{target:#x}"),
@@ -211,10 +250,14 @@ fn reach(target: usize, hook: usize) -> Result<i32, DetourError> {
             return Err(DetourError::Protect(page));
         }
         std::ptr::copy_nonoverlapping(code.as_ptr(), relay as *mut u8, code.len());
-        VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READ, &mut old);
-        FlushInstructionCache(GetCurrentProcess(), relay as *const _, code.len());
+        pages[index].1 = used + SLOT;
+        if VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READ, &mut old) == 0 {
+            return Err(DetourError::RestoreProtect(page));
+        }
+        if FlushInstructionCache(GetCurrentProcess(), relay as *const _, code.len()) == 0 {
+            return Err(DetourError::Flush(relay));
+        }
     }
-    pages[index].1 = used + SLOT;
     Ok(jump)
 }
 
@@ -260,8 +303,12 @@ pub unsafe fn replace(target: usize, entry: &[u8], hook: usize) -> Result<(), De
         bytes[0] = 0xE9;
         bytes[1..5].copy_from_slice(&jump.to_le_bytes());
         bytes[5..].fill(0xCC);
-        VirtualProtect(target as *const _, len, old, &mut old);
-        FlushInstructionCache(GetCurrentProcess(), target as *const _, len);
+        if VirtualProtect(target as *const _, len, old, &mut old) == 0 {
+            return Err(DetourError::RestoreProtect(target));
+        }
+        if FlushInstructionCache(GetCurrentProcess(), target as *const _, len) == 0 {
+            return Err(DetourError::Flush(target));
+        }
     }
     tracing::trace!(
         target = format_args!("{target:#x}"),
@@ -305,30 +352,172 @@ pub fn near_data(target: usize, len: usize) -> Result<usize, DetourError> {
 }
 
 /// Writes `new` over the bytes `old` of title code at `target` (whole
-/// instructions of the same length). On an error the code is as it was.
+/// instructions of the same length). On a pre-write error
+/// (`!err.is_uncertain_write()`) the code is as it was; on a post-write error
+/// (`RestoreProtect` / `Flush`) the image is in an uncertain state and callers
+/// must abort before title entry.
 ///
 /// # Safety
 /// `target` is mapped code whose bytes `old` are whole instructions, and
 /// `new` is code that may stand there; no thread is executing those bytes
 /// (patches go in before the title runs).
 pub unsafe fn patch(target: usize, old: &[u8], new: &[u8]) -> Result<(), DetourError> {
+    // SAFETY: forwarded from `patch`'s safety contract.
+    unsafe {
+        patch_with(
+            target,
+            old,
+            new,
+            |addr, len| std::slice::from_raw_parts(addr as *const u8, len),
+            |addr, len| {
+                let mut before = 0u32;
+                if VirtualProtect(addr as *const _, len, PAGE_EXECUTE_READWRITE, &mut before) == 0 {
+                    Err(DetourError::Protect(addr))
+                } else {
+                    Ok(before)
+                }
+            },
+            |addr, bytes| std::ptr::copy_nonoverlapping(bytes.as_ptr(), addr as *mut u8, bytes.len()),
+            |addr, len, prot| {
+                let mut ignored = 0u32;
+                if VirtualProtect(addr as *const _, len, prot, &mut ignored) == 0 {
+                    Err(DetourError::RestoreProtect(addr))
+                } else {
+                    Ok(())
+                }
+            },
+            |addr, len| {
+                if FlushInstructionCache(GetCurrentProcess(), addr as *const _, len) == 0 {
+                    Err(DetourError::Flush(addr))
+                } else {
+                    Ok(())
+                }
+            },
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn patch_with<'a>(
+    target: usize,
+    old: &[u8],
+    new: &[u8],
+    mut read_bytes: impl FnMut(usize, usize) -> &'a [u8],
+    mut make_writable: impl FnMut(usize, usize) -> Result<u32, DetourError>,
+    mut write_bytes: impl FnMut(usize, &[u8]),
+    mut restore_protect: impl FnMut(usize, usize, u32) -> Result<(), DetourError>,
+    mut flush_icache: impl FnMut(usize, usize) -> Result<(), DetourError>,
+) -> Result<(), DetourError> {
     let len = old.len();
     if len == 0 || new.len() != len {
         return Err(DetourError::Length(new.len()));
     }
-    // SAFETY: mapped code, by contract; made writable for the write and
-    // given its protection back.
+    if target.checked_add(len).is_none() {
+        return Err(DetourError::Reach(target));
+    }
+    if read_bytes(target, len) != old {
+        return Err(DetourError::OtherCode(target));
+    }
+    let before = make_writable(target, len)?;
+    write_bytes(target, new);
+    restore_protect(target, len, before)?;
+    flush_icache(target, len)?;
+    Ok(())
+}
+
+/// Applies a group of same-length patches as a checked transaction:
+/// 1. Validates `N > 0`, checked address arithmetic, pairwise disjoint spans,
+///    and exact `old` bytes at every site before performing any write.
+/// 2. Patches each site with checked protection restore and icache flush,
+///    verifying readback == `new` after each write.
+/// 3. If a later site fails before writing (`!err.is_uncertain_write()`), rolls
+///    back already-patched sites in reverse order (`expected new -> old`) and
+///    verifies readback == `old` for every site. A clean rollback returns the
+///    original pre-write error; any rollback failure, readback mismatch, or
+///    uncertain post-write error returns an error with `is_uncertain_write()`.
+///
+/// # Safety
+/// Every site in `sites` lies in mapped code whose bytes `old` are whole
+/// instructions and `new` may stand there; no thread is executing those bytes.
+pub unsafe fn patch_group<const N: usize>(
+    sites: &[(usize, [u8; N], [u8; N])],
+) -> Result<(), DetourError> {
+    // SAFETY: forwarded from `patch_group`'s safety contract.
     unsafe {
-        if std::slice::from_raw_parts(target as *const u8, len) != old {
+        patch_group_with(
+            sites,
+            |addr| {
+                let mut buf = [0u8; N];
+                buf.copy_from_slice(std::slice::from_raw_parts(addr as *const u8, N));
+                buf
+            },
+            |addr, old, new| patch(addr, old, new),
+        )
+    }
+}
+
+fn patch_group_with<const N: usize>(
+    sites: &[(usize, [u8; N], [u8; N])],
+    mut read_site: impl FnMut(usize) -> [u8; N],
+    mut apply_one: impl FnMut(usize, &[u8; N], &[u8; N]) -> Result<(), DetourError>,
+) -> Result<(), DetourError> {
+    if N == 0 {
+        return Err(DetourError::Length(0));
+    }
+    for &(target, _, _) in sites {
+        if target.checked_add(N).is_none() {
+            return Err(DetourError::Reach(target));
+        }
+    }
+    for i in 0..sites.len() {
+        let a_start = sites[i].0;
+        let a_end = a_start + N;
+        for &(b_start, _, _) in &sites[i + 1..] {
+            let b_end = b_start + N;
+            if a_start < b_end && b_start < a_end {
+                return Err(DetourError::Overlap(b_start));
+            }
+        }
+    }
+    for &(target, ref old, _) in sites {
+        if read_site(target) != *old {
             return Err(DetourError::OtherCode(target));
         }
-        let mut before = 0u32;
-        if VirtualProtect(target as *const _, len, PAGE_EXECUTE_READWRITE, &mut before) == 0 {
-            return Err(DetourError::Protect(target));
+    }
+    for (idx, &(target, ref old, ref new)) in sites.iter().enumerate() {
+        let write_result = apply_one(target, old, new).and_then(|()| {
+            if read_site(target) != *new {
+                Err(DetourError::RollbackFailed {
+                    failed_at: target,
+                    at: target,
+                    reason: "readback mismatch after patch write".to_owned(),
+                })
+            } else {
+                Ok(())
+            }
+        });
+        if let Err(err) = write_result {
+            if err.is_uncertain_write() {
+                return Err(err);
+            }
+            for &(prev_target, ref prev_old, ref prev_new) in sites[..idx].iter().rev() {
+                if let Err(rb_err) = apply_one(prev_target, prev_new, prev_old) {
+                    return Err(DetourError::RollbackFailed {
+                        failed_at: target,
+                        at: prev_target,
+                        reason: rb_err.to_string(),
+                    });
+                }
+                if read_site(prev_target) != *prev_old {
+                    return Err(DetourError::RollbackFailed {
+                        failed_at: target,
+                        at: prev_target,
+                        reason: "readback mismatch after rollback".to_owned(),
+                    });
+                }
+            }
+            return Err(err);
         }
-        std::ptr::copy_nonoverlapping(new.as_ptr(), target as *mut u8, len);
-        VirtualProtect(target as *const _, len, before, &mut before);
-        FlushInstructionCache(GetCurrentProcess(), target as *const _, len);
     }
     Ok(())
 }
@@ -370,10 +559,14 @@ pub unsafe fn call_stub(target: usize, old: &[u8], stub: &[u8]) -> Result<(), De
                 return Err(DetourError::Protect(page));
             }
             std::ptr::copy_nonoverlapping(stub.as_ptr(), (page + used) as *mut u8, stub.len());
-            VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READ, &mut was);
-            FlushInstructionCache(GetCurrentProcess(), (page + used) as *const _, stub.len());
+            pages[index].1 = used + SLOT;
+            if VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READ, &mut was) == 0 {
+                return Err(DetourError::RestoreProtect(page));
+            }
+            if FlushInstructionCache(GetCurrentProcess(), (page + used) as *const _, stub.len()) == 0 {
+                return Err(DetourError::Flush(page + used));
+            }
         }
-        pages[index].1 = used + SLOT;
         page + used
     };
     let to = i32::try_from(at as i64 - (target + 5) as i64).map_err(|_| DetourError::Reach(at))?;
@@ -509,6 +702,211 @@ mod tests {
             assert_eq!(func(5), 147);
 
             assert_ne!(VirtualFree(mem, 0, MEM_RELEASE), 0);
+        }
+    }
+
+    #[test]
+    fn patch_group_rolls_back_or_aborts() {
+        // 1. Pre-write overflow and overlap refusals leave image untouched and are not uncertain.
+        let buf = [0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+        let base = buf.as_ptr() as usize;
+        let overflow_err = patch_group_with(
+            &[(usize::MAX - 2, [0x11; 4], [0x90; 4])],
+            |_| [0x11; 4],
+            |_, _, _| Ok(()),
+        )
+        .expect_err("address overflow must refuse");
+        assert!(matches!(overflow_err, DetourError::Reach(_)));
+        assert!(!overflow_err.is_uncertain_write());
+
+        let overlap_err = patch_group_with(
+            &[
+                (base, [0x11, 0x22, 0x33, 0x44], [0x90; 4]),
+                (base + 2, [0x33, 0x44, 0x55, 0x66], [0x90; 4]),
+            ],
+            |addr| {
+                let off = addr - base;
+                buf[off..off + 4].try_into().unwrap()
+            },
+            |_, _, _| panic!("overlapping group must not call apply_one"),
+        )
+        .expect_err("overlapping sites must refuse before writing");
+        assert!(matches!(overlap_err, DetourError::Overlap(_)));
+        assert!(!overlap_err.is_uncertain_write());
+
+        // 2. One-byte corruption at second site refuses before touching first site.
+        let mut writes = 0usize;
+        let bad_second = patch_group_with(
+            &[
+                (base, [0x11, 0x22, 0x33, 0x44], [0xAA; 4]),
+                (base + 4, [0x55, 0x66, 0x77, 0xFF], [0xBB; 4]),
+            ],
+            |addr| {
+                let off = addr - base;
+                buf[off..off + 4].try_into().unwrap()
+            },
+            |_, _, _| {
+                writes += 1;
+                Ok(())
+            },
+        )
+        .expect_err("corrupt byte at second site must refuse");
+        assert!(matches!(bad_second, DetourError::OtherCode(a) if a == base + 4));
+        assert!(!bad_second.is_uncertain_write());
+        assert_eq!(writes, 0);
+
+        // 3. Second site pre-write protect failure rolls back first site (expected new -> old) with readback.
+        let mem = std::cell::RefCell::new(buf);
+        let mut order: Vec<(usize, [u8; 4], [u8; 4])> = Vec::new();
+        let rolled = patch_group_with(
+            &[
+                (0, [0x11, 0x22, 0x33, 0x44], [0xAA, 0xBB, 0xCC, 0xDD]),
+                (4, [0x55, 0x66, 0x77, 0x88], [0xEE, 0xFF, 0x01, 0x02]),
+            ],
+            |off| mem.borrow()[off..off + 4].try_into().unwrap(),
+            |off, old, new| {
+                order.push((off, *old, *new));
+                if off == 4 {
+                    return Err(DetourError::Protect(off));
+                }
+                let mut m = mem.borrow_mut();
+                assert_eq!(&m[off..off + 4], old);
+                m[off..off + 4].copy_from_slice(new);
+                Ok(())
+            },
+        )
+        .expect_err("second site Protect must fail");
+        assert!(matches!(rolled, DetourError::Protect(4)));
+        assert!(!rolled.is_uncertain_write());
+        assert_eq!(*mem.borrow(), buf, "first site must be restored cleanly");
+        assert_eq!(order.len(), 3, "write 0, fail 4, undo 0");
+        assert_eq!(order[2], (0, [0xAA, 0xBB, 0xCC, 0xDD], [0x11, 0x22, 0x33, 0x44]));
+
+        // 4. Second site post-write restore-protect or flush failure is fatal/uncertain.
+        for post_err in [DetourError::RestoreProtect(4), DetourError::Flush(4)] {
+            let mem = std::cell::RefCell::new(buf);
+            let is_restore = matches!(post_err, DetourError::RestoreProtect(_));
+            let err = patch_group_with(
+                &[
+                    (0, [0x11, 0x22, 0x33, 0x44], [0xAA; 4]),
+                    (4, [0x55, 0x66, 0x77, 0x88], [0xBB; 4]),
+                ],
+                |off| mem.borrow()[off..off + 4].try_into().unwrap(),
+                |off, old, new| {
+                    let mut m = mem.borrow_mut();
+                    assert_eq!(&m[off..off + 4], old);
+                    m[off..off + 4].copy_from_slice(new);
+                    if off == 4 {
+                        Err(if is_restore {
+                            DetourError::RestoreProtect(4)
+                        } else {
+                            DetourError::Flush(4)
+                        })
+                    } else {
+                        Ok(())
+                    }
+                },
+            )
+            .expect_err("post-write failure must surface");
+            assert!(err.is_uncertain_write());
+        }
+
+        // 5. Undo failure (protect/flush/readback failure during rollback) returns RollbackFailed (uncertain).
+        let mem = std::cell::RefCell::new(buf);
+        let undo_err = patch_group_with(
+            &[
+                (0, [0x11, 0x22, 0x33, 0x44], [0xAA; 4]),
+                (4, [0x55, 0x66, 0x77, 0x88], [0xBB; 4]),
+            ],
+            |off| mem.borrow()[off..off + 4].try_into().unwrap(),
+            |off, old, new| {
+                if off == 4 {
+                    return Err(DetourError::Protect(4));
+                }
+                if old == &[0xAA; 4] {
+                    return Err(DetourError::Flush(0));
+                }
+                let mut m = mem.borrow_mut();
+                m[off..off + 4].copy_from_slice(new);
+                Ok(())
+            },
+        )
+        .expect_err("failed undo must abort");
+        assert!(matches!(undo_err, DetourError::RollbackFailed { failed_at: 4, at: 0, .. }));
+        assert!(undo_err.is_uncertain_write());
+
+        // 6. Rollback readback mismatch also returns RollbackFailed (uncertain).
+        let mem = std::cell::RefCell::new(buf);
+        let rb_readback_err = patch_group_with(
+            &[
+                (0, [0x11, 0x22, 0x33, 0x44], [0xAA; 4]),
+                (4, [0x55, 0x66, 0x77, 0x88], [0xBB; 4]),
+            ],
+            |off| mem.borrow()[off..off + 4].try_into().unwrap(),
+            |off, old, new| {
+                if off == 4 {
+                    return Err(DetourError::Protect(4));
+                }
+                let mut m = mem.borrow_mut();
+                if old == &[0xAA; 4] {
+                    // Simulate silent failed write during rollback.
+                    return Ok(());
+                }
+                m[off..off + 4].copy_from_slice(new);
+                Ok(())
+            },
+        )
+        .expect_err("unverified rollback readback must abort");
+        assert!(matches!(rb_readback_err, DetourError::RollbackFailed { failed_at: 4, at: 0, .. }));
+        assert!(rb_readback_err.is_uncertain_write());
+
+        // 7. Single-site patch_with distinguishes pre-write Protect vs post-write RestoreProtect/Flush.
+        let mut cell = [0x10u8, 0x20, 0x30, 0x40];
+        let ptr = cell.as_mut_ptr() as usize;
+        // SAFETY: local array in this stack frame.
+        unsafe {
+            let e_pre = patch_with(
+                ptr,
+                &[0x10, 0x20, 0x30, 0x40],
+                &[0x90; 4],
+                |a, l| std::slice::from_raw_parts(a as *const u8, l),
+                |a, _| Err(DetourError::Protect(a)),
+                |_, _| panic!("must not write on pre-write protect error"),
+                |_, _, _| Ok(()),
+                |_, _| Ok(()),
+            )
+            .unwrap_err();
+            assert!(!e_pre.is_uncertain_write());
+            assert_eq!(cell, [0x10, 0x20, 0x30, 0x40]);
+
+            let e_restore = patch_with(
+                ptr,
+                &[0x10, 0x20, 0x30, 0x40],
+                &[0x90; 4],
+                |a, l| std::slice::from_raw_parts(a as *const u8, l),
+                |_, _| Ok(PAGE_EXECUTE_READ),
+                |a, b| std::ptr::copy_nonoverlapping(b.as_ptr(), a as *mut u8, b.len()),
+                |a, _, _| Err(DetourError::RestoreProtect(a)),
+                |_, _| Ok(()),
+            )
+            .unwrap_err();
+            assert!(matches!(e_restore, DetourError::RestoreProtect(a) if a == ptr));
+            assert!(e_restore.is_uncertain_write());
+
+            std::ptr::copy_nonoverlapping([0x10u8, 0x20, 0x30, 0x40].as_ptr(), ptr as *mut u8, 4);
+            let e_flush = patch_with(
+                ptr,
+                &[0x10, 0x20, 0x30, 0x40],
+                &[0x90; 4],
+                |a, l| std::slice::from_raw_parts(a as *const u8, l),
+                |_, _| Ok(PAGE_EXECUTE_READ),
+                |a, b| std::ptr::copy_nonoverlapping(b.as_ptr(), a as *mut u8, b.len()),
+                |_, _, _| Ok(()),
+                |a, _| Err(DetourError::Flush(a)),
+            )
+            .unwrap_err();
+            assert!(matches!(e_flush, DetourError::Flush(a) if a == ptr));
+            assert!(e_flush.is_uncertain_write());
         }
     }
 }

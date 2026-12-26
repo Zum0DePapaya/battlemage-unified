@@ -319,10 +319,38 @@ pub fn run(
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::fov::install(&hash, image.base()) };
     crate::hooks::rain_height_range(&hash, image.base());
+    let image_size = image.info().size_of_image as usize;
     // The stuck weather (the `weather_fix` option, build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
-    unsafe { larp_hle::weather::install(&hash, image.base(), image.info().size_of_image as usize) };
-    crate::hair::install(image.base(), image.info().size_of_image as usize);
+    unsafe { larp_hle::weather::install(&hash, image.base(), image_size) };
+    if hash.eq_ignore_ascii_case(larp_game::hooks::RETAIL_BLAKE3) {
+        crate::hair::install(image.base(), image_size);
+    }
+    let frame_hook_available = crate::hooks::frame_token_hooked();
+    // Retail clarity hooks (DoF off, live heat haze, underwater glass), before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe {
+        larp_hle::clarity::install(&hash, image.base(), image_size, frame_hook_available)
+            .map_err(anyhow::Error::msg)?;
+    }
+    // CNF sun shadow sharpness (two VMULSS sites -> process-lifetime cell), before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe {
+        larp_hle::sunreach::install(&hash, image.base(), image_size)
+            .map_err(anyhow::Error::msg)?;
+    }
+    // Shared C2/C7 full reflections (opt-in, Series X only), before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe {
+        larp_hle::reflections::install(
+            &hash,
+            image.base(),
+            image_size,
+            matches!(console, Console::SeriesX),
+            frame_hook_available,
+        )
+        .map_err(anyhow::Error::msg)?;
+    }
     // The mouse on the world map (build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::mapmouse::install(image.base()) };

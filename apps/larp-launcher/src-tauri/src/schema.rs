@@ -385,8 +385,29 @@ mod tests {
     #[test]
     fn schema_matches_upstream_counts_and_defaults() {
         let bundle = build_schema_bundle().expect("schema bundle builds cleanly");
-        assert_eq!(bundle.settings.len(), 116);
+        assert_eq!(bundle.settings.len(), 120);
         assert_eq!(bundle.starts.len(), 30);
+
+        for (key, default_val, is_start) in [
+            ("depth_of_field", "on", true),
+            ("heat_haze", "on", false),
+            ("full_reflections", "off", true),
+            ("sun_shadow_sharpness", "100%", false),
+        ] {
+            let s = bundle
+                .settings
+                .iter()
+                .find(|s| s.key == key)
+                .unwrap_or_else(|| panic!("missing clarity setting {key}"));
+            assert_eq!(s.default_value.as_deref(), Some(default_val), "{key} default");
+            assert_eq!(s.env, None, "{key} must have no env var");
+            assert!(!s.in_block, "{key} must be layer-owned");
+            if is_start {
+                assert!(matches!(s.when, SettingWhenDto::Start(_)), "{key} must be Start");
+            } else {
+                assert_eq!(s.when, SettingWhenDto::Now, "{key} must be Now");
+            }
+        }
 
         let scale = bundle
             .starts
@@ -457,6 +478,14 @@ mod tests {
         assert_eq!(validate_setting_value("resolution", "4K").unwrap(), "3840x2160");
         assert_eq!(validate_setting_value("hdr_paper_white", "150").unwrap(), "150");
         assert_eq!(validate_setting_value("texture_detail", "1 level down").unwrap(), "1 level down");
+        assert_eq!(validate_setting_value("depth_of_field", "off").unwrap(), "off");
+        assert_eq!(validate_setting_value("heat_haze", "on").unwrap(), "on");
+        assert_eq!(validate_setting_value("full_reflections", "off").unwrap(), "off");
+        assert_eq!(validate_setting_value("sun_shadow_sharpness", "150%").unwrap(), "150%");
+        assert_eq!(validate_setting_value("sun_shadow_sharpness", "150").unwrap(), "150%");
+        assert_eq!(validate_setting_value("sun_shadow_sharpness", "default").unwrap(), "default");
+        assert!(validate_setting_value("sun_shadow_sharpness", "1.5").is_err());
+        assert!(validate_setting_value("sun_shadow_sharpness", "50").is_err());
 
         // Display-only labels from layer_default() (old and updated) MUST be rejected (M1)
         assert!(validate_setting_value("exposure", "0.0 EV").is_err());
@@ -519,7 +548,7 @@ mod tests {
         let fresh = build_schema_bundle().expect("fresh schema build succeeds");
         assert_eq!(first, &fresh);
         assert_eq!(first.locales.len(), 11);
-        assert_eq!(first.settings.len(), 116);
+        assert_eq!(first.settings.len(), 120);
         assert_eq!(first.starts.len(), 30);
 
         let first_json = serde_json::to_string(first).expect("serialize first cached bundle");

@@ -4580,7 +4580,10 @@ mod tests {
         let display = LAYOUT.iter().find(|(tab, _)| *tab == "look.tab.display").expect("display tab");
         let section = |title: &str| display.1.iter().find(|(t, _)| *t == title).map(|(_, keys)| *keys);
         assert_eq!(section("look.section.hdr"), Some(&["hdr", "hdr_paper_white", "hdr_peak_nits"][..]));
-        assert_eq!(section("look.section.effects"), Some(&["vignette", "film_grain", "lens_flares"][..]));
+        assert_eq!(
+            section("look.section.effects"),
+            Some(&["vignette", "film_grain", "lens_flares", "depth_of_field", "heat_haze"][..])
+        );
         for key in [
             "hdr",
             "hdr_paper_white",
@@ -4588,6 +4591,10 @@ mod tests {
             "vignette",
             "film_grain",
             "lens_flares",
+            "depth_of_field",
+            "heat_haze",
+            "full_reflections",
+            "sun_shadow_sharpness",
             "motion_blur",
         ] {
             assert!(larp_game::settings::SETTINGS.iter().any(|s| s.key == key), "{key} is no option");

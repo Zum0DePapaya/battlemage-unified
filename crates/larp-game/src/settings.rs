@@ -76,6 +76,18 @@ pub enum Target {
     /// The title's lens flares (`larp_hle::screenfx`): 0 left out, 1 as
     /// the title draws them.
     LensFlares,
+    /// Depth of field (`larp_hle::clarity`): 0 off (mode store NOPed at start),
+    /// 1 on (stock).
+    DepthOfField,
+    /// Heat haze (`larp_hle::clarity`): 0 off, 1 on (stock), latched live at
+    /// frame boundary.
+    HeatHaze,
+    /// Full-resolution High reflections (`larp_hle::reflections`): 0 off
+    /// (stock), 1 on (Series X only, applied at start).
+    FullReflections,
+    /// Sun shadow sharpness percentage (`larp_hle::sunreach`): 100..=2000,
+    /// default 100 (stock bits), live.
+    SunShadowSharpness,
     /// The gameplay camera's horizontal field of view at 16:9 in one view,
     /// degrees (`larp_hle::fov`).
     Fov(FovView),
@@ -116,7 +128,9 @@ impl Target {
             Target::NvapiCvv => Some("off"),
             Target::Language => Some("auto"),
             Target::FirstPerson => Some("off"),
-            Target::Vignette | Target::FilmGrain | Target::LensFlares => Some("on"),
+            Target::Vignette | Target::FilmGrain | Target::LensFlares | Target::DepthOfField | Target::HeatHaze => Some("on"),
+            Target::FullReflections => Some("off"),
+            Target::SunShadowSharpness => Some("100%"),
             Target::Fov(_) => Some("game default"),
             Target::WeatherFix => Some("off"),
             Target::UnlockBrokenSettings => Some("false"),
@@ -149,6 +163,10 @@ impl Target {
             | Target::Vignette
             | Target::FilmGrain
             | Target::LensFlares
+            | Target::DepthOfField
+            | Target::HeatHaze
+            | Target::FullReflections
+            | Target::SunShadowSharpness
             | Target::Fov(_)
             | Target::Language => false,
         }
@@ -644,6 +662,56 @@ pub const SETTINGS: &[Setting] = &[
         env: None,
     },
     Setting {
+        key: "depth_of_field",
+        page: Page::Picture,
+        label: "Depth of field",
+        about: "Camera depth-of-field blur. Off skips the title's depth-of-field mode store at start. Game build 1.0.2.1 only.",
+        target: Target::DepthOfField,
+        choices: SWITCH,
+        when: When::Start("the hook is placed once, before the title starts"),
+        env: None,
+    },
+    Setting {
+        key: "heat_haze",
+        page: Page::Picture,
+        label: "Heat haze",
+        about: "Atmospheric heat-haze distortion. Off disables it at the next frame boundary. Game build 1.0.2.1 only.",
+        target: Target::HeatHaze,
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "full_reflections",
+        page: Page::Picture,
+        label: "Full-res reflections (High)",
+        about: "Experimental: runs High reflections at full resolution (Series X only, ~4x reflection texels). Off keeps stock half-resolution High reflections. Game build 1.0.2.1 only.",
+        target: Target::FullReflections,
+        choices: SWITCH,
+        when: When::Start("the hook is placed once, before the title starts"),
+        env: None,
+    },
+    Setting {
+        key: "sun_shadow_sharpness",
+        page: Page::Picture,
+        label: "Sun shadow sharpness",
+        about: "Sharpens directional sun shadow edges by scaling the sun angular radius (100% is stock). Works immediately. Game build 1.0.2.1 only.",
+        target: Target::SunShadowSharpness,
+        choices: &[
+            c("100%", 100.0),
+            c("150%", 150.0),
+            c("200%", 200.0),
+            c("300%", 300.0),
+            c("400%", 400.0),
+            c("500%", 500.0),
+            c("700%", 700.0),
+            c("1000%", 1000.0),
+            c("2000%", 2000.0),
+        ],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
         key: "unlock_broken_settings",
         page: Page::Picture,
         label: "Unlock broken settings",
@@ -1080,7 +1148,7 @@ pub const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.output", &["*console", "+display_mode", "resolution", "frame_rate", "sync_interval"]),
             ("look.section.image", &["gamma", "exposure"]),
             ("look.section.hdr", &["hdr", "hdr_paper_white", "hdr_peak_nits"]),
-            ("look.section.effects", &["vignette", "film_grain", "lens_flares"]),
+            ("look.section.effects", &["vignette", "film_grain", "lens_flares", "depth_of_field", "heat_haze"]),
             ("look.section.fov", &["fov_third_on_foot", "fov_third_vehicle", "fov_first_on_foot", "fov_first_vehicle"]),
             ("look.section.language", &["language"]),
             ("look.section.weather", &["weather_fix"]),
@@ -1126,7 +1194,7 @@ pub const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         "look.tab.upscaling",
         &[
             ("look.section.upscaler", &["upscaler", "scaling_mode", "upscaler_mode", "upscaler_sharpening"]),
-            ("look.section.detail", &["taa", "texture_detail", "+graphics_preset"]),
+            ("look.section.detail", &["taa", "texture_detail", "full_reflections", "sun_shadow_sharpness", "+graphics_preset"]),
         ],
     ),
     (

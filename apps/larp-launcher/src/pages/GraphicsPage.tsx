@@ -87,6 +87,7 @@ const LIGHTING_KEYS = new Set([
   "global_illumination_quality",
   "lighting_quality",
   "reflection_quality",
+  "full_reflections",
   "mirror_quality",
   "rt_directional_shadows",
   "rt_local_shadows",
@@ -97,6 +98,7 @@ const LIGHTING_KEYS = new Set([
 
 const SHADOW_KEYS = new Set([
   "directional_shadow_quality",
+  "sun_shadow_sharpness",
   "local_shadow_quality",
   "shadow_soft_shadows",
   "shadow_grass_shadows",
@@ -133,6 +135,8 @@ const WATER_KEYS = new Set([
   "vignette",
   "film_grain",
   "lens_flares",
+  "depth_of_field",
+  "heat_haze",
   "motion_blur",
   "motion_blur_limit",
   "motion_blur_scale",

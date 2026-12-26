@@ -579,7 +579,11 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         | Target::Vignette
         | Target::FilmGrain
         | Target::LensFlares
+        | Target::DepthOfField
+        | Target::HeatHaze
+        | Target::FullReflections
         | Target::WeatherFix => switch_value(&text),
+        Target::SunShadowSharpness => None,
         Target::UnlockBrokenSettings => None,
         // Nits, any number of the variable's range (`larp_gpu::hdr`).
         Target::HdrPaperWhite => nits_value(&text, 80.0, 500.0),
@@ -657,8 +661,11 @@ fn env_values(s: &Setting) -> String {
         | Target::Vignette
         | Target::FilmGrain
         | Target::LensFlares
+        | Target::DepthOfField
+        | Target::HeatHaze
+        | Target::FullReflections
         | Target::WeatherFix => "on, off, 1, 0, true, false, yes, no".to_owned(),
-        Target::UnlockBrokenSettings => names(),
+        Target::SunShadowSharpness | Target::UnlockBrokenSettings => names(),
         Target::HdrPaperWhite => format!("{}, or a number of nits from 80 to 500", names()),
         Target::HdrPeakNits => format!("{}, or a number of nits from 200 to 10000", names()),
         Target::Language => format!("auto, system, {}", names()),
@@ -695,6 +702,10 @@ fn ours(target: Target, value: Option<f64>) {
         Target::Vignette => crate::screenfx::set(crate::screenfx::Effect::Vignette, value == Some(0.0)),
         Target::FilmGrain => crate::screenfx::set(crate::screenfx::Effect::FilmGrain, value == Some(0.0)),
         Target::LensFlares => crate::screenfx::set(crate::screenfx::Effect::LensFlares, value == Some(0.0)),
+        Target::DepthOfField => crate::clarity::set_depth_of_field(value.is_none_or(|v| v >= 0.5)),
+        Target::HeatHaze => crate::clarity::set_heat_haze(value.is_none_or(|v| v >= 0.5)),
+        Target::FullReflections => crate::reflections::set(value.is_some_and(|v| v >= 0.5)),
+        Target::SunShadowSharpness => crate::sunreach::set(value),
         Target::Fov(view) => crate::fov::set(view, value.map(|v| v as f32)),
         Target::WeatherFix => crate::weather::set(value.map(|v| v >= 0.5)),
         Target::UnlockBrokenSettings => {}
@@ -760,6 +771,10 @@ fn ours_status(target: Target) -> String {
         Target::HdrPaperWhite | Target::HdrPeakNits => larp_gpu::hdr::sub_status(),
         Target::FirstPerson => crate::firstperson::status(),
         Target::Vignette | Target::FilmGrain | Target::LensFlares => crate::screenfx::status(),
+        Target::DepthOfField => crate::clarity::depth_of_field_status(),
+        Target::HeatHaze => crate::clarity::heat_haze_status(),
+        Target::FullReflections => crate::reflections::status(),
+        Target::SunShadowSharpness => crate::sunreach::status(),
         Target::Fov(_) => crate::fov::status(),
         Target::Language | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
     }
@@ -1351,6 +1366,10 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Vignette
             | Target::FilmGrain
             | Target::LensFlares
+            | Target::DepthOfField
+            | Target::HeatHaze
+            | Target::FullReflections
+            | Target::SunShadowSharpness
             | Target::HdrOutput
             | Target::HdrPaperWhite
             | Target::HdrPeakNits
@@ -1407,6 +1426,10 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Vignette
             | Target::FilmGrain
             | Target::LensFlares
+            | Target::DepthOfField
+            | Target::HeatHaze
+            | Target::FullReflections
+            | Target::SunShadowSharpness
             | Target::HdrOutput
             | Target::HdrPaperWhite
             | Target::HdrPeakNits
@@ -2551,5 +2574,190 @@ mod tests {
         assert!(super::resting(Some(t), t));
         assert!(super::resting(Some(t), t + super::RESET_REST / 2));
         assert!(!super::resting(Some(t), t + super::RESET_REST));
+    }
+
+    #[test]
+    fn clarity_defaults_and_restart_roundtrip() {
+        use larp_game::settings::{LAYOUT, Page, SETTINGS, Target, When};
+
+        let find = |key: &str| SETTINGS.iter().find(|s| s.key == key).expect("clarity setting");
+
+        // 1. Metadata, defaults, Page::Picture, in_block == false, env == None, and single LAYOUT placement.
+        let expected = [
+            ("depth_of_field", Target::DepthOfField, "on", false),
+            ("heat_haze", Target::HeatHaze, "on", true),
+            ("full_reflections", Target::FullReflections, "off", false),
+            ("sun_shadow_sharpness", Target::SunShadowSharpness, "100%", true),
+        ];
+        for (key, target, def_text, is_now) in expected {
+            let s = find(key);
+            assert_eq!(s.page, Page::Picture);
+            assert_eq!(s.target, target);
+            assert!(!s.target.in_block());
+            assert_eq!(s.env, None);
+            assert_eq!(s.target.layer_default(), Some(def_text));
+            if is_now {
+                assert_eq!(s.when, When::Now);
+            } else {
+                assert_eq!(
+                    s.when,
+                    When::Start("the hook is placed once, before the title starts")
+                );
+            }
+
+            let occurrences: usize = LAYOUT
+                .iter()
+                .flat_map(|(_, sections)| sections.iter())
+                .flat_map(|(_, keys)| keys.iter())
+                .filter(|&&k| k == key)
+                .count();
+            assert_eq!(occurrences, 1, "{key} must appear in LAYOUT exactly once");
+        }
+
+        // 2. Parse default/on/off/invalid and percent text vs bare factor.
+        let dof = find("depth_of_field");
+        assert_eq!(super::parse(dof, "default"), Some(None));
+        assert_eq!(super::parse(dof, "on"), Some(Some(1)));
+        assert_eq!(super::parse(dof, "off"), Some(Some(0)));
+        assert_eq!(super::parse(dof, "maybe"), None);
+
+        let haze = find("heat_haze");
+        assert_eq!(super::parse(haze, "default"), Some(None));
+        assert_eq!(super::parse(haze, "on"), Some(Some(1)));
+        assert_eq!(super::parse(haze, "off"), Some(Some(0)));
+        assert_eq!(super::parse(haze, "2"), None);
+
+        let refl = find("full_reflections");
+        assert_eq!(super::parse(refl, "default"), Some(None));
+        assert_eq!(super::parse(refl, "on"), Some(Some(1)));
+        assert_eq!(super::parse(refl, "off"), Some(Some(0)));
+        assert_eq!(super::parse(refl, "ultra"), None);
+
+        let sun = find("sun_shadow_sharpness");
+        assert_eq!(super::parse(sun, "default"), Some(None));
+        assert_eq!(super::parse(sun, "100%"), Some(Some(0)));
+        assert_eq!(super::parse(sun, "100"), Some(Some(0)));
+        assert_eq!(super::parse(sun, "150%"), Some(Some(1)));
+        assert_eq!(super::parse(sun, "150"), Some(Some(1)));
+        assert_eq!(super::parse(sun, "2000%"), Some(Some(8)));
+        assert_eq!(super::parse(sun, "2000"), Some(Some(8)));
+        // Bare factor (e.g. "1.5") and out-of-range values must not be confused with percent.
+        assert_eq!(super::parse(sun, "1.5"), None);
+        assert_eq!(super::parse(sun, "50"), None);
+        assert_eq!(super::parse(sun, "2500%"), None);
+
+        // 3. F10 save / share import / restart preservation: Start picks save to INI without mutating `running`.
+        let dir = std::env::temp_dir().join(format!(
+            "larp-clarity-roundtrip-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let ini_path = dir.join("settings.ini");
+        let default_ini = super::file::default_text();
+        std::fs::write(&ini_path, &default_ini).expect("write temp settings.ini");
+
+        let mut state = super::State {
+            path: ini_path.clone(),
+            file: super::file::File::parse(&default_ini),
+            opts: SETTINGS
+                .iter()
+                .map(|def| super::Opt {
+                    def,
+                    wanted: None,
+                    running: None,
+                    queued: None,
+                    title: None,
+                    env: None,
+                })
+                .collect(),
+            manager: None,
+            live: true,
+            applied: true,
+            menu: super::menu::Menu::default(),
+        };
+
+        let idx_of = |key: &str| SETTINGS.iter().position(|s| s.key == key).unwrap();
+        let dof_i = idx_of("depth_of_field");
+        let haze_i = idx_of("heat_haze");
+        let refl_i = idx_of("full_reflections");
+        let sun_i = idx_of("sun_shadow_sharpness");
+
+        // Change Start options via F10 menu: wanted updates and saves, running stays untouched!
+        super::menu::change(&mut state, dof_i, Some(0)); // off
+        super::menu::change(&mut state, refl_i, Some(1)); // on
+        assert_eq!(state.opts[dof_i].wanted, Some(0));
+        assert_eq!(state.opts[dof_i].running, None, "Start option must not mutate running state");
+        assert_eq!(state.opts[refl_i].wanted, Some(1));
+        assert_eq!(state.opts[refl_i].running, None, "Start option must not mutate running state");
+
+        // Change Now options via F10 menu: both wanted and running update immediately.
+        super::menu::change(&mut state, haze_i, Some(0)); // off
+        super::menu::change(&mut state, sun_i, Some(3)); // 300%
+        assert_eq!(state.opts[haze_i].running, Some(0));
+        assert_eq!(state.opts[sun_i].running, Some(3));
+
+        // Verify persisted INI contains the saved values and round-trips through share export/import.
+        let saved_text = std::fs::read_to_string(&ini_path).expect("read saved settings.ini");
+        let parsed = super::file::File::parse(&saved_text);
+        let map: std::collections::HashMap<_, _> =
+            parsed.entries().map(|e| (e.key, e.value)).collect();
+        assert_eq!(map.get("depth_of_field").copied(), Some("off"));
+        assert_eq!(map.get("heat_haze").copied(), Some("off"));
+        assert_eq!(map.get("full_reflections").copied(), Some("on"));
+        assert_eq!(map.get("sun_shadow_sharpness").copied(), Some("300%"));
+
+        // Export and re-import into a fresh state: verifies restart flag is raised for Start options.
+        let exported = super::share::render(&super::share::snapshot(&state));
+        let lines = super::share::parse(&exported).expect("parse exported ini");
+        let plan = super::share::plan(&lines);
+        let mut fresh_state = super::State {
+            path: ini_path.clone(),
+            file: super::file::File::parse(&default_ini),
+            opts: SETTINGS
+                .iter()
+                .map(|def| super::Opt {
+                    def,
+                    wanted: None,
+                    running: None,
+                    queued: None,
+                    title: None,
+                    env: None,
+                })
+                .collect(),
+            manager: None,
+            live: true,
+            applied: true,
+            menu: super::menu::Menu::default(),
+        };
+        let outcome = super::share::apply(&mut fresh_state, plan);
+        assert!(outcome.restart, "importing changed Start clarity options must signal restart");
+        assert_eq!(fresh_state.opts[dof_i].wanted, Some(0));
+        assert_eq!(fresh_state.opts[dof_i].running, None);
+        assert_eq!(fresh_state.opts[refl_i].wanted, Some(1));
+        assert_eq!(fresh_state.opts[refl_i].running, None);
+        assert_eq!(fresh_state.opts[haze_i].running, Some(0));
+        assert_eq!(fresh_state.opts[sun_i].running, Some(3));
+
+        // 4. All 4 settings + start_reason.title_hook exist in the active locale catalog.
+        let _lock = super::test_globals();
+        larp_core::i18n::set_language(Some("en"));
+        for key in [
+            "setting.depth_of_field.label",
+            "setting.depth_of_field.about",
+            "setting.heat_haze.label",
+            "setting.heat_haze.about",
+            "setting.full_reflections.label",
+            "setting.full_reflections.about",
+            "setting.sun_shadow_sharpness.label",
+            "setting.sun_shadow_sharpness.about",
+            "setting.start_reason.title_hook",
+        ] {
+            assert!(
+                larp_core::i18n::lookup(key).is_some(),
+                "missing locale key {key}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
