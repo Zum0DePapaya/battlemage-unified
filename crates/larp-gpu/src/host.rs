@@ -5618,6 +5618,8 @@ pub(crate) struct HostList {
     work: std::sync::atomic::AtomicU8,
     /// The hudless copy this list recorded (`crate::hudless`), taken at its submission.
     hudless: std::sync::atomic::AtomicU64,
+    /// Per-list XeFG presented-target draw observation (`crate::hudless`), taken at submission.
+    hudless_obs: std::sync::atomic::AtomicU64,
     /// With [`fill_late`]: fills of this submission done on the card, in its
     /// prelude: the scratch chunk and the offset in it, the host copy and
     /// the offset in its buffer, the bytes.
@@ -5664,6 +5666,7 @@ pub(crate) struct HostList {
 impl Drop for HostList {
     fn drop(&mut self) {
         crate::hudless::discard(self.take_hudless());
+        crate::hudless::discard_obs(self.take_hudless_obs());
     }
 }
 
@@ -12288,6 +12291,7 @@ impl Host {
                 repeat: std::sync::atomic::AtomicU8::new(0),
                 work: std::sync::atomic::AtomicU8::new(0),
                 hudless: std::sync::atomic::AtomicU64::new(0),
+            hudless_obs: std::sync::atomic::AtomicU64::new(0),
                 card_fills: Mutex::default(),
                 card_declared: CardEntries::default(),
                 card_closed: CardEntries::default(),
@@ -17233,6 +17237,7 @@ impl Host {
                 crate::allocators::skipped_untouched();
                 crate::cardzones::discard(list);
                 crate::hudless::submitted(list.take_hudless());
+                crate::hudless::submitted_obs(list.take_hudless_obs());
             } else {
                 // Include reads that needed no barrier. A skipped list never
                 // runs, so its names cannot end an execution scope.
@@ -17246,6 +17251,7 @@ impl Host {
                 // Frame generation's colour without the interface: a copy this list recorded
                 // before the title's interface composite is the frame's (`crate::hudless`).
                 crate::hudless::submitted(list.take_hudless());
+                crate::hudless::submitted_obs(list.take_hudless_obs());
             }
             // A list that ends at a bottom-of-pipe value write a queue may
             // wait for ends a group: the fence is signalled behind it, and
@@ -18462,6 +18468,7 @@ impl HostList {
         self.repeat.store(0, Ordering::Relaxed);
         self.work.store(0, Ordering::Relaxed);
         crate::hudless::discard(self.take_hudless());
+        crate::hudless::discard_obs(self.take_hudless_obs());
         // Every submission of the list has finished (the same GPU-done
         // invariant as `give_chunks` below), so returning bind buffers to
         // `BindSpares` here is safe even though the next list receives the
@@ -19561,6 +19568,21 @@ impl HostList {
         self.hudless.swap(0, Ordering::Relaxed)
     }
 
+    /// Records the XeFG target draw observation id for this list.
+    pub(crate) fn mark_hudless_obs(&self, id: u64) {
+        self.hudless_obs.store(id, Ordering::Relaxed);
+    }
+
+    /// Current XeFG target draw observation id for this list, if any.
+    pub(crate) fn hudless_obs(&self) -> u64 {
+        self.hudless_obs.load(Ordering::Relaxed)
+    }
+
+    /// As [`HostList::hudless_obs`], taken.
+    pub(crate) fn take_hudless_obs(&self) -> u64 {
+        self.hudless_obs.swap(0, Ordering::Relaxed)
+    }
+
     /// Marks this host list as title-owned so `Host::submit` may skip it when untouched.
     pub(crate) fn mark_title(&mut self) {
         self.title = true;
@@ -19605,6 +19627,7 @@ impl HostList {
             && self.work.load(Ordering::Relaxed) == WORK_KNOWN
             && !self.repeat().syncs
             && self.hudless.load(Ordering::Relaxed) == 0
+            && self.hudless_obs.load(Ordering::Relaxed) == 0
             && !self.rt_read.load(Ordering::Relaxed)
             && !self.rt_write.load(Ordering::Relaxed)
             && !self.has_away.load(Ordering::Relaxed)
@@ -22037,6 +22060,9 @@ struct Presenter {
     /// UI is in separate `over` planes so Enhanced-Barrier `shown.texture` never
     /// enters `libxess_fg.dll` (Hazard B3).
     xefg_hudless: Option<(ID3D12Resource, [u32; 2], DXGI_FORMAT)>,
+    /// True once active manual XeFG HUD-less consumption has run, so live-off
+    /// drains outgoing XeFG captures exactly once without per-present draining.
+    xefg_hudless_armed: bool,
     hwnd: HWND,
     meter: Meter,
 }
@@ -23586,10 +23612,11 @@ mod meter_tests {
     }
 }
 
-/// Only a non-auto XeFG presenter consumes hudless color. Separate UI planes
-/// need a legacy-state scratch instead of tagging the enhanced-barrier source.
-pub(crate) fn xefg_hudless_plan(owns: bool, auto: bool, planes: bool) -> (bool, bool) {
-    let consume = owns && !auto;
+/// Only an actively requested non-auto XeFG presenter consumes hudless color.
+/// Separate UI planes need a legacy-state scratch instead of tagging the
+/// enhanced-barrier source.
+pub(crate) fn xefg_hudless_plan(owns: bool, auto: bool, requested: bool, planes: bool) -> (bool, bool) {
+    let consume = owns && !auto && requested;
     (consume, consume && planes)
 }
 
@@ -23688,6 +23715,49 @@ mod present_back_transitions_tests {
         let disjoint = meet(&present, &compute_writes_other);
         assert!(!disjoint.order);
         assert!(!disjoint.textures);
+    }
+
+    #[test]
+    fn xefg_hudless_plan_gates_off_auto_and_preserves_tag_time_barrier_states() {
+        // Off (`requested == false`) and AUTO (`auto == true`) never consume or allocate scratch.
+        for owns in [false, true] {
+            for planes in [false, true] {
+                assert_eq!(xefg_hudless_plan(owns, false, false, planes), (false, false));
+                assert_eq!(xefg_hudless_plan(owns, true, true, planes), (false, false));
+                assert_eq!(xefg_hudless_plan(owns, true, false, planes), (false, false));
+            }
+        }
+        assert_eq!(xefg_hudless_plan(true, false, true, false), (true, false));
+        assert_eq!(xefg_hudless_plan(true, false, true, true), (true, true));
+        assert_eq!(xefg_hudless_plan(false, false, true, true), (false, false));
+
+        // Live-off drains once when disarming; subsequent off/auto/other frames never drain.
+        let mut armed = false;
+        let mut drains = 0u32;
+        for consume in [false, true, true, false, false, false, true, false] {
+            if consume {
+                armed = true;
+            } else if armed {
+                armed = false;
+                drains += 1;
+            }
+        }
+        assert_eq!(drains, 2);
+
+        // Ring/whole and scaled scratch HUD-less resources rest in COPY_DEST before and after tag.
+        let ring_or_whole_trace = [
+            (D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+            (D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
+        ];
+        assert_eq!(ring_or_whole_trace.first().unwrap().0, D3D12_RESOURCE_STATE_COPY_DEST);
+        assert_eq!(ring_or_whole_trace.last().unwrap().1, D3D12_RESOURCE_STATE_COPY_DEST);
+        let scaled_trace = [
+            (D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET),
+            (D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+            (D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
+        ];
+        assert_eq!(scaled_trace.first().unwrap().0, D3D12_RESOURCE_STATE_COPY_DEST);
+        assert_eq!(scaled_trace.last().unwrap().1, D3D12_RESOURCE_STATE_COPY_DEST);
     }
 }
 
@@ -24993,7 +25063,17 @@ impl Host {
                         Ordering::Relaxed,
                     );
                     p.refresh_monitor_hz_if_needed(true);
-                    crate::hdr::apply_swap_chain(&p.swap_chain, format);
+                    if !crate::hdr::apply_swap_chain(&p.swap_chain, p.hwnd, format) {
+                        tracing::error!(
+                            width,
+                            height,
+                            format = format.0,
+                            frame,
+                            "swap chain: HDR/SDR colorspace could not be established after resize; skipping present"
+                        );
+                        return None;
+                    }
+                    p.xefg_hudless_armed = false;
                     tracing::info!(
                         width,
                         height,
@@ -25115,15 +25195,22 @@ impl Host {
         if let Some(proxy) = p.fsr_proxy.as_mut() {
             proxy.disable(p.swap_chain.as_raw());
         }
-        let (consume, scratch) = xefg_hudless_plan(xess_fg, crate::xefg::ui_auto(), !over.is_empty());
+        let xefg_wants_hudless = xess_fg && crate::xefg::wants_hudless();
+        let (consume, scratch) = xefg_hudless_plan(
+            xess_fg,
+            crate::xefg::ui_auto(),
+            xefg_wants_hudless,
+            !over.is_empty(),
+        );
         let xefg_hudless_captured = if consume {
-            crate::hudless::presented(&shown.texture)
+            p.xefg_hudless_armed = true;
+            crate::hudless::presented_for_xefg(&shown.texture)
         } else {
-            if xess_fg {
-                // Late submissions and overlapping generators can still fill the ring.
-                crate::hudless::discard_captures();
+            if p.xefg_hudless_armed {
+                p.xefg_hudless_armed = false;
+                crate::hudless::invalidate_xefg();
             }
-            None
+            crate::hudless::XefgHudless::Ambiguous
         };
         let xefg_scratch = if scratch {
             p.xefg_hudless_for([width, height], format)
@@ -25164,8 +25251,8 @@ impl Host {
                 if let Some(inp) = xefg_inputs.take() {
                     retire((inp.depth, inp.vectors));
                 }
-                if let Some(cap) = xefg_hudless_captured {
-                    retire(cap);
+                if let crate::hudless::XefgHudless::Captured(tex, lease) = xefg_hudless_captured {
+                    retire((tex, lease));
                 }
                 return None;
             };
@@ -25221,43 +25308,67 @@ impl Host {
                 unread.extend(from);
             }
             crate::barriers::record_textures(copy.list7(), &read);
+            let overlay_shown = crate::overlay::shown();
             // Hazard B3: NEVER pass Enhanced-Barrier `shown.texture` into `libxess_fg.dll`.
-            // Tag only a legacy-state layer texture (`hudless::presented` when UI is baked
+            // Tag only a legacy-state layer texture (`hudless::presented_for_xefg` when UI is baked
             // into `shown`, or our cached legacy-state scratch copy when UI is in `over`).
             let mut xefg_retire: Vec<Box<dyn std::any::Any + Send>> = Vec::new();
             let mut tagged = None;
             let mut used_scratch = None;
             if xess_fg {
                 if over.is_empty() {
-                    if let Some((hudless_tex, lease)) = xefg_hudless_captured {
-                        let hdesc = hudless_tex.GetDesc();
-                        let hsize = [hdesc.Width as u32, hdesc.Height];
-                        list.ResourceBarrier(&[transition(
-                            &hudless_tex,
-                            D3D12_RESOURCE_STATE_COPY_DEST,
-                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                        )]);
-                        if let Some(used_inputs) = crate::xefg::tag(
-                            copy,
-                            xefg_inputs.take(),
-                            Some((&hudless_tex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, hsize)),
-                        ) {
-                            tagged = Some(used_inputs);
+                    match xefg_hudless_captured {
+                        crate::hudless::XefgHudless::Captured(hudless_tex, lease) => {
+                            let hdesc = hudless_tex.GetDesc();
+                            let hsize = [hdesc.Width as u32, hdesc.Height];
+                            list.ResourceBarrier(&[transition(
+                                &hudless_tex,
+                                D3D12_RESOURCE_STATE_COPY_DEST,
+                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                            )]);
+                            if let Some(used_inputs) = crate::xefg::tag(
+                                copy,
+                                xefg_inputs.take(),
+                                crate::xefg::HudlessInput::Texture(
+                                    &hudless_tex,
+                                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                    hsize,
+                                ),
+                            ) {
+                                tagged = Some(used_inputs);
+                            }
+                            list.ResourceBarrier(&[transition(
+                                &hudless_tex,
+                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                D3D12_RESOURCE_STATE_COPY_DEST,
+                            )]);
+                            copy.keep(&hudless_tex);
+                            copy.hold(Box::new(lease.clone()));
+                            xefg_retire.push(Box::new((hudless_tex, lease)));
                         }
-                        list.ResourceBarrier(&[transition(
-                            &hudless_tex,
-                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                            D3D12_RESOURCE_STATE_COPY_DEST,
-                        )]);
-                        copy.keep(&hudless_tex);
-                        copy.hold(Box::new(lease.clone()));
-                        xefg_retire.push(Box::new((hudless_tex, lease)));
-                    } else if let Some(used_inputs) = crate::xefg::tag(copy, xefg_inputs.take(), None) {
-                        tagged = Some(used_inputs);
+                        crate::hudless::XefgHudless::ConfirmedUiFree if !overlay_shown => {
+                            if let Some(used_inputs) = crate::xefg::tag(
+                                copy,
+                                xefg_inputs.take(),
+                                crate::xefg::HudlessInput::ConfirmedUiFree,
+                            ) {
+                                tagged = Some(used_inputs);
+                            }
+                        }
+                        crate::hudless::XefgHudless::ConfirmedUiFree
+                        | crate::hudless::XefgHudless::Ambiguous => {
+                            if let Some(used_inputs) = crate::xefg::tag(
+                                copy,
+                                xefg_inputs.take(),
+                                crate::xefg::HudlessInput::Ambiguous,
+                            ) {
+                                tagged = Some(used_inputs);
+                            }
+                        }
                     }
                 } else {
-                    if let Some(captured) = xefg_hudless_captured {
-                        xefg_retire.push(Box::new(captured));
+                    if let crate::hudless::XefgHudless::Captured(tex, lease) = xefg_hudless_captured {
+                        xefg_retire.push(Box::new((tex, lease)));
                     }
                     if let Some(scratch) = xefg_scratch {
                         if whole {
@@ -25283,7 +25394,11 @@ impl Host {
                         if let Some(used_inputs) = crate::xefg::tag(
                             copy,
                             xefg_inputs.take(),
-                            Some((&scratch, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, [width, height])),
+                            crate::xefg::HudlessInput::Texture(
+                                &scratch,
+                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                [width, height],
+                            ),
                         ) {
                             tagged = Some(used_inputs);
                         }
@@ -25294,7 +25409,11 @@ impl Host {
                         )]);
                         copy.keep(&scratch);
                         used_scratch = Some((scratch, [width, height], format));
-                    } else if let Some(used_inputs) = crate::xefg::tag(copy, xefg_inputs.take(), None) {
+                    } else if let Some(used_inputs) = crate::xefg::tag(
+                        copy,
+                        xefg_inputs.take(),
+                        crate::xefg::HudlessInput::Ambiguous,
+                    ) {
                         tagged = Some(used_inputs);
                     }
                 }
@@ -25335,7 +25454,6 @@ impl Host {
                     }
                 })
                 .flatten();
-            let overlay_shown = crate::overlay::shown();
             let (to_overlay, to_present) = present_back_end_transitions(state, overlay_shown);
             if let Some((before, after)) = to_overlay {
                 debug_assert_eq!(before, state);
@@ -25698,7 +25816,15 @@ impl Host {
             } else {
                 (None, 0)
             };
-            crate::hdr::apply_swap_chain(&swap_chain, format);
+            if !crate::hdr::apply_swap_chain(&swap_chain, hwnd, format) {
+                tracing::error!(
+                    width,
+                    height,
+                    format = format.0,
+                    "swap chain: HDR/SDR colorspace could not be established at creation"
+                );
+                return Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL));
+            }
             // DXGI's own Alt+Enter puts the swap chain into its full-screen
             // state, where a flip-model swap chain presents nothing until
             // its buffers are made again for the screen; ours follow the
@@ -25764,6 +25890,7 @@ impl Host {
                 copy,
                 ahead: Vec::new(),
                 xefg_hudless: None,
+                xefg_hudless_armed: false,
                 hwnd,
                 meter: Meter::new(),
             };
@@ -25804,6 +25931,16 @@ fn title_window() -> Option<HWND> {
 
 /// The window the swap chain shows the picture in; 0 before there is one.
 static SHOWN_IN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Best live window for startup HDR monitor lookup: Acquire-validated live
+/// `SHOWN_IN`, else a visible top-level title window.
+pub(crate) fn hdr_window() -> Option<HWND> {
+    let hwnd = HWND(SHOWN_IN.load(Ordering::Acquire) as *mut _);
+    if !hwnd.0.is_null() && window_alive(hwnd) {
+        return Some(hwnd);
+    }
+    title_window()
+}
 
 /// Client-area dimensions (`[width, height]`) of the window the swap chain presents into.
 pub(crate) fn shown_client_size() -> Option<[u32; 2]> {
@@ -28298,6 +28435,7 @@ pub(crate) mod pix_test_support {
             repeat: std::sync::atomic::AtomicU8::new(0),
             work: std::sync::atomic::AtomicU8::new(0),
             hudless: std::sync::atomic::AtomicU64::new(0),
+            hudless_obs: std::sync::atomic::AtomicU64::new(0),
             card_fills: Mutex::default(),
             card_declared: CardEntries::default(),
             card_closed: CardEntries::default(),
@@ -29214,6 +29352,7 @@ mod list7_tests {
             repeat: std::sync::atomic::AtomicU8::new(0),
             work: std::sync::atomic::AtomicU8::new(0),
             hudless: std::sync::atomic::AtomicU64::new(0),
+            hudless_obs: std::sync::atomic::AtomicU64::new(0),
             card_fills: Mutex::default(),
             card_declared: CardEntries::default(),
             card_closed: CardEntries::default(),

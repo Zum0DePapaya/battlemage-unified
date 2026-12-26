@@ -57,9 +57,10 @@ pub const INTERFACES: &[Interface] = &[
 
 type This = *const Object;
 
-/// 1: enabled (HDR10 when `LARP_HDR=1` and the display is in HDR), 2: disabled (SDR).
-extern "system" fn try_enable_hdr(_: This, preference: u32, info: *mut c_void) -> u32 {
-    if let Some([min, max, max_full]) = larp_gpu::hdr::display_info() {
+/// Writes `XDisplayHdrModeInfo` when HDR10 is available to the title (`1`),
+/// leaving `info` untouched and returning `2` otherwise.
+fn write_hdr_info(available: Option<[f32; 3]>, preference: u32, info: *mut c_void) -> u32 {
+    if let Some([min, max, max_full]) = available {
         if !info.is_null() {
             // XDisplayHdrModeInfo: { f32 minToneMapLuminance, maxToneMapLuminance, maxFullFrameToneMapLuminance }
             // SAFETY: title-provided out struct of 3 f32s.
@@ -73,6 +74,11 @@ extern "system" fn try_enable_hdr(_: This, preference: u32, info: *mut c_void) -
     }
     tracing::debug!(preference, "HDR mode: disabled (SDR presentation)");
     2
+}
+
+/// 1: enabled (HDR10 when `LARP_HDR=1` and the display is in HDR), 2: disabled (SDR).
+extern "system" fn try_enable_hdr(_: This, preference: u32, info: *mut c_void) -> u32 {
+    write_hdr_info(larp_gpu::hdr::title_display_info(), preference, info)
 }
 
 /// Nothing launches URIs for the title: no store, browser or console app
@@ -167,3 +173,27 @@ static CAPTURE_VTABLE: Methods<6> = Methods([
     missing::<4> as *const (),    // 0x20 diagnostic clip
     take_screenshot as *const (), // 0x28
 ]);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn try_enable_hdr_handles_null_and_leaves_out_param_untouched_on_refusal() {
+        // Refused / off: returns 2 and does not touch the caller's out buffer.
+        let mut sentinel = [11.0f32, 22.0, 33.0];
+        assert_eq!(write_hdr_info(None, 0, sentinel.as_mut_ptr().cast()), 2);
+        assert_eq!(sentinel, [11.0, 22.0, 33.0]);
+
+        // Null out pointer is safe for both disabled and enabled results.
+        assert_eq!(write_hdr_info(None, 0, std::ptr::null_mut()), 2);
+        assert_eq!(write_hdr_info(Some([0.001, 1000.0, 800.0]), 0, std::ptr::null_mut()), 1);
+
+        // Enabled writes all three luminance floats and returns 1.
+        assert_eq!(
+            write_hdr_info(Some([0.005, 1400.0, 900.0]), 1, sentinel.as_mut_ptr().cast()),
+            1
+        );
+        assert_eq!(sentinel, [0.005, 1400.0, 900.0]);
+    }
+}

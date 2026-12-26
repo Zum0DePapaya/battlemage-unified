@@ -361,6 +361,11 @@ struct Change {
     issued: bool,
     /// One mask per slice, with a bit set for each detiled mip level.
     done: PieceMasks,
+    /// Whether any read of this change failed, was misplaced, or yielded no
+    /// usable pieces.
+    lost: bool,
+    /// Whether this change expanded its read range to repair an earlier gap.
+    again: bool,
     /// The name of its texture, if the handle's content has one.
     name: Option<Name>,
     /// Its texture was found in the store ([`Store::find`]): the change is
@@ -393,6 +398,8 @@ struct Record {
     /// Changes not complete, oldest first.
     changes: VecDeque<Change>,
     next_change: u64,
+    /// Failed repair attempts since the last whole recovery or sufficient drop.
+    short: u32,
     /// With `range.cpu_read`: level 0's slices detiled so far, and the
     /// image once they all are.
     cpu_slices: BTreeMap<u32, Vec<u8>>,
@@ -761,7 +768,100 @@ fn missing_pieces(shape: &Shape, new: (u32, u32), done: &[u16]) -> usize {
     missing_in_range(done, (new.0, new.1.min(layout.desc.mips)), slices)
 }
 
-fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
+/// Maximum failed + outstanding repair attempts allowed per handle before
+/// waiting for a whole recovery or sufficient drop.
+const MAX_REPAIR_ATTEMPTS: u32 = 2;
+
+#[cfg(not(test))]
+#[inline]
+fn is_unmade(hosted: &Hosted) -> bool {
+    hosted.unmade()
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_UNMADE: std::cell::RefCell<HashSet<usize>> = std::cell::RefCell::new(HashSet::new());
+}
+
+#[cfg(test)]
+fn is_unmade(hosted: &Hosted) -> bool {
+    hosted.unmade()
+        || TEST_UNMADE.with(|set| set.borrow().contains(&(std::ptr::from_ref(hosted) as usize)))
+}
+
+fn whole_only_layout(layout: &larp_formats::texture::Layout) -> bool {
+    layout.thick
+        || layout.desc.dimension == larp_formats::texture::Dimension::Tex3d
+        || layout.desc.samples != 1
+}
+
+/// Computes the finest title level `covered` (`0..=mips`) from which every
+/// level `covered..mips` (across all slices) is expected to be whole once all
+/// queued FIFO changes in `r.changes` complete.
+fn expected_whole_first(r: &Record, mips: u32, whole_only: bool) -> u32 {
+    let mut covered = match &r.shown {
+        Some((shown_first, _, old))
+            if r.shown_whole && !is_unmade(old) && (!whole_only || *shown_first == 0) =>
+        {
+            (*shown_first).min(mips)
+        }
+        _ => mips,
+    };
+    for c in &r.changes {
+        let (Some(shape), Some(hosted)) = (&c.shape, &c.hosted) else {
+            continue;
+        };
+        if is_unmade(hosted) {
+            continue;
+        }
+        if c.found {
+            if !whole_only || c.first == 0 {
+                covered = c.first.min(mips);
+            }
+            continue;
+        }
+        if c.lost {
+            continue;
+        }
+        if c.issued && c.open == 0 && missing_pieces(shape, c.new, c.done.as_slice()) > 0 {
+            continue;
+        }
+        if whole_only && c.first != 0 {
+            continue;
+        }
+        if c.first < covered && !(c.new.0 <= c.first && c.new.1.min(mips) >= covered) {
+            continue;
+        }
+        covered = c.first.min(mips);
+    }
+    covered
+}
+
+/// Exclusive repair end level for an in-place growth to `first` (strictly finer
+/// than `before`), when an earlier gap leaves levels beyond `before` unheld.
+fn repair_end(r: &Record, first: u32, before: u32) -> Option<u32> {
+    if first >= before {
+        return None;
+    }
+    let pending_repairs = r.changes.iter().filter(|c| c.again).count() as u32;
+    if r.short.saturating_add(pending_repairs) >= MAX_REPAIR_ATTEMPTS {
+        return None;
+    }
+    let shape0 = crate::texevents::handle_shape(&r.key, 0)?;
+    let layout = shape0.layout();
+    let mips = layout.desc.mips;
+    if mips == 0 {
+        return None;
+    }
+    let whole_only = whole_only_layout(layout);
+    if whole_only && first != 0 {
+        return None;
+    }
+    let covered = expected_whole_first(r, mips, whole_only);
+    (covered > before).then_some(covered)
+}
+
+fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32), again: bool) {
     let shape = crate::texevents::handle_shape(&r.key, first);
     let name = r.range.content.filter(|_| !r.range.cpu_read).map(|c| Name { path: c.path, index: c.index, first });
     let found = match (&shape, name) {
@@ -793,6 +893,8 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
         open: 0,
         issued: false,
         done: PieceMasks::new(),
+        lost: false,
+        again,
         name,
         found,
         found_hashes,
@@ -824,6 +926,7 @@ pub fn hand_out(range: &Range) -> u64 {
         target: range.first,
         changes: VecDeque::new(),
         next_change: 0,
+        short: 0,
         cpu_slices: BTreeMap::new(),
         cpu_image: None,
         loaded: None,
@@ -831,7 +934,7 @@ pub fn hand_out(range: &Range) -> u64 {
     let mips = levels_of(&record);
     let mut evicted = Vec::new();
     let handle = with_mips(|m| {
-        open_change(&mut m.store, &mut record, range.first, (range.first, mips.max(range.first)));
+        open_change(&mut m.store, &mut record, range.first, (range.first, mips.max(range.first)), false);
         insert(m, record, &mut evicted)
     });
     drop(evicted);
@@ -887,16 +990,34 @@ fn free(m: &mut Mips, handle: u64) {
 /// shows its levels as before until the change is complete. A change may be
 /// opened while an earlier one of the handle still waits for its reads: they
 /// complete in the order they were opened.
-pub fn set_levels(handle: u64, first: u32) {
+///
+/// Returns `Some(end)` (exclusive title level) on an eligible growth when an
+/// earlier gap leaves levels beyond the previous target unheld and the front
+/// end should expand its reads to cover `[first, end)`.
+pub fn set_levels(handle: u64, first: u32) -> Option<u32> {
     with_mips(|m| {
         if let Err(kind) = mip_record(m, handle).map(|_| ()) {
-            return premise(kind, || format!("set_levels({handle:#x}, {first})"));
+            premise(kind, || format!("set_levels({handle:#x}, {first})"));
+            return None;
         }
-        let Ok(r) = record_in(&mut m.slots, handle) else { return };
+        let Ok(r) = record_in(&mut m.slots, handle) else { return None };
         let before = r.target;
         add(if first < before { GROWN } else { SHRUNK }, 1);
-        open_change(&mut m.store, r, first, (first, before.max(first)));
-    });
+        let repair = repair_end(r, first, before);
+        let new_end = repair.unwrap_or_else(|| before.max(first));
+        open_change(&mut m.store, r, first, (first, new_end), repair.is_some());
+        if let Some(c) = r.changes.back_mut() {
+            if c.found || c.shape.is_none() || c.hosted.is_none() {
+                c.new = (first, before.max(first));
+                c.again = false;
+                return None;
+            }
+            if repair.is_some() {
+                return repair;
+            }
+        }
+        None
+    })
 }
 
 /// Whether the front end makes the storage reads of the handle's open
@@ -1259,6 +1380,7 @@ pub fn landed(into: Destination, ok: bool) {
             return Some((b, Work::Change { id, shape, hosted, new: c.new, cpu, image, origin }));
         }
         // (Nothing to detile: the change goes on without it.)
+        c.lost = true;
         c.open -= 1;
         advance(&mut m.store, handle, r, &mut ahead_early, &mut evicted_early);
         None
@@ -1335,6 +1457,10 @@ pub fn landed(into: Destination, ok: bool) {
         let Some(c) = r.changes.iter_mut().find(|c| c.id == id) else { return };
         let layout = shape.layout();
         let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
+        let any_valid = d.done.iter().any(|&(_, slice)| slice < slices);
+        if d.misplaced || !any_valid {
+            c.lost = true;
+        }
         mark_pieces(&mut c.done, d.done.into_iter().filter(|&(_, slice)| slice < slices));
         c.hashes.extend(d.hashes.into_iter().map(|(piece, hash)| (piece, (hash, origin.0, origin.1))));
         c.open -= 1;
@@ -1718,18 +1844,40 @@ fn complete(
     ahead: &mut Vec<Weak<Hosted>>,
     evicted: &mut Vec<Arc<Hosted>>,
 ) {
-    let (Some(shape), Some(hosted)) = (c.shape, c.hosted) else { return };
+    let (Some(shape), Some(hosted)) = (c.shape, c.hosted) else {
+        if c.again {
+            r.short = r.short.saturating_add(1);
+        }
+        return;
+    };
     if c.found {
-        let Some(name) = c.name else { return };
+        let Some(name) = c.name else {
+            if c.again {
+                r.short = r.short.saturating_add(1);
+            }
+            evicted.push(hosted);
+            return;
+        };
+        if is_unmade(&hosted) {
+            // Late-refused store hit: balance its user count and retain any good chain.
+            store.release(name, &hosted, evicted);
+            evicted.push(hosted);
+            if c.again {
+                r.short = r.short.saturating_add(1);
+            }
+            return;
+        }
         // The texture it shows already: the change's hold is let go.
         if r.shown.as_ref().is_some_and(|(_, _, h)| Arc::ptr_eq(h, &hosted)) {
             store.release(name, &hosted, evicted);
+            r.short = 0;
             return;
         }
         exchange(handle, r, c.first, shape.clone(), hosted.clone(), Vec::new(), ahead);
         release_shown(store, r, evicted);
         r.shown = Some((c.first, shape, hosted));
         (r.shown_name, r.shown_whole, r.shown_hashes) = (Some(name), true, c.found_hashes);
+        r.short = 0;
         return;
     }
     let layout = shape.layout();
@@ -1744,19 +1892,27 @@ fn complete(
             )
         });
     }
+    let shown_good = r.shown.as_ref().and_then(|(first, _, old)| {
+        (r.shown_whole && !is_unmade(old)).then_some(*first)
+    });
     // The levels it holds already, with nothing brought: no change.
     if c.new.0 == c.new.1 && r.shown.as_ref().is_some_and(|(first, ..)| *first == c.first) {
+        if shown_good.is_some() {
+            r.short = 0;
+        }
+        notify_pooled_release(&hosted);
+        evicted.push(hosted);
         return;
     }
     // Whether it will hold every piece of its levels, and their hashes.
-    let mut whole = missing == 0;
+    let mut whole = missing == 0 && !c.lost && !is_unmade(&hosted);
     let mut hashes = c.hashes;
     let mut ops = Vec::new();
     let kept: Vec<u32> = (c.first..layout.desc.mips).filter(|l| !(c.new.0..c.new.1).contains(l)).collect();
     if !kept.is_empty() {
         match &r.shown {
             Some((_, old_shape, old)) => {
-                whole &= r.shown_whole;
+                whole &= r.shown_whole && !is_unmade(old);
                 let mut subresources = Vec::new();
                 let mut lacking = 0;
                 let mut bytes = 0;
@@ -1778,6 +1934,14 @@ fn complete(
                     whole = false;
                     premise(PLACE, || format!("handle {handle:#x}: {lacking} pieces of the levels it keeps are not in its texture"));
                 }
+                if !whole && shown_good.is_some_and(|shown_first| c.first <= shown_first || is_unmade(&hosted)) {
+                    if c.again {
+                        r.short = r.short.saturating_add(1);
+                    }
+                    notify_pooled_release(&hosted);
+                    evicted.push(hosted);
+                    return;
+                }
                 add(CARD_COPIES, subresources.len() as u64);
                 add(CARD_BYTES, bytes);
                 if !subresources.is_empty() {
@@ -1792,6 +1956,14 @@ fn complete(
             }
         }
     }
+    if !whole && shown_good.is_some_and(|shown_first| c.first <= shown_first || is_unmade(&hosted)) {
+        if c.again {
+            r.short = r.short.saturating_add(1);
+        }
+        notify_pooled_release(&hosted);
+        evicted.push(hosted);
+        return;
+    }
     exchange(handle, r, c.first, shape.clone(), hosted.clone(), ops, ahead);
     let hashes = kept_check().then(|| Arc::new(hashes));
     let indexed = match c.name {
@@ -1801,6 +1973,11 @@ fn complete(
     release_shown(store, r, evicted);
     r.shown = Some((c.first, shape, hosted));
     (r.shown_name, r.shown_whole, r.shown_hashes) = (indexed, whole, hashes);
+    if whole {
+        r.short = 0;
+    } else if c.again {
+        r.short = r.short.saturating_add(1);
+    }
 }
 
 fn release_shown(store: &mut Store, r: &Record, evicted: &mut Vec<Arc<Hosted>>) {
@@ -1935,7 +2112,7 @@ impl Store {
             add(NOT_FOUND, 1);
             return None;
         }
-        if s.hosted.unmade() {
+        if is_unmade(&s.hosted) {
             add(NOT_FOUND, 1);
             return None;
         }
@@ -3101,6 +3278,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
         target: 0,
         changes: VecDeque::new(),
         next_change: 0,
+        short: 0,
         cpu_slices: BTreeMap::new(),
         cpu_image: None,
         loaded: Some(Box::new(Loading { field: false, told: false, objects: 0, row_prefix, unsent: None, sent: false })),
@@ -4428,3 +4606,6 @@ mod bare_object_tests {
         assert!(w3.upgrade().is_some());
     }
 }
+
+#[cfg(test)]
+mod gap_tests;

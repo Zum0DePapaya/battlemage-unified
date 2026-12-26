@@ -14,27 +14,84 @@
 //! Ported from Darner (`host/hdr.rs`, GPL-3.0-or-later).
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
+use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
-    DXGI_FORMAT, DXGI_FORMAT_R10G10B10A2_UNORM,
+    DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
+    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_TYPE, DXGI_FORMAT,
+    DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, DXGI_OUTPUT_DESC1, IDXGIFactory1, IDXGIOutput6, IDXGISwapChain3,
+    CreateDXGIFactory1, DXGI_ERROR_NOT_FOUND, IDXGIFactory1, IDXGIOutput6, IDXGISwapChain3,
+};
+use windows::Win32::Graphics::Gdi::{
+    MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint, MonitorFromWindow,
 };
 use windows::core::Interface;
 
-static HDR_ACTIVE: AtomicBool = AtomicBool::new(false);
-/// Runtime HDR10 probe / swap-chain state for menu status reporting.
-static HDR_STATE: AtomicU8 = AtomicU8::new(STATE_UNINITIALIZED);
-const STATE_UNINITIALIZED: u8 = 0;
-const STATE_OFF: u8 = 1;
-const STATE_ACTIVE: u8 = 2;
-const STATE_NO_DXGI_OUTPUT: u8 = 3;
-const STATE_DISPLAY_SDR: u8 = 4;
-const STATE_SDR_FORMAT: u8 = 5;
-const STATE_SET_CS_FAILED: u8 = 6;
+/// Immutable startup HDR capability decision for the target display.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Capability {
+    Off,
+    NoDxgiOutput,
+    DisplaySdr,
+    Capable([f32; 3]),
+}
+
+/// Immutable startup monitor + capability choice shared between the title's
+/// `XDisplayTryEnableHdrMode` query and swap-chain color-space negotiation.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct StartupDecision {
+    monitor: Option<isize>,
+    provisional: bool,
+    capability: Capability,
+}
+
+static STARTUP: OnceLock<StartupDecision> = OnceLock::new();
+
+/// Single authoritative runtime swap-chain HDR verdict (and refusal reason).
+/// Only [`ChainVerdict::Active`] means PQ/BT.2020 is live for consumers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum ChainVerdict {
+    Pending = 0,
+    NotTenBit = 1,
+    Active = 2,
+    RefusedSetCs = 3,
+    RefusedMonitorMismatch = 4,
+    RefusedRestoreFailed = 5,
+}
+
+impl ChainVerdict {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::NotTenBit,
+            2 => Self::Active,
+            3 => Self::RefusedSetCs,
+            4 => Self::RefusedMonitorMismatch,
+            5 => Self::RefusedRestoreFailed,
+            _ => Self::Pending,
+        }
+    }
+
+    fn is_refused(self) -> bool {
+        matches!(
+            self,
+            Self::RefusedSetCs | Self::RefusedMonitorMismatch | Self::RefusedRestoreFailed
+        )
+    }
+}
+
+static CHAIN_VERDICT: AtomicU8 = AtomicU8::new(ChainVerdict::Pending as u8);
+
+fn load_verdict() -> ChainVerdict {
+    ChainVerdict::from_u8(CHAIN_VERDICT.load(Ordering::Acquire))
+}
+
+fn store_verdict(verdict: ChainVerdict) {
+    CHAIN_VERDICT.store(verdict as u8, Ordering::Release);
+}
 
 /// What the settings ask of HDR10 output: 0 nothing, 1 off, 2 on.
 static HDR_ASKED: AtomicU8 = AtomicU8::new(0);
@@ -136,12 +193,17 @@ fn asked_on(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        HDR_ASKED, MAX_NITS_RANGE, PAPER_WHITE_RANGE, STATE_ACTIVE, STATE_DISPLAY_SDR,
-        STATE_NO_DXGI_OUTPUT, STATE_OFF, STATE_SDR_FORMAT, STATE_SET_CS_FAILED, ask_hdr,
-        asked_bits, asked_nits, asked_on, env_max_nits, env_paper_white, hdr_wanted, nits_wanted,
-        status_of, sub_status_of,
+        Capability, ChainVerdict, HDR_ASKED, MAX_NITS_RANGE, OutputCandidate, PAPER_WHITE_RANGE,
+        ask_hdr, asked_bits, asked_nits, asked_on, chain_after, early_monitor_mismatch,
+        env_max_nits, env_paper_white, hdr_wanted, nits_wanted, pick_output, status_of,
+        sub_status_of, title_display_info_for,
     };
     use std::sync::atomic::Ordering;
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
+        DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_FORMAT_R8G8B8A8_UNORM,
+        DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
+    };
 
     #[test]
     fn the_settings_row_has_the_last_word_on_hdr_and_nothing_asked_leaves_the_variable() {
@@ -226,24 +288,226 @@ mod tests {
 
     #[test]
     fn hdr_status_reports_active_next_start_and_sdr_fallbacks() {
-        assert_eq!(status_of(STATE_ACTIVE, true), "HDR10 active");
-        assert_eq!(status_of(STATE_ACTIVE, false), "HDR10 active (off from next start)");
-        assert!(status_of(STATE_DISPLAY_SDR, true).contains("Windows HDR is off"));
-        assert!(status_of(STATE_SDR_FORMAT, true).contains("10-bit"));
-        assert!(status_of(STATE_NO_DXGI_OUTPUT, true).contains("DXGI"));
-        assert!(status_of(STATE_SET_CS_FAILED, true).contains("SetColorSpace1"));
-        assert_eq!(status_of(STATE_OFF, true), "SDR this run (HDR10 from next start)");
-        assert_eq!(status_of(STATE_OFF, false), "");
+        let cap = Some(Capability::Capable([0.001, 1000.0, 1000.0]));
+        assert_eq!(status_of(cap, ChainVerdict::Active, true), "HDR10 active");
+        assert_eq!(status_of(cap, ChainVerdict::Active, false), "HDR10 active (off from next start)");
+        assert!(status_of(Some(Capability::DisplaySdr), ChainVerdict::Pending, true).contains("Windows HDR is off"));
+        assert!(!status_of(Some(Capability::DisplaySdr), ChainVerdict::Pending, true).contains("display 0"));
+        assert!(status_of(cap, ChainVerdict::NotTenBit, true).contains("10-bit"));
+        assert!(status_of(Some(Capability::NoDxgiOutput), ChainVerdict::Pending, true).contains("DXGI"));
+        assert!(status_of(cap, ChainVerdict::RefusedSetCs, true).contains("SetColorSpace1"));
+        assert!(status_of(cap, ChainVerdict::RefusedMonitorMismatch, true).contains("monitor"));
+        assert!(status_of(cap, ChainVerdict::RefusedRestoreFailed, true).contains("SetColorSpace1"));
+        assert_eq!(status_of(Some(Capability::Off), ChainVerdict::Pending, true), "SDR this run (HDR10 from next start)");
+        assert_eq!(status_of(Some(Capability::Off), ChainVerdict::Pending, false), "");
 
-        assert_eq!(sub_status_of(STATE_ACTIVE, true), "HDR10 active");
-        assert_eq!(sub_status_of(STATE_OFF, false), "inactive: HDR10 is off");
-        assert!(sub_status_of(STATE_DISPLAY_SDR, true).contains("Windows HDR is off"));
+        assert_eq!(sub_status_of(cap, ChainVerdict::Active, true), "HDR10 active");
+        assert_eq!(sub_status_of(Some(Capability::Off), ChainVerdict::Pending, false), "inactive: HDR10 is off");
+        assert!(sub_status_of(Some(Capability::DisplaySdr), ChainVerdict::Pending, true).contains("Windows HDR is off"));
+    }
+
+    #[test]
+    fn pick_output_matrix() {
+        let cand = |monitor, attached, hdr| OutputCandidate {
+            monitor,
+            attached,
+            color_space: if hdr {
+                DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+            } else {
+                DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
+            },
+            min_nits: 0.001,
+            max_nits: 1000.0,
+            max_full_nits: 800.0,
+        };
+        let outputs = [
+            cand(100, false, true),  // detached on adapter 0
+            cand(200, true, false),  // attached SDR on adapter 0 output 1
+            cand(300, true, true),   // attached HDR on second adapter / output
+        ];
+
+        // Exact monitor match on second adapter/output selects HDR monitor 300.
+        let picked = pick_output(Some(300), &outputs).unwrap();
+        assert_eq!(picked.monitor, 300);
+        assert_eq!(picked.color_space, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
+
+        // Detached target monitor (100) must NOT match (falls back to SDR).
+        assert_eq!(pick_output(Some(100), &outputs), None);
+
+        // Known target monitor absent from DXGI enumeration must NOT fall back to another monitor.
+        assert_eq!(pick_output(Some(999), &outputs), None);
+
+        // Unknown monitor (`None`) may take the first attached output (200), skipping detached 100.
+        let fallback = pick_output(None, &outputs).unwrap();
+        assert_eq!(fallback.monitor, 200);
+
+        // Empty or all-detached outputs yield None even for unknown monitor.
+        assert_eq!(pick_output(None, &[cand(100, false, true)]), None);
+        assert_eq!(pick_output(None, &[]), None);
+    }
+
+    #[test]
+    fn early_monitor_mismatch_fails_closed() {
+        let info = [0.001, 1000.0, 1000.0];
+        let cap = Capability::Capable(info);
+
+        // Same monitor matches (provisional or non-provisional).
+        assert!(!early_monitor_mismatch(Some(10), true, Some(10)));
+        assert!(!early_monitor_mismatch(Some(10), false, Some(10)));
+        assert!(!early_monitor_mismatch(None, false, None));
+
+        // Different monitor or provisional uncertainty fails closed.
+        assert!(early_monitor_mismatch(Some(10), true, Some(20)));
+        assert!(early_monitor_mismatch(Some(10), false, Some(20)));
+        assert!(early_monitor_mismatch(None, true, Some(20)));
+        assert!(early_monitor_mismatch(Some(10), true, None));
+
+        // On mismatch, chain_after restores G22/709 (never PQ) and marks RefusedMonitorMismatch.
+        let mut calls = Vec::new();
+        let (verdict, established) = chain_after(cap, ChainVerdict::Pending, true, DXGI_FORMAT_R10G10B10A2_UNORM, |cs| {
+            calls.push(cs);
+            true
+        });
+        assert!(established);
+        assert_eq!(verdict, ChainVerdict::RefusedMonitorMismatch);
+        assert_eq!(calls, vec![DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709]);
+        assert_eq!(title_display_info_for(cap, verdict), None);
+
+        // If SDR restore fails on mismatch, fail closed (`established == false`).
+        let (verdict_fail, established_fail) =
+            chain_after(cap, ChainVerdict::Pending, true, DXGI_FORMAT_R10G10B10A2_UNORM, |_| false);
+        assert!(!established_fail);
+        assert_eq!(verdict_fail, ChainVerdict::RefusedRestoreFailed);
+        assert_eq!(title_display_info_for(cap, verdict_fail), None);
+    }
+
+    #[test]
+    fn chain_after_and_title_info() {
+        let info = [0.001, 1200.0, 800.0];
+        let cap = Capability::Capable(info);
+
+        // Off / incapable always return None for title and set SDR / scRGB.
+        assert_eq!(title_display_info_for(Capability::Off, ChainVerdict::Pending), None);
+        assert_eq!(title_display_info_for(Capability::DisplaySdr, ChainVerdict::Pending), None);
+        assert_eq!(title_display_info_for(Capability::NoDxgiOutput, ChainVerdict::Pending), None);
+        let mut calls = Vec::new();
+        let (v_off, est_off) = chain_after(Capability::Off, ChainVerdict::Pending, false, DXGI_FORMAT_R10G10B10A2_UNORM, |cs| {
+            calls.push(cs);
+            true
+        });
+        assert!(est_off);
+        assert_eq!(v_off, ChainVerdict::Pending);
+        assert_eq!(calls, vec![DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709]);
+
+        // Pending -> 8-bit -> 10-bit: title still gets info while Pending and NotTenBit.
+        assert_eq!(title_display_info_for(cap, ChainVerdict::Pending), Some(info));
+        calls.clear();
+        let (v_8bit, est_8bit) = chain_after(cap, ChainVerdict::Pending, false, DXGI_FORMAT_R8G8B8A8_UNORM, |cs| {
+            calls.push(cs);
+            true
+        });
+        assert!(est_8bit);
+        assert_eq!(v_8bit, ChainVerdict::NotTenBit);
+        assert_eq!(calls, vec![DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709]);
+        assert_eq!(title_display_info_for(cap, v_8bit), Some(info));
+
+        // Transient retry: first PQ fails, second succeeds -> Active.
+        calls.clear();
+        let mut attempt = 0;
+        let (v_retry, est_retry) = chain_after(cap, v_8bit, false, DXGI_FORMAT_R10G10B10A2_UNORM, |cs| {
+            calls.push(cs);
+            attempt += 1;
+            attempt >= 2
+        });
+        assert!(est_retry);
+        assert_eq!(v_retry, ChainVerdict::Active);
+        assert_eq!(
+            calls,
+            vec![
+                DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
+                DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
+            ]
+        );
+        assert_eq!(title_display_info_for(cap, v_retry), Some(info));
+
+        // HDR10 overlay PQ check: only Active + R10G10B10A2_UNORM means PQ.
+        let overlay_pq = |fmt, v: ChainVerdict| fmt == DXGI_FORMAT_R10G10B10A2_UNORM && v == ChainVerdict::Active;
+        assert!(overlay_pq(DXGI_FORMAT_R10G10B10A2_UNORM, v_retry));
+        assert!(!overlay_pq(DXGI_FORMAT_R16G16B16A16_FLOAT, v_retry));
+
+        // Refusal (both PQ attempts fail) -> restores G22/709 -> RefusedSetCs -> title gets None.
+        calls.clear();
+        let (v_refused, est_refused) = chain_after(cap, v_retry, false, DXGI_FORMAT_R10G10B10A2_UNORM, |cs| {
+            calls.push(cs);
+            cs == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
+        });
+        assert!(est_refused);
+        assert_eq!(v_refused, ChainVerdict::RefusedSetCs);
+        assert_eq!(
+            calls,
+            vec![
+                DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
+                DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
+                DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+            ]
+        );
+        assert_eq!(title_display_info_for(cap, v_refused), None);
+        assert!(!overlay_pq(DXGI_FORMAT_R10G10B10A2_UNORM, v_refused));
+
+        // Stays refused across non-10-bit resize (8-bit and FP16), recovers on later 10-bit success.
+        calls.clear();
+        let (v_still_refused, est_still) = chain_after(cap, v_refused, false, DXGI_FORMAT_R8G8B8A8_UNORM, |cs| {
+            calls.push(cs);
+            true
+        });
+        assert!(est_still);
+        assert_eq!(v_still_refused, ChainVerdict::RefusedSetCs);
+        assert_eq!(title_display_info_for(cap, v_still_refused), None);
+
+        calls.clear();
+        let (v_recovered, est_rec) = chain_after(cap, v_still_refused, false, DXGI_FORMAT_R10G10B10A2_UNORM, |cs| {
+            calls.push(cs);
+            true
+        });
+        assert!(est_rec);
+        assert_eq!(v_recovered, ChainVerdict::Active);
+        assert_eq!(calls, vec![DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020]);
+        assert_eq!(title_display_info_for(cap, v_recovered), Some(info));
+
+        // Failed SDR restore after PQ refusal -> RefusedRestoreFailed, established == false.
+        calls.clear();
+        let (v_bad_restore, est_bad) =
+            chain_after(cap, ChainVerdict::Pending, false, DXGI_FORMAT_R10G10B10A2_UNORM, |cs| {
+                calls.push(cs);
+                false
+            });
+        assert!(!est_bad);
+        assert_eq!(v_bad_restore, ChainVerdict::RefusedRestoreFailed);
+        assert_eq!(
+            calls,
+            vec![
+                DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
+                DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
+                DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+            ]
+        );
+
+        // FP16 uses linear G10/709 scRGB (never PQ, never forced G22), leaving HDR10 inactive.
+        calls.clear();
+        let (v_fp16, est_fp16) = chain_after(cap, ChainVerdict::Pending, false, DXGI_FORMAT_R16G16B16A16_FLOAT, |cs| {
+            calls.push(cs);
+            true
+        });
+        assert!(est_fp16);
+        assert_eq!(v_fp16, ChainVerdict::NotTenBit);
+        assert_eq!(calls, vec![DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709]);
+        assert!(!overlay_pq(DXGI_FORMAT_R16G16B16A16_FLOAT, v_fp16));
     }
 }
 
 /// Whether the swap chain is currently presenting in HDR10 (PQ / BT.2020).
 pub fn hdr_active() -> bool {
-    HDR_ACTIVE.load(Ordering::Relaxed)
+    load_verdict() == ChainVerdict::Active
 }
 
 /// The paper white a `LARP_HDR_PAPER_WHITE` value gives: 150 for none or
@@ -269,94 +533,161 @@ pub fn paper_white() -> f32 {
     asked_nits(PAPER_WHITE_ASKED.load(Ordering::Relaxed)).unwrap_or_else(env)
 }
 
-fn output_desc() -> Option<DXGI_OUTPUT_DESC1> {
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct OutputCandidate {
+    monitor: isize,
+    attached: bool,
+    color_space: DXGI_COLOR_SPACE_TYPE,
+    min_nits: f32,
+    max_nits: f32,
+    max_full_nits: f32,
+}
+
+fn pick_output(target_monitor: Option<isize>, outputs: &[OutputCandidate]) -> Option<OutputCandidate> {
+    match target_monitor {
+        Some(mon) => outputs.iter().copied().find(|o| o.attached && o.monitor == mon),
+        None => outputs.iter().copied().find(|o| o.attached),
+    }
+}
+
+fn monitor_for_hwnd(hwnd: HWND) -> Option<isize> {
+    if hwnd.0.is_null() {
+        return None;
+    }
+    // SAFETY: `MonitorFromWindow` accepts any HWND and returns a valid HMONITOR or null.
+    let h = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    (!h.0.is_null()).then_some(h.0 as isize)
+}
+
+fn primary_monitor() -> Option<isize> {
+    // SAFETY: `MonitorFromPoint` with origin and `MONITOR_DEFAULTTOPRIMARY` queries the primary monitor.
+    let h = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
+    (!h.0.is_null()).then_some(h.0 as isize)
+}
+
+fn enumerate_outputs() -> Vec<OutputCandidate> {
+    let mut out = Vec::new();
+    // SAFETY: standard DXGI1 adapter/output enumeration; bad casts or GetDesc1 errors are skipped.
     unsafe {
-        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
-        let adapter = factory.EnumAdapters1(0).ok()?;
-        let output = adapter.EnumOutputs(0).ok()?;
-        let output6: IDXGIOutput6 = output.cast().ok()?;
-        output6.GetDesc1().ok()
-    }
-}
-
-/// Status line for the `hdr` settings row.
-pub fn status() -> String {
-    status_of(HDR_STATE.load(Ordering::Relaxed), hdr_enabled()).to_owned()
-}
-
-/// Status line for HDR sub-settings (`hdr_paper_white`, `hdr_peak_nits`).
-pub fn sub_status() -> String {
-    sub_status_of(HDR_STATE.load(Ordering::Relaxed), hdr_enabled()).to_owned()
-}
-
-fn status_of(state: u8, wanted: bool) -> &'static str {
-    match (state, wanted) {
-        (STATE_ACTIVE, true) => "HDR10 active",
-        (STATE_ACTIVE, false) => "HDR10 active (off from next start)",
-        (STATE_NO_DXGI_OUTPUT, _) => "SDR fallback: could not query DXGI output",
-        (STATE_DISPLAY_SDR, _) => "SDR fallback: Windows HDR is off on display 0",
-        (STATE_SDR_FORMAT, _) => "SDR fallback: back buffer is not 10-bit",
-        (STATE_SET_CS_FAILED, _) => "SDR fallback: SetColorSpace1(HDR10) failed",
-        (STATE_OFF, true) => "SDR this run (HDR10 from next start)",
-        (STATE_UNINITIALIZED, true) => "HDR10 from next start",
-        _ => "",
-    }
-}
-
-fn sub_status_of(state: u8, wanted: bool) -> &'static str {
-    match state {
-        STATE_ACTIVE => "HDR10 active",
-        STATE_NO_DXGI_OUTPUT | STATE_DISPLAY_SDR | STATE_SDR_FORMAT | STATE_SET_CS_FAILED => {
-            status_of(state, wanted)
+        let Ok(factory): windows::core::Result<IDXGIFactory1> = CreateDXGIFactory1() else {
+            return out;
+        };
+        let mut adapter_idx = 0u32;
+        loop {
+            let adapter = match factory.EnumAdapters1(adapter_idx) {
+                Ok(a) => a,
+                Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => break,
+                Err(_) => break,
+            };
+            adapter_idx = adapter_idx.wrapping_add(1);
+            let mut output_idx = 0u32;
+            loop {
+                let output = match adapter.EnumOutputs(output_idx) {
+                    Ok(o) => o,
+                    Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => break,
+                    Err(_) => break,
+                };
+                output_idx = output_idx.wrapping_add(1);
+                let Ok(output6): windows::core::Result<IDXGIOutput6> = output.cast() else {
+                    continue;
+                };
+                let Ok(desc) = output6.GetDesc1() else {
+                    continue;
+                };
+                out.push(OutputCandidate {
+                    monitor: desc.Monitor.0 as isize,
+                    attached: desc.AttachedToDesktop.as_bool(),
+                    color_space: desc.ColorSpace,
+                    min_nits: desc.MinLuminance,
+                    max_nits: desc.MaxLuminance,
+                    max_full_nits: desc.MaxFullFrameLuminance,
+                });
+            }
         }
-        _ => "inactive: HDR10 is off",
+    }
+    out
+}
+
+fn early_monitor_mismatch(startup: Option<isize>, provisional: bool, actual: Option<isize>) -> bool {
+    if startup == actual {
+        false
+    } else {
+        provisional || startup.is_some()
     }
 }
 
-/// Host display HDR luminance `[min, max, max_full_frame]` in nits when
-/// `LARP_HDR=1` and the Windows display is in HDR mode.
-pub fn display_info() -> Option<[f32; 3]> {
-    static INFO: OnceLock<Option<[f32; 3]>> = OnceLock::new();
-    *INFO.get_or_init(|| {
+fn startup_decision(explicit_hwnd: Option<HWND>) -> StartupDecision {
+    *STARTUP.get_or_init(|| {
         if !hdr_enabled() {
-            HDR_STATE.store(STATE_OFF, Ordering::Relaxed);
-            return None;
+            return StartupDecision {
+                monitor: explicit_hwnd.and_then(monitor_for_hwnd),
+                provisional: explicit_hwnd.is_none(),
+                capability: Capability::Off,
+            };
         }
-        let Some(d) = output_desc() else {
-            HDR_STATE.store(STATE_NO_DXGI_OUTPUT, Ordering::Relaxed);
-            tracing::warn!("HDR: could not query DXGI output; falling back to SDR");
-            return None;
+        let (target_monitor, provisional) = match explicit_hwnd.or_else(crate::host::hdr_window) {
+            Some(hwnd) => (monitor_for_hwnd(hwnd), false),
+            None => (primary_monitor(), true),
+        };
+        let outputs = enumerate_outputs();
+        let Some(d) = pick_output(target_monitor, &outputs) else {
+            tracing::warn!(
+                target_monitor = ?target_monitor,
+                provisional,
+                outputs = outputs.len(),
+                "HDR: could not match target monitor to an attached DXGI output; falling back to SDR"
+            );
+            return StartupDecision {
+                monitor: target_monitor,
+                provisional,
+                capability: Capability::NoDxgiOutput,
+            };
         };
         tracing::info!(
-            asked_by = if HDR_ASKED.load(Ordering::Relaxed) == 2 { "the settings (the hdr row, or LARP_HDR through it)" } else { "the variable" },
-            color_space = d.ColorSpace.0,
-            min_nits = d.MinLuminance,
-            max_nits = d.MaxLuminance,
-            max_full_nits = d.MaxFullFrameLuminance,
+            asked_by = if HDR_ASKED.load(Ordering::Relaxed) == 2 {
+                "the settings (the hdr row, or LARP_HDR through it)"
+            } else {
+                "the variable"
+            },
+            monitor = format_args!("{:#x}", d.monitor),
+            provisional,
+            color_space = d.color_space.0,
+            min_nits = d.min_nits,
+            max_nits = d.max_nits,
+            max_full_nits = d.max_full_nits,
             "HDR display output queried via DXGI"
         );
-        if d.ColorSpace != DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 {
-            HDR_STATE.store(STATE_DISPLAY_SDR, Ordering::Relaxed);
+        if d.color_space != DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 {
             tracing::warn!(
-                color_space = d.ColorSpace.0,
-                "HDR: Windows display is not in HDR mode; falling back to SDR"
+                monitor = format_args!("{:#x}", d.monitor),
+                color_space = d.color_space.0,
+                "HDR: target Windows display is not in HDR mode; falling back to SDR"
             );
-            return None;
+            return StartupDecision {
+                monitor: target_monitor.or(Some(d.monitor)),
+                provisional,
+                capability: Capability::DisplaySdr,
+            };
         }
-        let env_max = std::env::var("LARP_HDR_MAX_NITS").or_else(|_| std::env::var("DARNER_HDR_MAX_NITS")).ok();
-        let override_max = nits_wanted(asked_nits(MAX_NITS_ASKED.load(Ordering::Relaxed)), env_max_nits(env_max.as_deref()));
-        let min = if d.MinLuminance > 0.0 && d.MinLuminance.is_finite() {
-            d.MinLuminance
+        let env_max = std::env::var("LARP_HDR_MAX_NITS")
+            .or_else(|_| std::env::var("DARNER_HDR_MAX_NITS"))
+            .ok();
+        let override_max = nits_wanted(
+            asked_nits(MAX_NITS_ASKED.load(Ordering::Relaxed)),
+            env_max_nits(env_max.as_deref()),
+        );
+        let min = if d.min_nits > 0.0 && d.min_nits.is_finite() {
+            d.min_nits
         } else {
             0.001
         };
-        let mut max = if d.MaxLuminance > 100.0 && d.MaxLuminance.is_finite() {
-            d.MaxLuminance
+        let mut max = if d.max_nits > 100.0 && d.max_nits.is_finite() {
+            d.max_nits
         } else {
             1000.0
         };
-        let mut max_full = if d.MaxFullFrameLuminance > 100.0 && d.MaxFullFrameLuminance.is_finite() {
-            d.MaxFullFrameLuminance
+        let mut max_full = if d.max_full_nits > 100.0 && d.max_full_nits.is_finite() {
+            d.max_full_nits
         } else {
             max
         };
@@ -364,37 +695,185 @@ pub fn display_info() -> Option<[f32; 3]> {
             max = m;
             max_full = max_full.min(m);
         }
-        Some([min, max, max_full])
+        StartupDecision {
+            monitor: target_monitor.or(Some(d.monitor)),
+            provisional,
+            capability: Capability::Capable([min, max, max_full]),
+        }
     })
 }
 
-/// Configures the swap chain color space for HDR10 when `LARP_HDR=1` is active
-/// and the back buffer is 10-bit (`DXGI_FORMAT_R10G10B10A2_UNORM`).
-pub(crate) fn apply_swap_chain(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT) {
-    let has_info = display_info().is_some();
-    let want_hdr = has_info && format == DXGI_FORMAT_R10G10B10A2_UNORM;
-    let cs = if want_hdr {
-        DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+/// Status line for the `hdr` settings row.
+pub fn status() -> String {
+    status_of(STARTUP.get().map(|d| d.capability), load_verdict(), hdr_enabled()).to_owned()
+}
+
+/// Status line for HDR sub-settings (`hdr_paper_white`, `hdr_peak_nits`).
+pub fn sub_status() -> String {
+    sub_status_of(STARTUP.get().map(|d| d.capability), load_verdict(), hdr_enabled()).to_owned()
+}
+
+fn status_of(cap: Option<Capability>, verdict: ChainVerdict, wanted: bool) -> &'static str {
+    match (cap, verdict, wanted) {
+        (Some(Capability::Capable(_)), ChainVerdict::Active, true) => "HDR10 active",
+        (Some(Capability::Capable(_)), ChainVerdict::Active, false) => {
+            "HDR10 active (off from next start)"
+        }
+        (Some(Capability::NoDxgiOutput), _, _) => "SDR fallback: could not query DXGI output",
+        (Some(Capability::DisplaySdr), _, _) => "SDR fallback: Windows HDR is off on target display",
+        (Some(Capability::Capable(_)), ChainVerdict::NotTenBit, _) => {
+            "SDR fallback: back buffer is not 10-bit"
+        }
+        (Some(Capability::Capable(_)), ChainVerdict::RefusedSetCs, _) => {
+            "SDR fallback: SetColorSpace1(HDR10) failed"
+        }
+        (Some(Capability::Capable(_)), ChainVerdict::RefusedMonitorMismatch, _) => {
+            "SDR fallback: swap chain monitor differs from HDR display"
+        }
+        (Some(Capability::Capable(_)), ChainVerdict::RefusedRestoreFailed, _) => {
+            "SDR fallback: SetColorSpace1(HDR10) failed; SDR restore failed"
+        }
+        (Some(Capability::Capable(_)), ChainVerdict::Pending, true) => {
+            "HDR10 ready (waiting for 10-bit swap chain)"
+        }
+        (Some(Capability::Off), _, true) => "SDR this run (HDR10 from next start)",
+        (None, _, true) => "HDR10 from next start",
+        _ => "",
+    }
+}
+
+fn sub_status_of(cap: Option<Capability>, verdict: ChainVerdict, wanted: bool) -> &'static str {
+    match (cap, verdict) {
+        (Some(Capability::Capable(_)), ChainVerdict::Active) => "HDR10 active",
+        (Some(Capability::NoDxgiOutput | Capability::DisplaySdr), _)
+        | (
+            Some(Capability::Capable(_)),
+            ChainVerdict::NotTenBit
+            | ChainVerdict::RefusedSetCs
+            | ChainVerdict::RefusedMonitorMismatch
+            | ChainVerdict::RefusedRestoreFailed,
+        ) => status_of(cap, verdict, wanted),
+        _ => "inactive: HDR10 is off",
+    }
+}
+
+/// Raw startup display HDR luminance `[min, max, max_full_frame]` in nits when
+/// HDR10 is opted in and the target Windows display is in HDR mode.
+pub fn display_info() -> Option<[f32; 3]> {
+    match startup_decision(None).capability {
+        Capability::Capable(info) => Some(info),
+        _ => None,
+    }
+}
+
+fn title_display_info_for(cap: Capability, verdict: ChainVerdict) -> Option<[f32; 3]> {
+    let Capability::Capable(info) = cap else {
+        return None;
+    };
+    match verdict {
+        ChainVerdict::Pending | ChainVerdict::NotTenBit | ChainVerdict::Active => Some(info),
+        ChainVerdict::RefusedSetCs
+        | ChainVerdict::RefusedMonitorMismatch
+        | ChainVerdict::RefusedRestoreFailed => None,
+    }
+}
+
+/// Title-facing display HDR luminance for `XDisplayTryEnableHdrMode`:
+/// returns `None` when HDR is off, the display is incapable, or the swap chain
+/// refused HDR10 / hit a startup monitor mismatch.
+pub fn title_display_info() -> Option<[f32; 3]> {
+    let decision = startup_decision(None);
+    title_display_info_for(decision.capability, load_verdict())
+}
+
+fn non_hdr_color_space(format: DXGI_FORMAT) -> DXGI_COLOR_SPACE_TYPE {
+    if format == DXGI_FORMAT_R16G16B16A16_FLOAT {
+        DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
     } else {
         DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
-    };
-    let ok = unsafe { swap_chain.SetColorSpace1(cs) }.is_ok();
-    HDR_ACTIVE.store(want_hdr && ok, Ordering::Relaxed);
-    if has_info {
-        let next_state = if format != DXGI_FORMAT_R10G10B10A2_UNORM {
-            STATE_SDR_FORMAT
-        } else if ok {
-            STATE_ACTIVE
-        } else {
-            STATE_SET_CS_FAILED
-        };
-        HDR_STATE.store(next_state, Ordering::Relaxed);
     }
-    if want_hdr {
-        if ok {
-            tracing::info!("swap chain: HDR10 (DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) active");
-        } else {
-            tracing::warn!("swap chain: SetColorSpace1(HDR10) failed; presenting SDR");
+}
+
+fn chain_after(
+    cap: Capability,
+    prev: ChainVerdict,
+    monitor_mismatch: bool,
+    format: DXGI_FORMAT,
+    mut set_cs: impl FnMut(DXGI_COLOR_SPACE_TYPE) -> bool,
+) -> (ChainVerdict, bool) {
+    let fallback_cs = non_hdr_color_space(format);
+    if !matches!(cap, Capability::Capable(_)) {
+        let _ = set_cs(fallback_cs);
+        return (ChainVerdict::Pending, true);
+    }
+    if monitor_mismatch {
+        if set_cs(fallback_cs) {
+            return (ChainVerdict::RefusedMonitorMismatch, true);
         }
+        return (ChainVerdict::RefusedRestoreFailed, false);
     }
+    if format == DXGI_FORMAT_R10G10B10A2_UNORM {
+        let ok = set_cs(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)
+            || set_cs(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
+        if ok {
+            return (ChainVerdict::Active, true);
+        }
+        if set_cs(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709) {
+            return (ChainVerdict::RefusedSetCs, true);
+        }
+        return (ChainVerdict::RefusedRestoreFailed, false);
+    }
+    let restored = set_cs(fallback_cs);
+    if !restored && prev == ChainVerdict::Active {
+        return (ChainVerdict::RefusedRestoreFailed, false);
+    }
+    let next = if prev.is_refused() {
+        prev
+    } else {
+        ChainVerdict::NotTenBit
+    };
+    (next, true)
+}
+
+/// Configures the swap chain color space at creation or after a successful
+/// `ResizeBuffers`. Returns `false` if HDR was refused or exited and the
+/// explicit SDR/linear color-space restore also failed (fail closed).
+pub(crate) fn apply_swap_chain(swap_chain: &IDXGISwapChain3, hwnd: HWND, format: DXGI_FORMAT) -> bool {
+    let decision = startup_decision(Some(hwnd));
+    let actual_monitor = monitor_for_hwnd(hwnd);
+    let mismatch = matches!(decision.capability, Capability::Capable(_))
+        && early_monitor_mismatch(decision.monitor, decision.provisional, actual_monitor);
+    let prev = load_verdict();
+    let (next, established) = chain_after(decision.capability, prev, mismatch, format, |cs| {
+        // SAFETY: live swap chain at creation or immediately after successful ResizeBuffers.
+        unsafe { swap_chain.SetColorSpace1(cs) }.is_ok()
+    });
+    store_verdict(next);
+    match next {
+        ChainVerdict::Active => {
+            tracing::info!("swap chain: HDR10 (DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) active");
+        }
+        ChainVerdict::RefusedSetCs => {
+            tracing::warn!("swap chain: SetColorSpace1(HDR10) failed after retry; restored G22/709 SDR");
+        }
+        ChainVerdict::RefusedMonitorMismatch => {
+            tracing::warn!(
+                startup_monitor = ?decision.monitor,
+                actual_monitor = ?actual_monitor,
+                provisional = decision.provisional,
+                "swap chain: target monitor differs from startup HDR monitor; failing closed to SDR"
+            );
+        }
+        ChainVerdict::RefusedRestoreFailed => {
+            tracing::error!(
+                format = format.0,
+                "swap chain: SetColorSpace1 failed and SDR/linear restore could not be established; stopping present"
+            );
+        }
+        ChainVerdict::NotTenBit if format == DXGI_FORMAT_R16G16B16A16_FLOAT => {
+            tracing::info!("swap chain: FP16 linear scRGB (DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709)");
+        }
+        _ => {}
+    }
+    established
 }

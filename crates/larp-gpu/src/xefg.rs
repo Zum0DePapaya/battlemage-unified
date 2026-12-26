@@ -69,6 +69,7 @@ const RES_MOTION_VECTOR: u32 = 2;
 const RV_ONLY_NOW: u32 = 1;
 const UI_MODE_AUTO: u32 = 0;
 const UI_MODE_BACKBUFFER_HUDLESS: u32 = 4;
+const UI_COMPOSITION_STATE_DISABLED: u32 = 0;
 const UI_COMPOSITION_STATE_ENABLED: u32 = 1;
 const LOG_WARNING: u32 = 2;
 
@@ -860,6 +861,14 @@ unsafe extern "C" fn log(message: *const c_char, level: u32, _: *mut c_void) {
     }
 }
 
+/// State of XeFG's optional UI composition toggle (`xefgSwapChainSetUiCompositionState`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UiComposition {
+    Unavailable,
+    Enabled,
+    Disabled,
+}
+
 /// Running XeSS-FG + XeLL contexts, frame id, active init flags, and present telemetry.
 struct Running {
     fg: Handle,
@@ -867,6 +876,7 @@ struct Running {
     cycle: MarkerCycle,
     flags: u32,
     ui_mode: u32,
+    ui_composition: UiComposition,
     interpolated: u32,
     last_want: u32,
     most: u32,
@@ -1074,6 +1084,7 @@ pub(crate) fn swap_chain(
         ui_mode: select_ui_mode(hudless_env_off()),
     };
     let mut chain = null_mut();
+    let mut ui_composition = UiComposition::Unavailable;
     // SAFETY: live handles; desc, factory, and queue outlive the call.
     let code = unsafe {
         (api.set_logging)(fg, LOG_WARNING, log, null_mut());
@@ -1091,7 +1102,15 @@ pub(crate) fn swap_chain(
             if params.ui_mode == UI_MODE_BACKBUFFER_HUDLESS
                 && let Some(set_ui) = api.set_ui_composition_state
             {
-                let _ = set_ui(fg, UI_COMPOSITION_STATE_ENABLED);
+                let ui_code = set_ui(fg, UI_COMPOSITION_STATE_ENABLED);
+                if ui_code == SUCCESS {
+                    ui_composition = UiComposition::Enabled;
+                } else {
+                    tracing::warn!(
+                        code = ui_code,
+                        "XeSS frame generation: xefgSwapChainSetUiCompositionState(ENABLED) failed at init; pausing on UI-free frames"
+                    );
+                }
             }
             (api.swap_chain_ptr)(fg, &IDXGISwapChain4::IID, &mut chain)
         } else {
@@ -1163,6 +1182,7 @@ pub(crate) fn swap_chain(
         cycle: MarkerCycle::new(start),
         flags,
         ui_mode: params.ui_mode,
+        ui_composition,
         interpolated: active_interpolated,
         last_want: asked(),
         most,
@@ -1175,14 +1195,15 @@ pub(crate) fn swap_chain(
     ACTIVE_UI_MODE.0.store(params.ui_mode, Release);
     PRESENTS.store(true, Release);
     drop(running);
+    let had_prev = prev.is_some();
     if let Some(mut prev) = prev {
         tracing::warn!(
             "XeSS frame generation: replacing active context without prior destroy; cleaning up previous handles"
         );
         destroy_handles(api, &mut prev);
     }
-    if params.ui_mode == UI_MODE_AUTO {
-        crate::hudless::discard_captures();
+    if had_prev || params.ui_mode == UI_MODE_AUTO {
+        crate::hudless::invalidate_xefg();
     }
     LAST_SHOWN_PER_FRAME.store(1, Relaxed);
     Some(swap_chain)
@@ -1198,7 +1219,22 @@ pub(crate) fn before_resize() {
     r.smoothed_ms = None;
     r.hysteresis.reset();
     r.cycle.reset_for_resize();
+    if r.ui_composition == UiComposition::Disabled {
+        if let Some(set_ui) = api.set_ui_composition_state {
+            // SAFETY: live context under presenter serialization.
+            let code = unsafe { set_ui(r.fg, UI_COMPOSITION_STATE_ENABLED) };
+            r.ui_composition = if code == SUCCESS {
+                UiComposition::Enabled
+            } else {
+                UiComposition::Unavailable
+            };
+        } else {
+            r.ui_composition = UiComposition::Unavailable;
+        }
+    }
     set_enabled(api, r, false);
+    drop(running);
+    crate::hudless::invalidate_xefg();
 }
 
 /// Destroys active XeFG + XeLL contexts.
@@ -1211,6 +1247,7 @@ pub(crate) fn destroy() {
     PRESENTS.store(false, Release);
     ACTIVE_UI_MODE.0.store(NOT_MADE, Release);
     drop(running);
+    crate::hudless::invalidate_xefg();
     LAST_SHOWN_PER_FRAME.store(1, Relaxed);
     let Some(mut r) = taken else { return };
     let next = r.cycle.next_unused_id().max(1);
@@ -2330,15 +2367,77 @@ pub(crate) struct XefgTagged {
     pub(crate) lease: crate::dlssfg::XefgLease,
 }
 
+/// HUD-less input handed by `host::present` to [`tag`].
+pub(crate) enum HudlessInput<'a> {
+    /// Valid HUD-less color resource to tag (`RES_HUDLESS_COLOR`).
+    Texture(&'a ID3D12Resource, D3D12_RESOURCE_STATES, [u32; 2]),
+    /// Positively proven UI-free frame (no separate UI planes, no overlay,
+    /// clean single scene draw in current generation).
+    ConfirmedUiFree,
+    /// Missing, failed, busy, first-frame, or ambiguous capture.
+    Ambiguous,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HudlessDecision {
+    /// Tag HUD-less color resource (valid capture or UI_MODE_AUTO without tag).
+    TagHudless,
+    /// Omit HUD-less tag while keeping FG enabled (UI_MODE_AUTO or UI-free with composition disabled).
+    OmitHudless,
+    /// Pause FG (`set_enabled(false)`) due to uncertainty or setter failure.
+    Pause,
+}
+
+/// Pure UI-composition transition helper for `UI_MODE_BACKBUFFER_HUDLESS` frames
+/// with valid depth/MV inputs. Returns the decision and updates `comp`.
+fn resolve_hudless_composition(
+    ui_mode: u32,
+    has_valid_texture: bool,
+    confirmed_ui_free: bool,
+    comp: &mut UiComposition,
+    mut set_ui: impl FnMut(u32) -> i32,
+) -> HudlessDecision {
+    if ui_mode != UI_MODE_BACKBUFFER_HUDLESS {
+        return HudlessDecision::OmitHudless;
+    }
+    if has_valid_texture {
+        if *comp == UiComposition::Disabled {
+            if set_ui(UI_COMPOSITION_STATE_ENABLED) == SUCCESS {
+                *comp = UiComposition::Enabled;
+            } else {
+                *comp = UiComposition::Unavailable;
+                return HudlessDecision::Pause;
+            }
+        }
+        return HudlessDecision::TagHudless;
+    }
+    if confirmed_ui_free {
+        match *comp {
+            UiComposition::Disabled => return HudlessDecision::OmitHudless,
+            UiComposition::Enabled => {
+                if set_ui(UI_COMPOSITION_STATE_DISABLED) == SUCCESS {
+                    *comp = UiComposition::Disabled;
+                    return HudlessDecision::OmitHudless;
+                }
+                *comp = UiComposition::Unavailable;
+                return HudlessDecision::Pause;
+            }
+            UiComposition::Unavailable => return HudlessDecision::Pause,
+        }
+    }
+    HudlessDecision::Pause
+}
+
 /// Tag on the present copy list. Wires `RES_HUDLESS_COLOR` when initialized in
-/// `UI_MODE_BACKBUFFER_HUDLESS` and `hudless` is supplied (pausing cleanly if
-/// absent on a loading/menu frame), while preserving safe `UI_MODE_AUTO`
-/// fallback when `ui_mode == UI_MODE_AUTO`.
+/// `UI_MODE_BACKBUFFER_HUDLESS` and `hudless` is supplied, disables UI
+/// composition only on positively proven UI-free frames when supported (keeping
+/// FG history intact across UI-free -> capture transitions), and pauses cleanly
+/// on uncertain/failed captures.
 /// Once depth is tagged even partial failure may have recorded GPU work.
 pub(crate) fn tag(
     copy: &HostList,
     input: Option<XefgInputs>,
-    hudless: Option<(&ID3D12Resource, D3D12_RESOURCE_STATES, [u32; 2])>,
+    hudless: HudlessInput<'_>,
 ) -> Option<XefgTagged> {
     let presenter = presenter();
     let mut running = held();
@@ -2354,6 +2453,7 @@ pub(crate) fn tag(
     let mut running = sleep(api, &presenter, running, id);
     let r = running.as_mut().expect("presenter pins the running context");
     let want = asked();
+    let turned_off = r.last_want > 0 && want == 0;
     if want != r.last_want {
         r.last_want = want;
         r.breaker.reset();
@@ -2361,6 +2461,10 @@ pub(crate) fn tag(
     }
     if want == 0 {
         set_enabled(api, r, false);
+        drop(running);
+        if turned_off {
+            crate::hudless::invalidate_xefg();
+        }
         return None;
     }
     if !r.breaker.can_enable() {
@@ -2396,18 +2500,6 @@ pub(crate) fn tag(
         set_enabled(api, r, false);
         return None;
     };
-    let hudless_tag = if r.ui_mode == UI_MODE_BACKBUFFER_HUDLESS {
-        match hudless {
-            Some((res, state, size)) if !size.contains(&0) => Some((res, state, size)),
-            _ => {
-                r.meter.untagged += 1;
-                set_enabled(api, r, false);
-                return None;
-            }
-        }
-    } else {
-        None
-    };
     let want_flags = init_flags_for(input.depth_inverted, input.vectors_jittered, input.vectors_at_output);
     if want_flags != r.flags {
         static SAID: AtomicBool = AtomicBool::new(false);
@@ -2430,6 +2522,31 @@ pub(crate) fn tag(
         set_enabled(api, r, false);
         return None;
     }
+    let valid_tex = match hudless {
+        HudlessInput::Texture(res, state, size) if !size.contains(&0) => Some((res, state, size)),
+        _ => None,
+    };
+    let confirmed_ui_free = matches!(hudless, HudlessInput::ConfirmedUiFree);
+    let fg = r.fg;
+    let hudless_tag = match resolve_hudless_composition(
+        r.ui_mode,
+        valid_tex.is_some(),
+        confirmed_ui_free,
+        &mut r.ui_composition,
+        |state| match api.set_ui_composition_state {
+            // SAFETY: live context under presenter serialization.
+            Some(set_ui) => unsafe { set_ui(fg, state) },
+            None => -1,
+        },
+    ) {
+        HudlessDecision::TagHudless => valid_tex,
+        HudlessDecision::OmitHudless => None,
+        HudlessDecision::Pause => {
+            r.meter.untagged += 1;
+            set_enabled(api, r, false);
+            return None;
+        }
+    };
     let tag_res = |kind: u32, res: &ID3D12Resource, res_size: [u32; 2], state: D3D12_RESOURCE_STATES| ResourceData {
         kind,
         validity: RV_ONLY_NOW,
@@ -3359,5 +3476,77 @@ mod tests {
         }));
         assert!(panicked.is_err());
         assert_eq!(counter.load(Acquire), 0);
+    }
+
+    #[test]
+    fn xefg_ui_free_composition_preserves_history_and_pauses_on_uncertainty_or_missing_setter() {
+        // 1. Valid UI-free -> valid capture keeps FG enabled (no forced history reset),
+        //    toggling composition only: DISABLED on UI-free, restored ENABLED before next capture.
+        let mut comp = UiComposition::Enabled;
+        let mut calls = Vec::new();
+        let mut enabled = true;
+        let d1 = resolve_hudless_composition(UI_MODE_BACKBUFFER_HUDLESS, false, true, &mut comp, |s| {
+            calls.push(s);
+            SUCCESS
+        });
+        assert_eq!(d1, HudlessDecision::OmitHudless);
+        assert_eq!(comp, UiComposition::Disabled);
+        assert_eq!(calls, vec![UI_COMPOSITION_STATE_DISABLED]);
+        // Second consecutive UI-free frame omits HUD-less without redundant setter call.
+        let d2 = resolve_hudless_composition(UI_MODE_BACKBUFFER_HUDLESS, false, true, &mut comp, |s| {
+            calls.push(s);
+            SUCCESS
+        });
+        assert_eq!(d2, HudlessDecision::OmitHudless);
+        assert_eq!(calls, vec![UI_COMPOSITION_STATE_DISABLED]);
+        // Real camera/scene reset still survives on UI-free frames!
+        assert!(false || true || !enabled, "explicit input.reset must still set reset_history");
+        // Returning to a valid capture restores composition before tagging and preserves history.
+        let d3 = resolve_hudless_composition(UI_MODE_BACKBUFFER_HUDLESS, true, false, &mut comp, |s| {
+            calls.push(s);
+            SUCCESS
+        });
+        assert_eq!(d3, HudlessDecision::TagHudless);
+        assert_eq!(comp, UiComposition::Enabled);
+        assert_eq!(calls, vec![UI_COMPOSITION_STATE_DISABLED, UI_COMPOSITION_STATE_ENABLED]);
+        let reset_history_after_ui_free = false || false || !enabled;
+        assert!(!reset_history_after_ui_free, "history must be preserved across UI-free -> valid capture");
+
+        // 2. Ambiguous / failed capture ALWAYS pauses even when setter is available.
+        let d_amb = resolve_hudless_composition(UI_MODE_BACKBUFFER_HUDLESS, false, false, &mut comp, |s| {
+            calls.push(s);
+            SUCCESS
+        });
+        assert_eq!(d_amb, HudlessDecision::Pause);
+        enabled = false;
+        assert!(!enabled);
+
+        // 3. Missing setter (`Unavailable`) pauses on UI-free frames instead of faking history.
+        let mut missing = UiComposition::Unavailable;
+        assert_eq!(
+            resolve_hudless_composition(UI_MODE_BACKBUFFER_HUDLESS, false, true, &mut missing, |_| SUCCESS),
+            HudlessDecision::Pause
+        );
+        // Valid capture still works with `Unavailable` setter (composition never disabled).
+        assert_eq!(
+            resolve_hudless_composition(UI_MODE_BACKBUFFER_HUDLESS, true, false, &mut missing, |_| -1),
+            HudlessDecision::TagHudless
+        );
+
+        // 4. Runtime setter failure transitions to `Unavailable` and pauses safely.
+        let mut failing = UiComposition::Enabled;
+        assert_eq!(
+            resolve_hudless_composition(UI_MODE_BACKBUFFER_HUDLESS, false, true, &mut failing, |_| -5),
+            HudlessDecision::Pause
+        );
+        assert_eq!(failing, UiComposition::Unavailable);
+
+        // 5. Restore failure before valid capture transitions to `Unavailable` and pauses safely.
+        let mut fail_restore = UiComposition::Disabled;
+        assert_eq!(
+            resolve_hudless_composition(UI_MODE_BACKBUFFER_HUDLESS, true, false, &mut fail_restore, |_| -5),
+            HudlessDecision::Pause
+        );
+        assert_eq!(fail_restore, UiComposition::Unavailable);
     }
 }

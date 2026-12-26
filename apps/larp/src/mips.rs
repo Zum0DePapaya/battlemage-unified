@@ -331,6 +331,16 @@ impl Class {
     fn first(self, k: u32) -> u32 {
         self.entries().wrapping_sub(k)
     }
+    /// Checked variant of [`Self::first`]: validates `1 <= k <= E` and that the
+    /// resulting entry lies within the class entry's 4-slot offset/pages tables.
+    fn checked_first(self, k: u32) -> Option<u32> {
+        let entries = self.entries();
+        if k == 0 || k > entries {
+            return None;
+        }
+        let entry = entries - k;
+        (entry < 4).then_some(entry)
+    }
     /// The level entry's offset and pages in the full layout (4 KiB units).
     fn offset(self, entry: u32) -> u16 {
         self.word(24 + 2 * entry as usize)
@@ -598,12 +608,51 @@ fn release_in_place(handle: u64) {
 }
 
 /// The in-place handle `handle` holds the levels from entry `first` on.
-fn set_levels(handle: u64, first: u32) {
+/// Returns `Some(end)` (exclusive title level) when an earlier gap should be
+/// re-read on this growth.
+fn set_levels(handle: u64, first: u32) -> Option<u32> {
     if layer::is_handle(handle) {
-        layer::set_levels(handle, first);
+        layer::set_levels(handle, first)
     } else {
         warn(Warn::NotHandle, || format!("an in-place texture's memory is no handle ({handle:#x})"));
+        None
     }
+}
+
+/// Effective held level count for an in-place growth when the layer reports an
+/// optional exclusive repair end level `end`.
+fn growth_from(entries: u32, cur: u32, end: Option<u32>) -> u32 {
+    end.map_or(cur, |e| entries.saturating_sub(e).min(cur))
+}
+
+/// Validates an expanded single-slice byte range `(to, bytes)` against the
+/// class's range size without wrapping arithmetic.
+fn validated_single_slice_range(
+    to_pages: u16,
+    start_pages: u16,
+    last_offset: u16,
+    last_pages: u16,
+    class_size: u32,
+) -> Option<(u32, u32)> {
+    let to = u32::from(to_pages).checked_shl(12)?;
+    let end_pages = u32::from(last_offset).checked_add(u32::from(last_pages))?;
+    let span_pages = end_pages.checked_sub(u32::from(start_pages))?;
+    let bytes = span_pages.checked_shl(12)?;
+    if bytes == 0 || u64::from(to).checked_add(u64::from(bytes))? > u64::from(class_size) {
+        return None;
+    }
+    Some((to, bytes))
+}
+
+/// Validates a multi-slice expanded read offset + length against `class_size`.
+fn validated_slice_read(offset_pages: u16, slice: u32, stride_pages: u16, part: u32, class_size: u32) -> Option<u32> {
+    let slice_pages = slice.checked_mul(u32::from(stride_pages))?;
+    let to_pages = u32::from(offset_pages).checked_add(slice_pages)?;
+    let to = to_pages.checked_shl(12)?;
+    if u64::from(to).checked_add(u64::from(part))? > u64::from(class_size) {
+        return None;
+    }
+    Some(to)
 }
 
 /// In place of `tex_mip_residency_update_q(job) -> issued seq` 0x140122CE0,
@@ -801,25 +850,51 @@ fn commit_levels(t: &At, texinfo: usize, entry: Entry) {
         layer::issued(handle);
         return;
     }
-    let (handle, held) = if cur == 0 {
+    let (handle, held, expanded) = if cur == 0 {
         // 0x1443C48F5: the first residency, in place.
         slot_takes(t, slot, entry.memory());
-        (self::memory(slot.texture()), 0)
+        (self::memory(slot.texture()), 0, false)
     } else if n < cur {
         // 0x1443C4945: in place -> in place, the slot texture's handle grows.
         let handle = self::memory(slot.texture());
-        set_levels(handle, class.first(w));
-        (handle, cur)
+        let end = set_levels(handle, class.first(w));
+        let candidate = growth_from(class.entries(), cur, end);
+        let (held, expanded) = if candidate < cur {
+            let bounds_ok = class.checked_first(candidate + 1).is_some()
+                && class.checked_first(w).is_some();
+            if bounds_ok {
+                (candidate, true)
+            } else {
+                (cur, false)
+            }
+        } else {
+            (cur, false)
+        };
+        (handle, held, expanded)
     } else {
         // 0x1443C48C1: whole -> in place, every level into the new handle.
-        (entry.memory(), 0)
+        (entry.memory(), 0, false)
     };
     // The layer may have the new level set on the card: then no read.
     let wants = layer::wants_reads(handle);
     // 0x1443C4962
+    let slices = class.slices();
+    let held = if expanded && slices == 1 {
+        let next = class.first(held + 1);
+        let start = if held == 0 { 0 } else { class.offset(next) };
+        let last = class.first(w);
+        if validated_single_slice_range(class.offset(next), start, class.offset(last), class.pages(last), class.size())
+            .is_some()
+        {
+            held
+        } else {
+            cur
+        }
+    } else {
+        held
+    };
     let next = class.first(held + 1);
     let start = if held == 0 { 0 } else { class.offset(next) };
-    let slices = class.slices();
     if slices != 0 {
         let to = u32::from(class.offset(next)) << 12;
         let last = class.first(w);
@@ -842,8 +917,19 @@ fn commit_levels(t: &At, texinfo: usize, entry: Entry) {
             if slices != 0 {
                 let part = level & 0xFFF_0000;
                 let mut from = 0u32;
+                let repaired_level = expanded && k <= cur;
                 for slice in 0..u32::from(slices) {
-                    let to = u32::from(class.offset(at)).wrapping_add(slice.wrapping_mul(u32::from(class.stride()))) << 12;
+                    let to = if repaired_level {
+                        let Some(valid_to) =
+                            validated_slice_read(class.offset(at), slice, class.stride(), part, class.size())
+                        else {
+                            from = from.wrapping_add(part);
+                            continue;
+                        };
+                        valid_to
+                    } else {
+                        u32::from(class.offset(at)).wrapping_add(slice.wrapping_mul(u32::from(class.stride()))) << 12
+                    };
                     // 0x1443C4B41
                     t.read_for(handle, wants, texinfo, at, from, to, part);
                     from = from.wrapping_add(part);
@@ -897,7 +983,7 @@ fn drop_levels(t: &At, texinfo: usize, entry: Entry, counter: &mut i32) {
     } else {
         // 0x1443C4F6D: in place, to fewer.
         let handle = self::memory(slot.texture());
-        set_levels(handle, class.first(w));
+        let _ = set_levels(handle, class.first(w));
         layer::issued(handle);
         if u32::from(slot.resident()) > w {
             slot.set_resident(w);
@@ -2755,5 +2841,52 @@ mod row_tests {
         let recovered = rows_memory(handle, 32);
         layer::field_names(handle, false);
         assert_eq!(&*recovered, bytes.as_slice());
+    }
+
+    #[test]
+    fn growth_from_matrix_and_expanded_bounds() {
+        for (end, expected) in [
+            (None, 3),
+            (Some(5), 1),
+            (Some(4), 2),
+            (Some(6), 0),
+            (Some(9), 0),
+            (Some(2), 3),
+        ] {
+            assert_eq!(growth_from(6, 3, end), expected, "end={end:?}");
+        }
+
+        // Valid single-slice expanded range inside class size.
+        assert_eq!(validated_single_slice_range(0, 0, 4, 8, 12 << 12), Some((0, 12 << 12)));
+        assert_eq!(validated_single_slice_range(2, 2, 4, 4, 8 << 12), Some((2 << 12, 6 << 12)));
+        // Overflowing or out-of-range expanded single-slice reads are rejected.
+        assert_eq!(validated_single_slice_range(2, 2, 4, 4, 7 << 12), None);
+        assert_eq!(validated_single_slice_range(6, 6, 4, 1, 16 << 12), None);
+        assert_eq!(validated_single_slice_range(0, 0, 0, 0, 16 << 12), None);
+
+        // Multi-slice expanded read validation against class size.
+        assert_eq!(validated_slice_read(1, 2, 4, 4 << 12, 13 << 12), Some(9 << 12));
+        assert_eq!(validated_slice_read(1, 2, 4, 4 << 12, 12 << 12), None);
+
+        // Class checked_first rejects wrapping and out-of-table indices.
+        let mut raw = [0u8; 56];
+        // key = 0, d1 = 4 -> entries = 4
+        raw[4..8].copy_from_slice(&4u32.to_le_bytes());
+        let class = Class(raw.as_ptr() as usize);
+        assert_eq!(class.entries(), 4);
+        assert_eq!(class.checked_first(0), None);
+        assert_eq!(class.checked_first(5), None);
+        assert_eq!(class.checked_first(1), Some(3));
+        assert_eq!(class.checked_first(4), Some(0));
+
+        // key >= 0x1000_0000 with d1 = 5 -> entries = 6; k=1 gives entry 5 >= 4 (rejected).
+        raw[0..4].copy_from_slice(&0x1000_0000u32.to_le_bytes());
+        raw[4..8].copy_from_slice(&5u32.to_le_bytes());
+        let wide = Class(raw.as_ptr() as usize);
+        assert_eq!(wide.entries(), 6);
+        assert_eq!(wide.checked_first(1), None);
+        assert_eq!(wide.checked_first(2), None);
+        assert_eq!(wide.checked_first(3), Some(3));
+        assert_eq!(wide.checked_first(6), Some(0));
     }
 }
