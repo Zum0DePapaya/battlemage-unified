@@ -16038,6 +16038,141 @@ impl<'a> Lower<'a> {
         })
     }
 
+    /// Gate 6 §4 audited f32 float-class predicate plans for `v_cmp_class_f32`
+    /// with unmodified f32 input bits (`!abs && !neg`) and constant `mask & 0x3ff`.
+    /// Returns `None` for unmatched masks without mutating the module so the caller
+    /// falls through cleanly to the software bit-extraction chain.
+    fn class_f32_const(&mut self, f: V, mask: u32) -> Option<V> {
+        #[derive(Clone, Copy)]
+        enum Plan {
+            Const(bool),
+            Special(u32),
+            SpecialOrEq(u32, u32),
+            BitsRange(u32, u32),
+            MagRange(u32, u32),
+        }
+        fn direct(m: u32) -> Option<Plan> {
+            Some(match m {
+                0x000 => Plan::Const(false),
+                0x3FF => Plan::Const(true),
+                // DXIL isSpecialFloat.f32 opcodes 8..=11 (FTZ- and SNaN-quieting-invariant).
+                0x003 => Plan::Special(8),  // SNaN | QNaN
+                0x204 => Plan::Special(9),  // +Inf | -Inf
+                0x1F8 => Plan::Special(10), // ±0 | ±denorm | ±normal (finite)
+                0x108 => Plan::Special(11), // ±normal
+                // Exact single-inf ORs with aggregate NaN.
+                0x007 => Plan::SpecialOrEq(8, 0xFF80_0000), // NaN | -Inf
+                0x203 => Plan::SpecialOrEq(8, 0x7F80_0000), // NaN | +Inf
+                // Exact integer bit-range tests on magnitude `m = x & 0x7fff_ffff`.
+                0x001 => Plan::MagRange(0x7F80_0001, 0x7FBF_FFFF), // SNaN
+                0x002 => Plan::MagRange(0x7FC0_0000, 0x7FFF_FFFF), // QNaN
+                0x060 => Plan::MagRange(0x0000_0000, 0x0000_0000), // ±0 (NEVER float ==)
+                0x090 => Plan::MagRange(0x0000_0001, 0x007F_FFFF), // ±denormal
+                0x0F0 => Plan::MagRange(0x0000_0000, 0x007F_FFFF), // ±0 | ±denormal
+                0x198 => Plan::MagRange(0x0000_0001, 0x7F7F_FFFF), // ±denormal | ±normal
+                0x30C => Plan::MagRange(0x0080_0000, 0x7F80_0000), // ±normal | ±Inf
+                0x205 => Plan::MagRange(0x7F80_0000, 0x7FBF_FFFF), // ±Inf | SNaN
+                0x39C => Plan::MagRange(0x0000_0001, 0x7F80_0000), // ±denorm | ±normal | ±Inf
+                0x30D => Plan::MagRange(0x0080_0000, 0x7FBF_FFFF), // ±normal | ±Inf | SNaN
+                0x39D => Plan::MagRange(0x0000_0001, 0x7FBF_FFFF), // ±denorm | ±normal | ±Inf | SNaN
+                // Exact integer bit-range tests on raw u32 bits `x` (positive half).
+                0x040 => Plan::BitsRange(0x0000_0000, 0x0000_0000), // +0
+                0x080 => Plan::BitsRange(0x0000_0001, 0x007F_FFFF), // +denormal
+                0x100 => Plan::BitsRange(0x0080_0000, 0x7F7F_FFFF), // +normal
+                0x200 => Plan::BitsRange(0x7F80_0000, 0x7F80_0000), // +Inf
+                0x0C0 => Plan::BitsRange(0x0000_0000, 0x007F_FFFF), // +0 | +denormal
+                0x180 => Plan::BitsRange(0x0000_0001, 0x7F7F_FFFF), // +denormal | +normal
+                0x300 => Plan::BitsRange(0x0080_0000, 0x7F80_0000), // +normal | +Inf
+                0x1C0 => Plan::BitsRange(0x0000_0000, 0x7F7F_FFFF), // +finite
+                0x380 => Plan::BitsRange(0x0000_0001, 0x7F80_0000), // +nonzero non-NaN
+                0x3C0 => Plan::BitsRange(0x0000_0000, 0x7F80_0000), // +non-NaN
+                // Exact integer bit-range tests on raw u32 bits `x` (negative half).
+                0x020 => Plan::BitsRange(0x8000_0000, 0x8000_0000), // -0
+                0x010 => Plan::BitsRange(0x8000_0001, 0x807F_FFFF), // -denormal
+                0x008 => Plan::BitsRange(0x8080_0000, 0xFF7F_FFFF), // -normal
+                0x004 => Plan::BitsRange(0xFF80_0000, 0xFF80_0000), // -Inf
+                0x030 => Plan::BitsRange(0x8000_0000, 0x807F_FFFF), // -0 | -denormal
+                0x018 => Plan::BitsRange(0x8000_0001, 0xFF7F_FFFF), // -denormal | -normal
+                0x00C => Plan::BitsRange(0x8080_0000, 0xFF80_0000), // -normal | -Inf
+                0x038 => Plan::BitsRange(0x8000_0000, 0xFF7F_FFFF), // -finite
+                0x01C => Plan::BitsRange(0x8000_0001, 0xFF80_0000), // -nonzero non-NaN
+                0x03C => Plan::BitsRange(0x8000_0000, 0xFF80_0000), // -non-NaN
+                _ => return None,
+            })
+        }
+
+        let mask = mask & 0x3FF;
+        let (plan, invert) = if let Some(p) = direct(mask) {
+            (p, false)
+        } else if let Some(p) = direct((!mask) & 0x3FF) {
+            (p, true)
+        } else {
+            return None;
+        };
+
+        let c = self.cur;
+        let emit_range = |l: &mut Self, v: V, lo: u32, hi: u32, max_v: u32, inv: bool| -> V {
+            if lo == hi {
+                let kv = l.s.m.i32(lo);
+                l.s.m.cmp(c, if inv { pred::NE } else { pred::EQ }, v, kv)
+            } else if lo == 0 {
+                let khi = l.s.m.i32(hi);
+                l.s.m.cmp(c, if inv { pred::IUGT } else { pred::IULE }, v, khi)
+            } else if hi == max_v {
+                let klo = l.s.m.i32(lo);
+                l.s.m.cmp(c, if inv { pred::IULT } else { pred::IUGE }, v, klo)
+            } else {
+                let klo = l.s.m.i32(lo);
+                let d = l.s.m.bin(c, Bin::Sub, v, klo);
+                let span = l.s.m.i32(hi - lo);
+                l.s.m.cmp(c, if inv { pred::IUGT } else { pred::IULE }, d, span)
+            }
+        };
+
+        let r = match plan {
+            Plan::Const(b) => self.s.m.bool(b ^ invert),
+            Plan::Special(op) => {
+                let i1 = self.s.m.int(1);
+                let sp = self
+                    .s
+                    .op(c, "isSpecialFloat.f32", Attr::ReadNone, i1, op, &[f]);
+                if invert {
+                    let yes = self.s.m.bool(true);
+                    self.s.m.bin(c, Bin::Xor, sp, yes)
+                } else {
+                    sp
+                }
+            }
+            Plan::SpecialOrEq(op, eq_bits) => {
+                let i1 = self.s.m.int(1);
+                let sp = self
+                    .s
+                    .op(c, "isSpecialFloat.f32", Attr::ReadNone, i1, op, &[f]);
+                let x = self.as_int(f);
+                let kv = self.s.m.i32(eq_bits);
+                let eq = self.s.m.cmp(c, pred::EQ, x, kv);
+                let r = self.s.m.bin(c, Bin::Or, sp, eq);
+                if invert {
+                    let yes = self.s.m.bool(true);
+                    self.s.m.bin(c, Bin::Xor, r, yes)
+                } else {
+                    r
+                }
+            }
+            Plan::BitsRange(lo, hi) => {
+                let x = self.as_int(f);
+                emit_range(self, x, lo, hi, u32::MAX, invert)
+            }
+            Plan::MagRange(lo, hi) => {
+                let x = self.as_int(f);
+                let abs_mask = self.s.m.i32(0x7FFF_FFFF);
+                let m = self.s.m.bin(c, Bin::And, x, abs_mask);
+                emit_range(self, m, lo, hi, 0x7FFF_FFFF, invert)
+            }
+        };
+        Some(r)
+    }
+
     fn compare(&mut self, inst: &Inst, rest: &str) -> Result<(), Why> {
         let (op, ty) = rest.rsplit_once('_').ok_or("a compare")?;
         let c = self.cur;
@@ -16046,7 +16181,7 @@ impl<'a> Lower<'a> {
                 // Bit k of src1 tests class k: signalling NaN, quiet NaN,
                 // -inf, -normal, -denormal, -0, +0, +denormal, +normal, +inf.
                 let f16 = ty == "f16";
-                let x = if f16 {
+                let (x, mask) = if f16 {
                     let Fields::Valu(v) = &inst.fields else {
                         unreachable!()
                     };
@@ -16059,12 +16194,26 @@ impl<'a> Lower<'a> {
                         let s = self.s.m.i32(0x8000);
                         h = self.s.m.bin(c, Bin::Xor, h, s);
                     }
-                    h
+                    (h, self.src(inst, 1)?)
                 } else {
-                    let x = self.fsrc(inst, 0)?;
-                    self.as_int(x)
+                    let f = self.fsrc(inst, 0)?;
+                    let Fields::Valu(v) = &inst.fields else {
+                        unreachable!()
+                    };
+                    if intel_xe2_idiom_gate() && v.abs & 1 == 0 && v.neg & 1 == 0 {
+                        let mask = self.src(inst, 1)?;
+                        if let Some(raw_mask) = self.s.m.int_value(mask)
+                            && let Some(r) = self.class_f32_const(f, (raw_mask as u32) & 0x3FF)
+                        {
+                            self.lane_bits_for(inst, r);
+                            return Ok(());
+                        }
+                        (self.as_int(f), mask)
+                    } else {
+                        let x = self.as_int(f);
+                        (x, self.src(inst, 1)?)
+                    }
                 };
-                let mask = self.src(inst, 1)?;
                 let k = |l: &mut Self, v: u32| l.s.m.i32(v);
                 let (exp_sh, sign_sh, exp_mask, mant_mask, quiet_bit) = if f16 {
                     (10, 15, 0x1F, 0x03FF, 0x0200)
@@ -24013,6 +24162,7 @@ mod gate6_xe2_idiom_tests {
                                     _ => panic!("unsupported unary.f32 op {op}"),
                                 }
                             }
+                            "dx.op.quadReadLaneAt.i32" => EvalVal::I32(args[1].as_u32()),
                             other => panic!("unsupported dxil call {other}"),
                         };
                         if !is_void {
@@ -24731,6 +24881,562 @@ mod gate6_xe2_idiom_tests {
                     }
                 }
             }
+        }
+    }
+
+    /// Evaluates a single-block DXIL module across a batch of `[u32; 4]` user-data inputs
+    /// by decoding the bitcode stream once, avoiding repeated bitcode parsing in exhaustive
+    /// 1,024-mask sweeps.
+    fn eval_dxil_batch(dxil: &[u8], cases: &[[u32; 4]], ftz: bool) -> Vec<u32> {
+        let mut types: Vec<BcTy> = Vec::new();
+        let mut globals_and_funcs: usize = 0;
+        let mut const_ty = BcTy::Other;
+        let mut consts: Vec<EvalVal> = Vec::new();
+        let mut symtab: std::collections::HashMap<usize, String> = std::collections::HashMap::new();
+        let mut recs: Vec<(u64, Vec<u64>)> = Vec::new();
+
+        dxil_records(dxil, |blk, code, ops| match blk {
+            Some(17) => {
+                if code == 1 || code == 19 {
+                    return;
+                }
+                let ty = match code {
+                    2 => BcTy::Void,
+                    3 => BcTy::F32,
+                    7 => match ops[0] {
+                        1 => BcTy::I1,
+                        8 => BcTy::I8,
+                        32 => BcTy::I32,
+                        64 => BcTy::I64,
+                        _ => BcTy::Other,
+                    },
+                    21 => BcTy::Func(ops[1] as usize),
+                    _ => BcTy::Other,
+                };
+                types.push(ty);
+            }
+            Some(8) => {
+                if code == 7 || code == 8 {
+                    globals_and_funcs += 1;
+                }
+            }
+            Some(11) => match code {
+                1 => const_ty = types[ops[0] as usize],
+                3 | 7 => consts.push(EvalVal::Opaque),
+                4 => {
+                    let v = decode_svbr(ops[0]);
+                    consts.push(match const_ty {
+                        BcTy::I1 => EvalVal::I1(v != 0),
+                        BcTy::I64 => EvalVal::I64(v as u64),
+                        _ => EvalVal::I32(v as u32),
+                    });
+                }
+                6 => consts.push(EvalVal::F32(ops[0] as u32)),
+                _ => {}
+            },
+            Some(14) => {
+                if code == 1 && ops.len() > 1 {
+                    let s: String = ops[1..].iter().map(|&c| c as u8 as char).collect();
+                    symtab.insert(ops[0] as usize, s);
+                }
+            }
+            Some(12) => {
+                if code != 1 && !matches!(code, 10 | 11 | 12 | 15) {
+                    recs.push((code, ops.to_vec()));
+                }
+            }
+            _ => {}
+        });
+
+        let flush = |bits: u32| -> f32 {
+            if ftz && (bits & 0x7F80_0000 == 0) && (bits & 0x007F_FFFF != 0) {
+                f32::from_bits(bits & 0x8000_0000)
+            } else {
+                f32::from_bits(bits)
+            }
+        };
+
+        let mut base_values = vec![EvalVal::Opaque; globals_and_funcs];
+        base_values.extend_from_slice(&consts);
+        let mut values = Vec::with_capacity(base_values.len() + recs.len());
+        let mut out = Vec::with_capacity(cases.len());
+
+        for &user_data in cases {
+            values.clear();
+            values.extend_from_slice(&base_values);
+            let mut stored: Option<u32> = None;
+            for (code, ops) in &recs {
+                let id = values.len();
+                let arg = |rel: u64| values[id - rel as usize];
+                match *code {
+                    2 => {
+                        let (a, b, op) = (arg(ops[0]), arg(ops[1]), ops[2]);
+                        let r = match (a, b) {
+                            (EvalVal::I1(x), EvalVal::I1(y)) => EvalVal::I1(match op {
+                                10 => x & y,
+                                11 => x | y,
+                                12 => x ^ y,
+                                _ => panic!("unsupported i1 binop {op}"),
+                            }),
+                            (EvalVal::I32(x), EvalVal::I32(y)) => EvalVal::I32(match op {
+                                0 => x.wrapping_add(y),
+                                1 => x.wrapping_sub(y),
+                                2 => x.wrapping_mul(y),
+                                7 => x.wrapping_shl(y & 31),
+                                8 => x.wrapping_shr(y & 31),
+                                9 => ((x as i32).wrapping_shr(y & 31)) as u32,
+                                10 => x & y,
+                                11 => x | y,
+                                12 => x ^ y,
+                                _ => panic!("unsupported i32 binop {op}"),
+                            }),
+                            (EvalVal::F32(x), EvalVal::F32(y)) => {
+                                let (fx, fy) = (flush(x), flush(y));
+                                let rf = match op {
+                                    0 => fx + fy,
+                                    1 => fx - fy,
+                                    2 => fx * fy,
+                                    _ => panic!("unsupported f32 binop {op}"),
+                                };
+                                EvalVal::F32(rf.to_bits())
+                            }
+                            other => panic!("mismatched binop {op}: {other:?}"),
+                        };
+                        values.push(r);
+                    }
+                    3 => {
+                        let (v, to, op) = (arg(ops[0]), types[ops[1] as usize], ops[2]);
+                        let r = match (op, to) {
+                            (1, BcTy::I32) => EvalVal::I32(v.as_u32()),
+                            (2, BcTy::I32) => EvalVal::I32(if v.as_bool() { u32::MAX } else { 0 }),
+                            (11, BcTy::F32) => EvalVal::F32(v.as_u32()),
+                            (11, BcTy::I32) => EvalVal::I32(v.as_u32()),
+                            _ => panic!("unsupported cast op={op} to={to:?} from={v:?}"),
+                        };
+                        values.push(r);
+                    }
+                    28 => {
+                        let (a, b, p) = (arg(ops[0]), arg(ops[1]), ops[2]);
+                        let r = match (a, b) {
+                            (EvalVal::I32(x), EvalVal::I32(y)) => match p {
+                                32 => x == y,
+                                33 => x != y,
+                                34 => x > y,
+                                35 => x >= y,
+                                36 => x < y,
+                                37 => x <= y,
+                                38 => (x as i32) > (y as i32),
+                                39 => (x as i32) >= (y as i32),
+                                40 => (x as i32) < (y as i32),
+                                41 => (x as i32) <= (y as i32),
+                                _ => panic!("unsupported icmp pred {p}"),
+                            },
+                            (EvalVal::I1(x), EvalVal::I1(y)) => match p {
+                                32 => x == y,
+                                33 => x != y,
+                                _ => panic!("unsupported i1 cmp pred {p}"),
+                            },
+                            other => panic!("unsupported cmp {p}: {other:?}"),
+                        };
+                        values.push(EvalVal::I1(r));
+                    }
+                    29 => {
+                        let (t, f, c) = (arg(ops[0]), arg(ops[1]), arg(ops[2]).as_bool());
+                        values.push(if c { t } else { f });
+                    }
+                    26 => {
+                        let (agg, idx) = (arg(ops[0]), ops[1] as usize);
+                        let r = match agg {
+                            EvalVal::Quad(q) => EvalVal::I32(if idx < 4 { q[idx] } else { 0 }),
+                            other => panic!("extract {idx} from {other:?}"),
+                        };
+                        values.push(r);
+                    }
+                    34 => {
+                        let fty = types[ops[2] as usize];
+                        let is_void = matches!(fty, BcTy::Func(ret) if types[ret] == BcTy::Void);
+                        let callee_id = id - ops[3] as usize;
+                        let name = symtab.get(&callee_id).map(String::as_str).unwrap_or("");
+                        let args: Vec<EvalVal> = ops[4..].iter().map(|&r| arg(r)).collect();
+                        let res = match name {
+                            "dx.op.createHandleFromBinding"
+                            | "dx.op.annotateHandle"
+                            | "dx.op.createHandleFromHeap" => EvalVal::Opaque,
+                            "dx.op.rawBufferLoad.f32" | "dx.op.rawBufferLoad.i32" => {
+                                EvalVal::Quad([0; 4])
+                            }
+                            "dx.op.cbufferLoadLegacy.i32" => {
+                                let row = args[2].as_u32();
+                                if row == 0 {
+                                    EvalVal::Quad(user_data)
+                                } else {
+                                    EvalVal::Quad([0; 4])
+                                }
+                            }
+                            "dx.op.rawBufferStore.i32" => {
+                                stored = Some(args[4].as_u32());
+                                EvalVal::Opaque
+                            }
+                            "dx.op.binary.i32" => {
+                                let (op, x, y) =
+                                    (args[0].as_u32(), args[1].as_u32(), args[2].as_u32());
+                                EvalVal::I32(match op {
+                                    39 => x.max(y),
+                                    40 => x.min(y),
+                                    _ => panic!("unsupported binary.i32 op {op}"),
+                                })
+                            }
+                            "dx.op.isSpecialFloat.f32" => {
+                                let (op, bits) = (args[0].as_u32(), args[1].as_u32());
+                                let f = flush(bits);
+                                let b = match op {
+                                    8 => f.is_nan(),
+                                    9 => f.is_infinite(),
+                                    10 => f.is_finite(),
+                                    11 => f.is_normal(),
+                                    _ => panic!("unsupported isSpecialFloat op {op}"),
+                                };
+                                EvalVal::I1(b)
+                            }
+                            "dx.op.unary.f32" => {
+                                let (op, bits) = (args[0].as_u32(), args[1].as_u32());
+                                match op {
+                                    6 => EvalVal::F32(flush(bits).abs().to_bits()),
+                                    _ => panic!("unsupported unary.f32 op {op}"),
+                                }
+                            }
+                            "dx.op.quadReadLaneAt.i32" => EvalVal::I32(args[1].as_u32()),
+                            other => panic!("unsupported dxil call {other}"),
+                        };
+                        if !is_void {
+                            values.push(res);
+                        }
+                    }
+                    other => panic!("unsupported bitcode record {other}"),
+                }
+            }
+            out.push(stored.expect("shader must execute rawBufferStore.i32"));
+        }
+        out
+    }
+
+    #[test]
+    fn class_f32_partition() {
+        // Complete Gate 6 §4 10-bit class partition oracle on raw u32 bits.
+        let raw_class_bit = |x: u32| -> u32 {
+            let m = x & 0x7FFF_FFFF;
+            let neg = x >> 31 != 0;
+            if m > 0x7F80_0000 {
+                if m < 0x7FC0_0000 { 1 << 0 } else { 1 << 1 } // SNaN / QNaN
+            } else if m == 0x7F80_0000 {
+                if neg { 1 << 2 } else { 1 << 9 } // -Inf / +Inf
+            } else if m >= 0x0080_0000 {
+                if neg { 1 << 3 } else { 1 << 8 } // -normal / +normal
+            } else if m != 0 {
+                if neg { 1 << 4 } else { 1 << 7 } // -denormal / +denormal
+            } else if neg {
+                1 << 5 // -0
+            } else {
+                1 << 6 // +0
+            }
+        };
+
+        // All 22 required edge f32 bit patterns across all 10 classes (both signs).
+        let samples: [u32; 22] = [
+            0x0000_0000, // +0
+            0x8000_0000, // -0
+            0x0000_0001, // +min subnormal
+            0x007F_FFFF, // +max subnormal
+            0x8000_0001, // -min subnormal
+            0x807F_FFFF, // -max subnormal
+            0x0080_0000, // +min normal
+            0x7F7F_FFFF, // +max normal
+            0x8080_0000, // -min normal
+            0xFF7F_FFFF, // -max normal
+            0x3F80_0000, // +1.0
+            0xBF80_0000, // -1.0
+            0x7F80_0000, // +Inf
+            0xFF80_0000, // -Inf
+            0x7F80_0001, // +min SNaN (payload 1)
+            0x7FBF_FFFF, // +max SNaN (payload 3fffff)
+            0x7FC0_0000, // +min QNaN (payload 400000)
+            0x7FFF_FFFF, // +max QNaN (payload 7fffff)
+            0xFF80_0001, // -min SNaN
+            0xFFBF_FFFF, // -max SNaN
+            0xFFC0_0000, // -min QNaN
+            0xFFFF_FFFF, // -max QNaN
+        ];
+        // Verify the 22 samples cover all 10 class bits.
+        let covered = samples.iter().fold(0u32, |acc, &x| acc | raw_class_bit(x));
+        assert_eq!(covered, 0x3FF, "samples must cover all 10 f32 classes");
+
+        let cases: Vec<[u32; 4]> = samples.iter().map(|&x| [x, 0, 0, 0]).collect();
+
+        // v_cndmask_b32 v0, 0, v2 (vcc): returns 1 if vcc else 0.
+        let v_cndmask_v0_0_v2 = (0x01u32 << 25) | (2 << 9) | 128;
+
+        let build_class_f32_const = |mask_lit: u32| -> Vec<u32> {
+            let mut body = vec![
+                vop1(0x01, 1, 0),   // v1 = s0 (x)
+                vop1(0x01, 2, 129), // v2 = 1
+            ];
+            body.extend_from_slice(&s_mov_lit(6, mask_lit));
+            // VOP3 v_cmp_class_f32 vcc_lo (106), v1 (257), s6 (6)
+            body.extend_from_slice(&vop3(0x088, 106, 256 + 1, 6, 0));
+            body.push(v_cndmask_v0_0_v2);
+            body
+        };
+
+        let lower_xe2 = |body: &[u32]| {
+            let _g = HostGuard::set(
+                false, false, true, false, 16, true, INTEL_WAVE16_AGNOSTIC, Some(opt::ALL),
+            );
+            lower_cs(body)
+        };
+        let lower_nv = |body: &[u32]| {
+            let _g = HostGuard::set(false, false, false, false, 32, true, 0, Some(opt::ALL));
+            lower_cs(body)
+        };
+        let lower_amd = |body: &[u32]| {
+            let _g = HostGuard::set(true, true, false, false, 32, false, 0, Some(opt::ALL));
+            lower_cs(body)
+        };
+        let lower_alch = |body: &[u32]| {
+            let _g = HostGuard::set(false, false, true, true, 8, true, 0, Some(opt::ALL));
+            lower_cs(body)
+        };
+        let lower_wine = |body: &[u32]| {
+            let _g = HostGuard::set(false, false, false, false, 16, true, 0, Some(opt::ALL));
+            lower_cs(body)
+        };
+
+        let lower_veto = |body: &[u32]| {
+            let _g = HostGuard::set(
+                true, true, true, false, 16, true, INTEL_WAVE16_AGNOSTIC, Some(opt::ALL),
+            );
+            lower_cs(body)
+        };
+
+        // 1. Exhaustive sweep over ALL 1,024 masks (0..=1023) on Xe2 vs raw oracle AND
+        // software chain under BOTH FTZ and non-FTZ.
+        let mut specialized_count = 0usize;
+        let mut fallback_count = 0usize;
+        for mask in 0u32..=0x3FF {
+            let body = build_class_f32_const(mask);
+            let xe2 = lower_xe2(&body);
+            let veto = lower_veto(&body);
+            if xe2 != veto {
+                specialized_count += 1;
+            } else {
+                fallback_count += 1;
+            }
+            for ftz in [false, true] {
+                let got_xe2 = eval_dxil_batch(&xe2, &cases, ftz);
+                let got_veto = eval_dxil_batch(&veto, &cases, ftz);
+                for (idx, &x) in samples.iter().enumerate() {
+                    let want = u32::from((raw_class_bit(x) & mask) != 0);
+                    assert_eq!(
+                        got_xe2[idx], want,
+                        "class_f32 xe2 mask={mask:#05x} x={x:#010x} ftz={ftz}"
+                    );
+                    assert_eq!(
+                        got_veto[idx], want,
+                        "class_f32 software chain mask={mask:#05x} x={x:#010x} ftz={ftz}"
+                    );
+                }
+            }
+        }
+        assert_eq!(specialized_count, 76, "expected 76 audited class_f32 masks");
+        assert_eq!(fallback_count, 1024 - 76, "expected 948 fallback class_f32 masks");
+
+        // Verify 0x060 (±0) uses integer equality on magnitude, NEVER floating-point fcmp.
+        {
+            let xe2_zero = lower_xe2(&build_class_f32_const(0x060));
+            let mut fcmps = 0usize;
+            dxil_records(&xe2_zero, |blk, code, ops| {
+                if blk == Some(12) && code == 28 && ops.get(2).is_some_and(|&p| p < 32) {
+                    fcmps += 1;
+                }
+            });
+            assert_eq!(fcmps, 0, "mask 0x060 (±0) must NEVER emit float fcmp");
+        }
+
+        // 2. High garbage bits (`mask | 0xffff_fc00`), exact `isSpecialFloat` opcode checks,
+        // integer-only checks (NEVER float `==` for 0x060, NEVER `isSpecialFloat` for 0x001/0x002),
+        // and excluded-host 0-byte identity.
+        for &(mask, want_special_op) in &[
+            (0x000u32, None),
+            (0x3FF, None),
+            (0x003, Some(8u32)),
+            (0x3FC, Some(8)),
+            (0x204, Some(9)),
+            (0x1FB, Some(9)),
+            (0x1F8, Some(10)),
+            (0x207, Some(10)),
+            (0x108, Some(11)),
+            (0x2F7, Some(11)),
+            (0x007, Some(8)),
+            (0x3F8, Some(8)),
+            (0x203, Some(8)),
+            (0x1FC, Some(8)),
+            (0x060, None),
+            (0x001, None),
+            (0x002, None),
+            (0x040, None),
+            (0x020, None),
+            (0x090, None),
+            (0x045, None), // unhandled mask -> software fallback
+        ] {
+            let clean = build_class_f32_const(mask);
+            let dirty = build_class_f32_const(mask | 0xFFFF_FC00);
+            let xe2 = lower_xe2(&clean);
+            let xe2_dirty = lower_xe2(&dirty);
+            let nv = lower_nv(&clean);
+
+            // Excluded-host 0-byte identity on AMD/Alchemist/Wine.
+            assert_eq!(lower_amd(&clean), nv, "mask={mask:#05x}: AMD excluded 0-byte identity");
+            assert_eq!(lower_alch(&clean), nv, "mask={mask:#05x}: Alchemist excluded 0-byte identity");
+            assert_eq!(lower_wine(&clean), nv, "mask={mask:#05x}: Wine excluded 0-byte identity");
+
+            let (calls, _) = inspect_dxil_calls_and_extracts(&xe2, "dx.op.isSpecialFloat.f32");
+            let sp_ops: Vec<u32> = calls
+                .iter()
+                .filter(|(n, _)| n == "dx.op.isSpecialFloat.f32")
+                .map(|(_, op)| *op)
+                .collect();
+            let want_vec: Vec<u32> = want_special_op.into_iter().collect();
+            assert_eq!(sp_ops, want_vec, "mask={mask:#05x}: unexpected isSpecialFloat ops");
+
+            // High garbage bits must give identical runtime results (FTZ and non-FTZ).
+            for ftz in [false, true] {
+                let g1 = eval_dxil_batch(&xe2, &cases, ftz);
+                let g2 = eval_dxil_batch(&xe2_dirty, &cases, ftz);
+                assert_eq!(g1, g2, "mask={mask:#05x} with high garbage bits ftz={ftz}");
+            }
+        }
+
+        // 3. abs / neg modifiers on src0 must stay on software fallback (no isSpecialFloat,
+        // exact 0-byte match against denied host).
+        for (abs_bit, neg_bit) in [(1u32, 0u32), (0, 1), (1, 1)] {
+            let mut body = vec![vop1(0x01, 1, 0), vop1(0x01, 2, 129)];
+            body.extend_from_slice(&s_mov_lit(6, 0x003));
+            let mut cmp = vop3(0x088, 106, 256 + 1, 6, 0);
+            cmp[0] |= abs_bit << 8;
+            cmp[1] |= neg_bit << 29;
+            body.extend_from_slice(&cmp);
+            body.push(v_cndmask_v0_0_v2);
+            let xe2 = lower_xe2(&body);
+            let nv = lower_nv(&body);
+            assert!(
+                !dxil_names(&xe2).iter().any(|n| n == "dx.op.isSpecialFloat.f32"),
+                "abs={abs_bit} neg={neg_bit} must refuse isSpecialFloat"
+            );
+            assert_eq!(
+                eval_dxil_batch(&xe2, &cases, false),
+                eval_dxil_batch(&nv, &cases, false),
+                "abs={abs_bit} neg={neg_bit} semantic parity"
+            );
+        }
+
+        // 4. f16 (`v_cmp_class_f16`, op 0x8F) must stay on software fallback (no isSpecialFloat).
+        {
+            let mut body = vec![vop1(0x01, 1, 0), vop1(0x01, 2, 129)];
+            body.extend_from_slice(&s_mov_lit(6, 0x003));
+            body.extend_from_slice(&vop3(0x08F, 106, 256 + 1, 6, 0));
+            body.push(v_cndmask_v0_0_v2);
+            let xe2 = lower_xe2(&body);
+            let nv = lower_nv(&body);
+            assert!(!dxil_names(&xe2).iter().any(|n| n == "dx.op.isSpecialFloat.f32"));
+            assert_eq!(lower_amd(&body), nv);
+            assert_eq!(
+                eval_dxil_batch(&xe2, &cases, false),
+                eval_dxil_batch(&nv, &cases, false)
+            );
+        }
+
+        // 5. Dynamic mask (from `s1`) must stay on software fallback (no isSpecialFloat).
+        {
+            let mut body = vec![vop1(0x01, 1, 0), vop1(0x01, 2, 129)];
+            body.extend_from_slice(&vop3(0x088, 106, 256 + 1, 1, 0));
+            body.push(v_cndmask_v0_0_v2);
+            let xe2 = lower_xe2(&body);
+            let nv = lower_nv(&body);
+            assert!(!dxil_names(&xe2).iter().any(|n| n == "dx.op.isSpecialFloat.f32"));
+            assert_eq!(lower_amd(&body), nv);
+            let dyn_cases: Vec<[u32; 4]> = samples.iter().map(|&x| [x, 0x1F8, 0, 0]).collect();
+            assert_eq!(
+                eval_dxil_batch(&xe2, &dyn_cases, false),
+                eval_dxil_batch(&nv, &dyn_cases, false)
+            );
+        }
+
+        // 6. Cached float producer (`v_add_f32 v1, v1, 0` populates `self.floats`),
+        // SDWA (`src0_sel:WORD_0`), and DPP16 (`self.src0` override) preserve identical input
+        // selection and emit native `isSpecialFloat.f32` on Xe2 with 0-byte excluded-host identity.
+        {
+            // Cached float via v_add_f32 v1, s0, v3 (s0 + s1 where s1 = 0.0 -> self.floats)
+            let mut cached = vec![vop1(0x01, 3, 1), vop1(0x01, 2, 129)];
+            // VOP2 v_add_f32 (0x03): v1 = s0 + v3
+            cached.push((0x03u32 << 25) | (1 << 17) | (3 << 9) | 0);
+            cached.extend_from_slice(&s_mov_lit(6, 0x1F8));
+            cached.extend_from_slice(&vop3(0x088, 106, 256 + 1, 6, 0));
+            cached.push(v_cndmask_v0_0_v2);
+            let xe2 = lower_xe2(&cached);
+            let nv = lower_nv(&cached);
+            assert!(dxil_names(&xe2).iter().any(|n| n == "dx.op.isSpecialFloat.f32"));
+            assert_eq!(lower_amd(&cached), nv);
+            assert_eq!(
+                eval_dxil_batch(&xe2, &cases, false),
+                eval_dxil_batch(&nv, &cases, false)
+            );
+        }
+        {
+            // SDWA: v_cmp_class_f32_sdwa vcc, v1, s6 src0_sel:WORD_0 src1_sel:DWORD
+            let mut sdwa = vec![vop1(0x01, 1, 0), vop1(0x01, 2, 129)];
+            sdwa.extend_from_slice(&s_mov_lit(6, 0x060)); // ±0 (after zero-extending low 16 bits)
+            sdwa.push(0x7C00_0000 | (0x88 << 17) | (6 << 9) | 0xF9);
+            sdwa.push((1u32 << 31) | (6 << 24) | (4 << 16) | 1);
+            sdwa.push(v_cndmask_v0_0_v2);
+            let xe2 = lower_xe2(&sdwa);
+            let nv = lower_nv(&sdwa);
+            assert_eq!(lower_amd(&sdwa), nv);
+            let sdwa_cases = [[0x0000_0000, 0, 0, 0], [0xFFFF_0000, 0, 0, 0], [0x0000_0001, 0, 0, 0]];
+            assert_eq!(
+                eval_dxil_batch(&xe2, &sdwa_cases, false),
+                eval_dxil_batch(&nv, &sdwa_cases, false)
+            );
+            assert_eq!(eval_dxil_batch(&xe2, &sdwa_cases, false), vec![1, 1, 0]);
+        }
+        {
+            // VOPC direct SGPR src0 (`v_cmp_class_f32 vcc, s0, v3`) + FOLD=0 fallback check.
+            let mut vopc_sgpr = vec![vop1(0x01, 2, 129)];
+            vopc_sgpr.extend_from_slice(&s_mov_lit(6, 0x207)); // !IsFinite (NaN | ±Inf)
+            vopc_sgpr.push(vop1(0x01, 3, 6));
+            vopc_sgpr.push(0x7C00_0000 | (0x88 << 17) | (3 << 9) | 0); // src0 = s0, vsrc1 = v3
+            vopc_sgpr.push(v_cndmask_v0_0_v2);
+            let xe2 = lower_xe2(&vopc_sgpr);
+            let nv = lower_nv(&vopc_sgpr);
+            assert!(dxil_names(&xe2).iter().any(|n| n == "dx.op.isSpecialFloat.f32"));
+            assert_eq!(lower_amd(&vopc_sgpr), nv);
+            assert_eq!(
+                eval_dxil_batch(&xe2, &cases, false),
+                eval_dxil_batch(&nv, &cases, false)
+            );
+            // FOLD=0 must stay on the software chain (no isSpecialFloat, 0-byte vs denied FOLD=0).
+            let xe2_no_fold = {
+                let _g = HostGuard::set(
+                    false, false, true, false, 16, true, INTEL_WAVE16_AGNOSTIC, Some(0),
+                );
+                lower_cs(&vopc_sgpr)
+            };
+            let veto_no_fold = {
+                let _g = HostGuard::set(
+                    true, true, true, false, 16, true, INTEL_WAVE16_AGNOSTIC, Some(0),
+                );
+                lower_cs(&vopc_sgpr)
+            };
+            assert_eq!(xe2_no_fold, veto_no_fold, "class_f32 FOLD=0 0-byte identity");
+            assert!(!dxil_names(&xe2_no_fold).iter().any(|n| n == "dx.op.isSpecialFloat.f32"));
         }
     }
 }
