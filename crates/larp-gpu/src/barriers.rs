@@ -650,19 +650,27 @@ pub(crate) fn resolve_subresource_layout(
 /// it back: none for a subresource whose layout holds the access. One in
 /// no layout (the title's last barrier left it UNDEFINED) is taken from
 /// and back to UNDEFINED with no access, as the specification asks.
+/// Appends the texture barriers taking `texture` into `access` and back into
+/// `there` and `back`, skipping subresources whose layout already holds `access`.
+pub(crate) fn bracket_into(
+    texture: &crate::resource::HostTexture,
+    access: u32,
+    there: &mut Vec<Texture>,
+    back: &mut Vec<Texture>,
+) {
+    use windows::core::Interface;
+    #[cfg(feature = "diagnostics")]
+    let start = there.len();
+    let layouts = texture.layouts();
+    bracket_layouts_raw_into(texture.texture.as_raw(), &layouts, access, there, back);
+    #[cfg(feature = "diagnostics")]
+    stats::add(stats::BRACKETS, (there.len() - start) as u64);
+}
+
 pub(crate) fn bracket(texture: &crate::resource::HostTexture, access: u32) -> (Vec<Texture>, Vec<Texture>) {
     let mut there = Vec::new();
     let mut back = Vec::new();
-    for (sub, layout) in texture.layouts() {
-        if holds(layout, access) {
-            continue;
-        }
-        let [to, from] = around(&texture.texture, sub, layout, access);
-        there.push(to);
-        back.push(from);
-    }
-    #[cfg(feature = "diagnostics")]
-    stats::add(stats::BRACKETS, there.len() as u64);
+    bracket_into(texture, access, &mut there, &mut back);
     (there, back)
 }
 
@@ -768,13 +776,13 @@ fn around_raw(resource: *mut core::ffi::c_void, sub: [u32; 6], layout: u32, acce
     ]
 }
 
-fn bracket_layouts_raw(
+fn bracket_layouts_raw_into(
     resource: *mut core::ffi::c_void,
     layouts: &[([u32; 6], u32)],
     access: u32,
-) -> (Vec<Texture>, Vec<Texture>) {
-    let mut there = Vec::new();
-    let mut back = Vec::new();
+    there: &mut Vec<Texture>,
+    back: &mut Vec<Texture>,
+) {
     for &(sub, layout) in layouts {
         if holds(layout, access) {
             continue;
@@ -783,6 +791,16 @@ fn bracket_layouts_raw(
         there.push(to);
         back.push(from);
     }
+}
+
+fn bracket_layouts_raw(
+    resource: *mut core::ffi::c_void,
+    layouts: &[([u32; 6], u32)],
+    access: u32,
+) -> (Vec<Texture>, Vec<Texture>) {
+    let mut there = Vec::new();
+    let mut back = Vec::new();
+    bracket_layouts_raw_into(resource, layouts, access, &mut there, &mut back);
     (there, back)
 }
 
@@ -910,18 +928,16 @@ fn around_copy_dest_raw(
     ]
 }
 
-/// Narrow copy-dest bracketing for `Host::object_send`, deriving `Sync` and
-/// `Access` from each subresource's tracked layout instead of `(SYNC_ALL,
-/// ACCESS_COMMON)`.
-pub(crate) fn bracket_copy_dest(
-    texture: &crate::resource::HostTexture,
+fn bracket_copy_dest_layouts_into(
+    resource: *mut core::ffi::c_void,
+    layouts: &[([u32; 6], u32)],
+    mut fallback_for_generic: impl FnMut() -> bool,
     mut stats: Option<&mut CopyDestStats>,
-) -> (Vec<Texture>, Vec<Texture>) {
-    let mut there = Vec::new();
-    let mut back = Vec::new();
+    there: &mut Vec<Texture>,
+    back: &mut Vec<Texture>,
+) {
     let mut fallback = None;
-    let resource = texture.texture.as_raw();
-    for (sub, layout) in texture.layouts() {
+    for &(sub, layout) in layouts {
         if holds(layout, ACCESS_COPY_DEST) {
             if let Some(s) = stats.as_deref_mut() {
                 s.holds_skipped += 1;
@@ -932,7 +948,7 @@ pub(crate) fn bracket_copy_dest(
             s.record_layout(layout);
         }
         let fb = if matches!(layout, LAYOUT_GENERIC_READ | LAYOUT_DIRECT_GENERIC_READ) {
-            *fallback.get_or_insert_with(|| generic_read_needs_fallback(texture))
+            *fallback.get_or_insert_with(&mut fallback_for_generic)
         } else {
             false
         };
@@ -940,8 +956,43 @@ pub(crate) fn bracket_copy_dest(
         there.push(to);
         back.push(from);
     }
+}
+
+/// Narrow copy-dest bracketing for `Host::object_send`, appending directly into
+/// caller-owned `there` / `back` vectors and deriving `Sync` and `Access` from
+/// each subresource's tracked layout instead of `(SYNC_ALL, ACCESS_COMMON)`.
+pub(crate) fn bracket_copy_dest_into(
+    texture: &crate::resource::HostTexture,
+    stats: Option<&mut CopyDestStats>,
+    there: &mut Vec<Texture>,
+    back: &mut Vec<Texture>,
+) {
     #[cfg(feature = "diagnostics")]
-    stats::add(stats::BRACKETS, there.len() as u64);
+    let start = there.len();
+    let layouts = texture.layouts();
+    bracket_copy_dest_layouts_into(
+        texture.texture.as_raw(),
+        &layouts,
+        || generic_read_needs_fallback(texture),
+        stats,
+        there,
+        back,
+    );
+    #[cfg(feature = "diagnostics")]
+    stats::add(stats::BRACKETS, (there.len() - start) as u64);
+}
+
+/// Narrow copy-dest bracketing for `Host::object_send`, deriving `Sync` and
+/// `Access` from each subresource's tracked layout instead of `(SYNC_ALL,
+/// ACCESS_COMMON)`.
+#[allow(dead_code)]
+pub(crate) fn bracket_copy_dest(
+    texture: &crate::resource::HostTexture,
+    stats: Option<&mut CopyDestStats>,
+) -> (Vec<Texture>, Vec<Texture>) {
+    let mut there = Vec::new();
+    let mut back = Vec::new();
+    bracket_copy_dest_into(texture, stats, &mut there, &mut back);
     (there, back)
 }
 
@@ -4456,6 +4507,244 @@ mod zeroing_tests {
         assert_eq!(zero_boxes(90, 128, 1280).count(), 2);
     }
 
+    fn barrier_tuple(t: &Texture) -> ([u32; 2], [u32; 2], [u32; 2], usize, [u32; 6], u32) {
+        (t.sync, t.access, t.layout, t.resource as usize, t.sub, t.flags)
+    }
+
+    #[test]
+    fn bracket_into_matches_owned_bracket_and_appends_to_existing() {
+        let mut t1 = crate::resource::HostTexture::mock_for_test([2, 1, 1], LAYOUT_SHADER_RESOURCE);
+        // Set subresource 1 to COPY_DEST (skipped) and leave subresource 0 as SHADER_RESOURCE.
+        let _ = &mut t1;
+        let t_sr = crate::resource::HostTexture::mock_for_test([1, 1, 1], LAYOUT_SHADER_RESOURCE);
+        let t_cd = crate::resource::HostTexture::mock_for_test([1, 1, 1], LAYOUT_COPY_DEST);
+        let t_undef = crate::resource::HostTexture::mock_for_test([1, 1, 1], LAYOUT_UNDEFINED);
+        let t_common = crate::resource::HostTexture::mock_for_test([1, 1, 1], LAYOUT_COMMON);
+
+        let textures = [&t_sr, &t_cd, &t_undef, &t_common];
+        let mut owned_there = Vec::new();
+        let mut owned_back = Vec::new();
+        let mut into_there = Vec::new();
+        let mut into_back = Vec::new();
+
+        #[cfg(feature = "diagnostics")]
+        let before_brackets = stats::COUNT[stats::BRACKETS].load(std::sync::atomic::Ordering::Relaxed);
+
+        for t in textures {
+            let (ot, ob) = bracket(t, ACCESS_COPY_DEST);
+            owned_there.extend(ot);
+            owned_back.extend(ob);
+            bracket_into(t, ACCESS_COPY_DEST, &mut into_there, &mut into_back);
+        }
+
+        let owned_t: Vec<_> = owned_there.iter().map(barrier_tuple).collect();
+        let owned_b: Vec<_> = owned_back.iter().map(barrier_tuple).collect();
+        let into_t: Vec<_> = into_there.iter().map(barrier_tuple).collect();
+        let into_b: Vec<_> = into_back.iter().map(barrier_tuple).collect();
+        assert_eq!(into_t, owned_t);
+        assert_eq!(into_b, owned_b);
+        assert_eq!(into_t.len(), 2); // SHADER_RESOURCE + UNDEFINED; COPY_DEST & COMMON skipped
+
+        #[cfg(feature = "diagnostics")]
+        {
+            let after_brackets = stats::COUNT[stats::BRACKETS].load(std::sync::atomic::Ordering::Relaxed);
+            // Both `bracket` and `bracket_into` ran over the same 2 barriers each.
+            assert!(after_brackets.saturating_sub(before_brackets) >= (into_t.len() * 2) as u64);
+        }
+    }
+
+    #[test]
+    fn bracket_copy_dest_into_matches_owned_and_stats_and_fallback() {
+        // Depth flag forces `generic_read_needs_fallback` to return `true` without COM GetDesc.
+        let t_depth_gen = crate::resource::HostTexture::mock_for_test_with_flags(
+            [1, 1, 1],
+            LAYOUT_GENERIC_READ,
+            RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+        );
+        let t_rt = crate::resource::HostTexture::mock_for_test([1, 1, 1], LAYOUT_RENDER_TARGET);
+        let t_cd = crate::resource::HostTexture::mock_for_test([1, 1, 1], LAYOUT_COPY_DEST);
+        let t_undef = crate::resource::HostTexture::mock_for_test([1, 1, 1], LAYOUT_UNDEFINED);
+
+        let mut owned_there = Vec::new();
+        let mut owned_back = Vec::new();
+        let mut owned_stats = CopyDestStats::default();
+        let mut into_there = Vec::new();
+        let mut into_back = Vec::new();
+        let mut into_stats = CopyDestStats::default();
+
+        for t in [&t_depth_gen, &t_rt, &t_cd, &t_undef] {
+            let (ot, ob) = bracket_copy_dest(t, Some(&mut owned_stats));
+            owned_there.extend(ot);
+            owned_back.extend(ob);
+            bracket_copy_dest_into(t, Some(&mut into_stats), &mut into_there, &mut into_back);
+        }
+        assert_eq!(
+            into_there.iter().map(barrier_tuple).collect::<Vec<_>>(),
+            owned_there.iter().map(barrier_tuple).collect::<Vec<_>>(),
+        );
+        assert_eq!(
+            into_back.iter().map(barrier_tuple).collect::<Vec<_>>(),
+            owned_back.iter().map(barrier_tuple).collect::<Vec<_>>(),
+        );
+        assert_eq!(into_stats, owned_stats);
+        assert_eq!(into_stats.holds_skipped, 1);
+        assert_eq!(into_stats.generic_read, 1);
+        assert_eq!(into_stats.rt, 1);
+        assert_eq!(into_stats.undef, 1);
+
+        // Also test mixed subresources with narrow (`fallback = false`) vs fallback (`true`)
+        // via the pure helper, verifying `fallback_for_generic` is queried at most once per call.
+        let mixed = [
+            ([0, 0, 0, 0, 0, 0], LAYOUT_GENERIC_READ),
+            ([1, 0, 0, 0, 0, 0], LAYOUT_DIRECT_GENERIC_READ),
+            ([2, 0, 0, 0, 0, 0], LAYOUT_SHADER_RESOURCE),
+            ([3, 0, 0, 0, 0, 0], LAYOUT_COMMON),
+            ([4, 0, 0, 0, 0, 0], LAYOUT_UNDEFINED),
+        ];
+        for fb in [false, true] {
+            let mut calls = 0usize;
+            let mut st = CopyDestStats::default();
+            let mut th = vec![tex(0x9999, 0, LAYOUT_COMMON, LAYOUT_COPY_DEST, 0)];
+            let mut bk = vec![tex(0x9999, 0, LAYOUT_COPY_DEST, LAYOUT_COMMON, 0)];
+            bracket_copy_dest_layouts_into(
+                0x4000 as *mut core::ffi::c_void,
+                &mixed,
+                || {
+                    calls += 1;
+                    fb
+                },
+                Some(&mut st),
+                &mut th,
+                &mut bk,
+            );
+            assert_eq!(calls, 1, "fallback predicate must be evaluated once per call");
+            assert_eq!(th.len(), 5); // 1 sentinel + 4 non-COMMON
+            assert_eq!(bk.len(), 5);
+            assert_eq!(st.holds_skipped, 1);
+            assert_eq!(st.generic_read, 2);
+            assert_eq!(st.srv, 1);
+            assert_eq!(st.undef, 1);
+            let expected_sync = if fb { SYNC_ALL } else { SYNC_ALL_SHADING | SYNC_COPY };
+            let expected_access = if fb { ACCESS_COMMON } else { ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE };
+            assert_eq!(th[1].sync, [expected_sync, SYNC_COPY]);
+            assert_eq!(th[1].access, [expected_access, ACCESS_COPY_DEST]);
+            assert_eq!(bk[1].sync, [SYNC_COPY, expected_sync]);
+            assert_eq!(bk[1].access, [ACCESS_COPY_DEST, expected_access]);
+        }
+    }
+
+    #[test]
+    fn copied_batch_into_matches_copied_batch_and_preserves_existing_then() {
+        let textures = [
+            tex(0x1000, 0, LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS, 1),
+            tex(0x1000, 0, LAYOUT_UNORDERED_ACCESS, LAYOUT_GENERIC_READ, 0),
+            tex(0x2000, 0, LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS, 1),
+            ranged(0x2000, WHOLE, LAYOUT_UNORDERED_ACCESS, LAYOUT_GENERIC_READ, 0),
+            tex(0x1000, 0, LAYOUT_UNDEFINED, LAYOUT_GENERIC_READ, 1),
+            tex(0x3000, 0, LAYOUT_UNDEFINED, LAYOUT_UNDEFINED, 1),
+            tex(0x4000, 1, LAYOUT_UNDEFINED, LAYOUT_SHADER_RESOURCE, 1),
+        ];
+        let copied = [0, 2, 4, 5, 6];
+        let (owned_there, owned_back) = copied_batch(&textures, &copied);
+
+        let sentinel_then = tex(0x5000, 0, LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE, 0);
+        let mut scratch = BatchScratch::new();
+        scratch.then.push(sentinel_then);
+        copied_batch_into(&textures, &copied, &mut scratch.copied_there, &mut scratch.then);
+
+        assert_eq!(
+            scratch.copied_there.iter().map(barrier_tuple).collect::<Vec<_>>(),
+            owned_there.iter().map(barrier_tuple).collect::<Vec<_>>(),
+        );
+        assert_eq!(barrier_tuple(&scratch.then[0]), barrier_tuple(&sentinel_then));
+        assert_eq!(
+            scratch.then[1..].iter().map(barrier_tuple).collect::<Vec<_>>(),
+            owned_back.iter().map(barrier_tuple).collect::<Vec<_>>(),
+        );
+    }
+
+    #[test]
+    fn batch_scratch_checkout_is_reentrant_panic_safe_and_caps_oversize() {
+        // Run on a dedicated thread so TLS `SCRATCH` starts completely clean.
+        std::thread::spawn(|| {
+            // 1. Normal reuse preserves allocation capacity below 64 KiB and clears lengths.
+            let cap_first = with_batch_scratch(|s| {
+                s.first.reserve(16);
+                s.first.push(tex(0x1000, 0, LAYOUT_UNDEFINED, LAYOUT_RENDER_TARGET, 0));
+                s.copied_there.push(tex(0x2000, 0, LAYOUT_COMMON, LAYOUT_COPY_DEST, 0));
+                s.first.capacity()
+            });
+            with_batch_scratch(|s| {
+                assert!(s.first.is_empty());
+                assert!(s.copied_there.is_empty());
+                assert!(s.cleared.is_empty());
+                assert!(s.then.is_empty());
+                assert!(s.dropped.is_empty());
+                assert!(s.first.capacity() >= cap_first);
+
+                // 2. Nested/re-entrant call gets independent storage without borrowing TLS.
+                let nested_ok = with_batch_scratch(|inner| {
+                    assert!(inner.first.is_empty());
+                    inner.first.push(tex(0x3000, 0, LAYOUT_COMMON, LAYOUT_COPY_DEST, 0));
+                    inner.first.len()
+                });
+                assert_eq!(nested_ok, 1);
+                // Outer scratch was untouched by inner call.
+                assert!(s.first.is_empty());
+            });
+
+            // 3. Busy TLS fallback: holding a RefCell borrow causes fallible checkout to use a local.
+            SCRATCH.with(|cell| {
+                let _busy = cell.borrow_mut();
+                let got = with_batch_scratch(|s| {
+                    s.cleared.push(7);
+                    s.cleared.len()
+                });
+                assert_eq!(got, 1);
+            });
+
+            // 4. Panic unwind drops the local scratch without poisoning TLS; next call works cleanly.
+            let panicked = std::panic::catch_unwind(|| {
+                with_batch_scratch(|s| {
+                    s.first.push(tex(0x4000, 0, LAYOUT_COMMON, LAYOUT_COPY_DEST, 0));
+                    panic!("simulated unwind during zero_textures");
+                });
+            });
+            assert!(panicked.is_err());
+            with_batch_scratch(|s| {
+                assert!(s.first.is_empty());
+                assert!(s.then.is_empty());
+            });
+
+            // 5. `zero_plan` reserve failure clears all logical vectors.
+            with_batch_scratch(|s| {
+                s.cleared.push(1);
+                s.dropped.push(true);
+                s.then.push(tex(0x1, 0, LAYOUT_COMMON, LAYOUT_COPY_DEST, 0));
+                s.first.push(tex(0x2, 0, LAYOUT_COMMON, LAYOUT_COPY_DEST, 0));
+                s.copied_there.push(tex(0x3, 0, LAYOUT_COMMON, LAYOUT_COPY_DEST, 0));
+                assert!(zero_plan(&[], &[], 1, |_| Err(()), s).is_none());
+                assert!(s.cleared.is_empty());
+                assert!(s.dropped.is_empty());
+                assert!(s.then.is_empty());
+                assert!(s.first.is_empty());
+                assert!(s.copied_there.is_empty());
+            });
+
+            // 6. Oversize (> 64 KiB) scratch is discarded on return; next tiny call starts fresh.
+            let huge_count = (BATCH_SCRATCH_MAX_BYTES / std::mem::size_of::<Texture>()) + 64;
+            with_batch_scratch(|s| {
+                s.first.reserve(huge_count);
+                assert!(s.capacity_bytes() > BATCH_SCRATCH_MAX_BYTES);
+            });
+            with_batch_scratch(|s| {
+                assert_eq!(s.capacity_bytes(), 0, "oversize scratch must be discarded on return");
+            });
+        })
+        .join()
+        .unwrap();
+    }
+
     #[test]
     fn every_texture_dimension_has_a_render_target_view_kind() {
         use windows::Win32::Graphics::Direct3D12::*;
@@ -4626,25 +4915,49 @@ fn zeroed_batch(textures: &[Texture], zeroed: &[usize], scratch: &mut BatchScrat
     }
 }
 
+const BATCH_SCRATCH_MAX_BYTES: usize = 64 * 1024;
+
 struct BatchScratch {
     cleared: Vec<usize>,
     dropped: Vec<bool>,
     then: Vec<Texture>,
     first: Vec<Texture>,
+    copied_there: Vec<Texture>,
 }
 
 impl BatchScratch {
     fn new() -> Self {
-        BatchScratch { cleared: Vec::new(), dropped: Vec::new(), then: Vec::new(), first: Vec::new() }
+        BatchScratch {
+            cleared: Vec::new(),
+            dropped: Vec::new(),
+            then: Vec::new(),
+            first: Vec::new(),
+            copied_there: Vec::new(),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.cleared.clear();
+        self.dropped.clear();
+        self.then.clear();
+        self.first.clear();
+        self.copied_there.clear();
+    }
+
+    fn capacity_bytes(&self) -> usize {
+        self.cleared
+            .capacity()
+            .saturating_mul(std::mem::size_of::<usize>())
+            .saturating_add(self.dropped.capacity().saturating_mul(std::mem::size_of::<bool>()))
+            .saturating_add(self.then.capacity().saturating_mul(std::mem::size_of::<Texture>()))
+            .saturating_add(self.first.capacity().saturating_mul(std::mem::size_of::<Texture>()))
+            .saturating_add(self.copied_there.capacity().saturating_mul(std::mem::size_of::<Texture>()))
     }
 
     fn split(&mut self, textures: usize, zeroed: usize) {
-        self.cleared.clear();
-        self.dropped.clear();
+        self.clear();
         self.dropped.resize(textures, false);
-        self.then.clear();
         self.then.reserve(zeroed);
-        self.first.clear();
         self.first.reserve(textures);
     }
 }
@@ -4659,12 +4972,17 @@ fn chain_end(textures: &[Texture], i: usize) -> Option<usize> {
     (textures[last].layout[1] != LAYOUT_UNDEFINED).then_some(last)
 }
 
-fn copied_batch(textures: &[Texture], copied: &[usize]) -> (Vec<Texture>, Vec<Texture>) {
-    let (mut there, mut back) = (Vec::<Texture>::new(), Vec::new());
+fn copied_batch_into(
+    textures: &[Texture],
+    copied: &[usize],
+    there: &mut Vec<Texture>,
+    back: &mut Vec<Texture>,
+) {
+    let start = there.len();
     for &i in copied {
         let Some(last) = chain_end(textures, i) else { continue };
         let t = textures[last];
-        if there.iter().any(|e| e.resource == t.resource && e.sub == t.sub) {
+        if there[start..].iter().any(|e| e.resource == t.resource && e.sub == t.sub) {
             continue;
         }
         there.push(Texture {
@@ -4682,6 +5000,12 @@ fn copied_batch(textures: &[Texture], copied: &[usize]) -> (Vec<Texture>, Vec<Te
             ..t
         });
     }
+}
+
+#[cfg(test)]
+fn copied_batch(textures: &[Texture], copied: &[usize]) -> (Vec<Texture>, Vec<Texture>) {
+    let (mut there, mut back) = (Vec::new(), Vec::new());
+    copied_batch_into(textures, copied, &mut there, &mut back);
     (there, back)
 }
 
@@ -4716,6 +5040,37 @@ fn compute_zeroed_indices(on_compute: bool, zeroed: &[usize]) -> &[usize] {
     if on_compute { &[] } else { zeroed }
 }
 
+fn checkout_batch_scratch() -> BatchScratch {
+    let mut scratch = SCRATCH
+        .try_with(|cell| cell.try_borrow_mut().ok().and_then(|mut slot| slot.take()))
+        .ok()
+        .flatten()
+        .unwrap_or_else(BatchScratch::new);
+    scratch.clear();
+    scratch
+}
+
+fn return_batch_scratch(mut scratch: BatchScratch) {
+    scratch.clear();
+    if scratch.capacity_bytes() > BATCH_SCRATCH_MAX_BYTES {
+        return;
+    }
+    let _ = SCRATCH.try_with(|cell| {
+        if let Ok(mut slot) = cell.try_borrow_mut()
+            && slot.is_none()
+        {
+            *slot = Some(scratch);
+        }
+    });
+}
+
+fn with_batch_scratch<R>(f: impl FnOnce(&mut BatchScratch) -> R) -> R {
+    let mut scratch = checkout_batch_scratch();
+    let out = f(&mut scratch);
+    return_batch_scratch(scratch);
+    out
+}
+
 fn zero_textures(list: &HostList, read: &mut Read) {
     use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
     static SAID: AtomicBool = AtomicBool::new(false);
@@ -4725,9 +5080,7 @@ fn zero_textures(list: &HostList, read: &mut Read) {
         wait_for_the_memory(&mut read.textures[i]);
     }
     let needed = cleared_slots(&read.textures, zeroed);
-    SCRATCH.with(|scratch| {
-        let mut scratch = scratch.borrow_mut();
-        let scratch = scratch.get_or_insert_with(BatchScratch::new);
+    with_batch_scratch(|scratch| {
         let planned = zero_plan(&read.textures, zeroed, needed, reserve_views, scratch);
         if planned.is_none() && !SKIPPED.load(Relaxed) {
             SKIPPED.store(true, Relaxed);
@@ -4744,15 +5097,15 @@ fn zero_textures(list: &HostList, read: &mut Read) {
         if !read.copied.is_empty()
             && let Some(zeros) = zero_texels()
         {
-            let (there, back) = copied_batch(&read.textures, &read.copied);
-            if !there.is_empty() {
-                record(list.list7(), &[], &there);
-                for t in &there {
+            scratch.copied_there.clear();
+            copied_batch_into(&read.textures, &read.copied, &mut scratch.copied_there, &mut scratch.then);
+            if !scratch.copied_there.is_empty() {
+                record(list.list7(), &[], &scratch.copied_there);
+                for t in &scratch.copied_there {
                     // SAFETY: as above.
                     let Some(texture) = (unsafe { ID3D12Resource::from_raw_borrowed(&t.resource) }) else { continue };
                     copy_zeros(list.list7(), texture, t.sub, zeros);
                 }
-                scratch.then.extend(back);
             }
         }
         if !scratch.then.is_empty() {
@@ -4850,9 +5203,7 @@ fn zero_plan(
     scratch: &mut BatchScratch,
 ) -> Option<()> {
     if needed > 0 && reserve(needed).is_err() {
-        scratch.cleared.clear();
-        scratch.then.clear();
-        scratch.first.clear();
+        scratch.clear();
         return None;
     }
     zeroed_batch(textures, zeroed, scratch);

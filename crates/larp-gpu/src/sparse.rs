@@ -496,9 +496,9 @@ struct Op {
 /// (`Host::submit`, under the submission lock): every taken chunk mapped; every chunk idle for
 /// [`IDLE_US`], and every mapped chunk of a buffer that ended, mapped to NULL, its piece going
 /// back once this submission has finished (and an ended buffer with it).
-pub(crate) fn send(host: &crate::host::Host) {
+pub(crate) fn send(host: &crate::host::Host) -> bool {
     if !PENDING.load(Ordering::Acquire) {
-        return;
+        return false;
     }
     let now = crate::host::now_us();
     let (mut maps, mut unmaps) = (Vec::new(), Vec::new());
@@ -569,6 +569,7 @@ pub(crate) fn send(host: &crate::host::Host) {
         }
         PENDING.store(!to_map.is_empty() || !idle.is_empty() || !dead.is_empty(), Ordering::Release);
     }
+    let moved = !maps.is_empty() || !unmaps.is_empty();
     if needs_tiles_behind_copies(geometry_any, !unmaps.is_empty(), !maps.is_empty()) {
         host.tiles_behind_copies();
     }
@@ -585,6 +586,7 @@ pub(crate) fn send(host: &crate::host::Host) {
     if !back.is_empty() || !ended.is_empty() {
         crate::host::retire((ended, back));
     }
+    moved
 }
 
 fn needs_tiles_behind_copies(geometry_any: bool, has_unmaps: bool, has_maps: bool) -> bool {

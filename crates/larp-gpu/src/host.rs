@@ -12455,24 +12455,69 @@ impl Host {
     /// (so `tiles_behind_copies` waits only on prior `copy_fence <= N-1`),
     /// submits disjoint `up + heap` ahead of `tiles_fence`, and orders only
     /// `pieces` behind `Signal(copy_fence, N)` + `copies_behind_tiles`.
+    /// Pure predicate deciding whether `up` and `pieces` may be joined into a
+    /// single `copy_send_refs` invocation (in `up` then `pieces` order) without
+    /// an intermediate `signal_copies` + `copies_behind_tiles` barrier.
+    #[allow(clippy::too_many_arguments)]
+    fn can_join_up_and_pieces(
+        sparse_moved: bool,
+        tiles_sent: u64,
+        tiles_waited: u64,
+        has_heap: bool,
+        up_pairs: impl Fn(usize) -> (usize, usize),
+        up_len: usize,
+        pieces_pairs: impl Fn(usize) -> (usize, usize),
+        pieces_len: usize,
+    ) -> bool {
+        if up_len == 0 || pieces_len == 0 || has_heap || sparse_moved || tiles_sent > tiles_waited {
+            return false;
+        }
+        if up_len.saturating_mul(pieces_len) <= 256 {
+            for i in 0..up_len {
+                let (up_to, up_from) = up_pairs(i);
+                for j in 0..pieces_len {
+                    let (p_to, p_from) = pieces_pairs(j);
+                    if up_to == p_to || up_to == p_from || up_from == p_to {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+        let mut up_tos = FastMap::<usize, ()>::with_capacity_and_hasher(up_len, Default::default());
+        let mut up_froms = FastMap::<usize, ()>::with_capacity_and_hasher(up_len, Default::default());
+        for i in 0..up_len {
+            let (up_to, up_from) = up_pairs(i);
+            up_tos.insert(up_to, ());
+            up_froms.insert(up_from, ());
+        }
+        for j in 0..pieces_len {
+            let (p_to, p_from) = pieces_pairs(j);
+            if up_tos.contains_key(&p_to) || up_tos.contains_key(&p_from) || up_froms.contains_key(&p_to) {
+                return false;
+            }
+        }
+        true
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn orchestrate_small_and_heap_send<P, U, H>(
         take_pieces: impl FnOnce() -> P,
-        send_sparse: impl FnOnce(),
+        send_sparse: impl FnOnce() -> bool,
         take_up: impl FnOnce() -> U,
         take_heap: impl FnOnce() -> H,
         has_pieces: impl Fn(&P) -> bool,
-        send_non_pieces: impl FnOnce(&P, &U, &H),
+        send_non_pieces: impl FnOnce(bool, &P, &U, &H) -> bool,
         signal_copies: impl FnOnce(),
         copies_behind_tiles: impl FnOnce(),
         send_pieces: impl FnOnce(&P),
     ) -> (P, U, H) {
         let pieces = take_pieces();
-        send_sparse();
+        let sparse_moved = send_sparse();
         let up = take_up();
         let heap = take_heap();
-        send_non_pieces(&pieces, &up, &heap);
-        if has_pieces(&pieces) {
+        let pieces_consumed = send_non_pieces(sparse_moved, &pieces, &up, &heap);
+        if has_pieces(&pieces) && !pieces_consumed {
             signal_copies();
             copies_behind_tiles();
             send_pieces(&pieces);
@@ -12588,7 +12633,7 @@ impl Host {
                 }
             },
             |pieces| !pieces.is_empty(),
-            |pieces, (_, up), heap| {
+            |sparse_moved, pieces, (_, up), heap| {
                 let mut heap_scattered = false;
                 if let Some(taken) = heap {
                     let queued = &taken.queued;
@@ -12712,7 +12757,35 @@ impl Host {
                     }
                 }
 
-                if heap_scattered || heap.is_none() {
+                let mut pieces_consumed = false;
+                if heap.is_none()
+                    && Self::can_join_up_and_pieces(
+                        sparse_moved,
+                        self.tiles_sent.load(Ordering::Relaxed),
+                        self.tiles_waited.load(Ordering::Relaxed),
+                        false,
+                        |i| (up[i].copy.buffer.as_raw() as usize, up[i].upload.as_raw() as usize),
+                        up.len(),
+                        |i| (pieces[i].to.as_raw() as usize, pieces[i].from.as_raw() as usize),
+                        pieces.len(),
+                    )
+                {
+                    let mut joined = Vec::with_capacity(up.len() + pieces.len());
+                    push_up(&mut joined, up);
+                    for c in pieces {
+                        joined.push(CopyRef {
+                            class: c.class,
+                            to: &c.to,
+                            from: &c.from,
+                            offset: c.offset,
+                            at: c.at,
+                            len: c.len,
+                        });
+                    }
+                    self.copy_send_refs(number, &joined);
+                    crate::pieces::sent(pieces);
+                    pieces_consumed = true;
+                } else if heap_scattered || heap.is_none() {
                     if !up.is_empty() {
                         let mut up_refs = Vec::with_capacity(up.len());
                         push_up(&mut up_refs, up);
@@ -12757,6 +12830,7 @@ impl Host {
                         self.note_heap_copy_sent();
                     }
                 }
+                pieces_consumed
             },
             || self.signal_copies(),
             || self.copies_behind_tiles(),
@@ -13293,7 +13367,7 @@ impl Host {
         if copies.is_empty() {
             return;
         }
-        crate::sparse::send(self);
+        let _ = crate::sparse::send(self);
         self.copies_behind_tiles();
         self.copy_send(number, &copies);
         crate::pieces::sent(&copies);
@@ -14072,13 +14146,11 @@ impl Host {
             if !seen.insert(std::sync::Arc::as_ptr(&u.host) as usize) {
                 continue;
             }
-            let (there, from) = if mode.narrow_barriers {
-                crate::barriers::bracket_copy_dest(&u.host, diag_stats.as_mut())
+            if mode.narrow_barriers {
+                crate::barriers::bracket_copy_dest_into(&u.host, diag_stats.as_mut(), &mut to_copy, &mut back);
             } else {
-                crate::barriers::bracket(&u.host, crate::barriers::ACCESS_COPY_DEST)
-            };
-            to_copy.extend(there);
-            back.extend(from);
+                crate::barriers::bracket_into(&u.host, crate::barriers::ACCESS_COPY_DEST, &mut to_copy, &mut back);
+            }
         }
         let Some((lease, list)) = self.small_list() else {
             fail(format_args!("no host list for the texture events' uploads into texture objects"));
@@ -14274,9 +14346,7 @@ impl Host {
             if !seen.insert(std::sync::Arc::as_ptr(&u.host) as usize) {
                 continue;
             }
-            let (there, from) = crate::barriers::bracket(&u.host, crate::barriers::ACCESS_COPY_DEST);
-            to_copy.extend(there);
-            back.extend(from);
+            crate::barriers::bracket_into(&u.host, crate::barriers::ACCESS_COPY_DEST, &mut to_copy, &mut back);
         }
         let Some((lease, list)) = self.small_list() else {
             fail(format_args!("no host list for the texture events' uploads into texture objects"));
@@ -17311,7 +17381,7 @@ impl Host {
         // graphics queue ahead of them. When `opt_copy_batch()` is active,
         // `small_and_heap_send` already ran `sparse::send` ahead of `up + heap`.
         if !crate::perf_flags::opt_copy_batch() {
-            crate::sparse::send(self);
+            let _ = crate::sparse::send(self);
         }
         stage.record(SubmitStage::SmallSend);
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
@@ -30070,6 +30140,7 @@ mod small_and_heap_send_order_tests {
                 let prior = copy_fence.get();
                 tiles_fence.set(42);
                 log.borrow_mut().push(format!("sparse::send(tiles_behind_copy={prior}, signal_tiles=42)"));
+                true
             },
             || {
                 log.borrow_mut().push("take_up".to_owned());
@@ -30080,10 +30151,12 @@ mod small_and_heap_send_order_tests {
                 Some(vec![20u32])
             },
             |p| !p.is_empty(),
-            |_, up, heap| {
+            |sparse_moved, _, up, heap| {
+                assert!(sparse_moved);
                 assert_eq!(up.len(), 1);
                 assert!(heap.is_some());
                 log.borrow_mut().push("copy_send(up+heap, wait_tiles=none)".to_owned());
+                false
             },
             || {
                 let next = copy_fence.get() + 1;
@@ -30123,7 +30196,10 @@ mod small_and_heap_send_order_tests {
                 log.borrow_mut().push("pieces::take");
                 Vec::<u32>::new()
             },
-            || log.borrow_mut().push("sparse::send"),
+            || {
+                log.borrow_mut().push("sparse::send");
+                false
+            },
             || {
                 log.borrow_mut().push("take_up");
                 vec![1u32]
@@ -30133,7 +30209,10 @@ mod small_and_heap_send_order_tests {
                 Option::<Vec<u32>>::None
             },
             |p| !p.is_empty(),
-            |_, _, _| log.borrow_mut().push("copy_send(up+heap)"),
+            |_, _, _, _| {
+                log.borrow_mut().push("copy_send(up+heap)");
+                false
+            },
             || log.borrow_mut().push("signal_copies"),
             || log.borrow_mut().push("copies_behind_tiles"),
             |_| log.borrow_mut().push("copy_send(pieces)"),
@@ -30146,6 +30225,218 @@ mod small_and_heap_send_order_tests {
                 "take_up",
                 "take_heap",
                 "copy_send(up+heap)",
+            ]
+        );
+    }
+
+    #[test]
+    fn guarded_join_requires_covered_tiles_no_movement_no_heap_and_disjoint_ptrs() {
+        let up = [(0x1000usize, 0x9000usize), (0x1001, 0x9000)];
+        let pieces = [(0x2000usize, 0x9000usize), (0x2001, 0x9001)];
+        let check = |sparse_moved: bool,
+                     tiles_sent: u64,
+                     tiles_waited: u64,
+                     has_heap: bool,
+                     u: &[(usize, usize)],
+                     p: &[(usize, usize)]| {
+            Host::can_join_up_and_pieces(
+                sparse_moved,
+                tiles_sent,
+                tiles_waited,
+                has_heap,
+                |i| u[i],
+                u.len(),
+                |i| p[i],
+                p.len(),
+            )
+        };
+
+        // Eligible: zero movement, tiles_sent <= tiles_waited, no heap, disjoint destinations
+        // (shared read-only staging source 0x9000 is allowed).
+        assert!(check(false, 5, 5, false, &up, &pieces));
+        assert!(check(false, 4, 5, false, &up, &pieces));
+
+        // Rejects: sparse movement (map-only, unmap-only, or non-geometry movement).
+        assert!(!check(true, 5, 5, false, &up, &pieces));
+        // Rejects: outstanding unwaited geometry tile fence (tiles_sent > tiles_waited).
+        assert!(!check(false, 6, 5, false, &up, &pieces));
+        // Rejects: heap present (regardless of scatter).
+        assert!(!check(false, 5, 5, true, &up, &pieces));
+        // Rejects: either side empty.
+        assert!(!check(false, 5, 5, false, &[], &pieces));
+        assert!(!check(false, 5, 5, false, &up, &[]));
+        // Rejects: shared destination raw pointer across up and pieces.
+        assert!(!check(false, 5, 5, false, &up, &[(0x1001, 0x9001)]));
+        // Rejects: cross-dependency where up destination is pieces source or vice versa.
+        assert!(!check(false, 5, 5, false, &up, &[(0x2000, 0x1000)]));
+        assert!(!check(false, 5, 5, false, &[(0x1000, 0x2000)], &pieces));
+
+        // Large batch (> 256 pairs) exercises the FastMap path cleanly.
+        let big_up: Vec<(usize, usize)> = (0..20).map(|i| (0x1000 + i, 0x9000)).collect();
+        let big_pieces: Vec<(usize, usize)> = (0..20).map(|i| (0x2000 + i, 0x9000)).collect();
+        assert!(check(false, 1, 1, false, &big_up, &big_pieces));
+        let mut big_collide = big_pieces.clone();
+        big_collide[19].0 = 0x1013;
+        assert!(!check(false, 1, 1, false, &big_up, &big_collide));
+    }
+
+    #[test]
+    fn submission_n_empty_pieces_with_outstanding_tiles_refuses_join_in_n_plus_1_then_joins_in_n_plus_2() {
+        let log = std::cell::RefCell::new(Vec::<String>::new());
+        let tiles_sent = std::cell::Cell::new(0u64);
+        let tiles_waited = std::cell::Cell::new(0u64);
+        let pieces_sent_count = std::cell::Cell::new(0usize);
+
+        let run_sub = |tag: &str,
+                       pieces_in: Vec<(usize, usize)>,
+                       sparse_maps: bool,
+                       sparse_unmaps: bool,
+                       sparse_geometry_map: bool,
+                       up_in: Vec<(usize, usize)>,
+                       heap_in: Option<Vec<u32>>| {
+            Host::orchestrate_small_and_heap_send(
+                || {
+                    log.borrow_mut().push(format!("{tag}:pieces::take({})", pieces_in.len()));
+                    pieces_in
+                },
+                || {
+                    let moved = sparse_maps || sparse_unmaps;
+                    if sparse_geometry_map {
+                        tiles_sent.set(tiles_sent.get() + 1);
+                    }
+                    log.borrow_mut().push(format!(
+                        "{tag}:sparse::send(moved={moved},tiles_sent={})",
+                        tiles_sent.get()
+                    ));
+                    moved
+                },
+                || {
+                    log.borrow_mut().push(format!("{tag}:take_up({})", up_in.len()));
+                    up_in
+                },
+                || {
+                    log.borrow_mut().push(format!("{tag}:take_heap({})", heap_in.is_some()));
+                    heap_in
+                },
+                |p| !p.is_empty(),
+                |sparse_moved, pieces, up, heap| {
+                    if Host::can_join_up_and_pieces(
+                        sparse_moved,
+                        tiles_sent.get(),
+                        tiles_waited.get(),
+                        heap.is_some(),
+                        |i| up[i],
+                        up.len(),
+                        |i| pieces[i],
+                        pieces.len(),
+                    ) {
+                        log.borrow_mut().push(format!(
+                            "{tag}:copy_send_refs(joined up+pieces={}+{})",
+                            up.len(),
+                            pieces.len()
+                        ));
+                        pieces_sent_count.set(pieces_sent_count.get() + 1);
+                        log.borrow_mut().push(format!("{tag}:pieces::sent"));
+                        true
+                    } else {
+                        if !up.is_empty() || heap.is_some() {
+                            log.borrow_mut().push(format!(
+                                "{tag}:copy_send_refs(non_pieces up={},heap={})",
+                                up.len(),
+                                heap.is_some()
+                            ));
+                        }
+                        false
+                    }
+                },
+                || log.borrow_mut().push(format!("{tag}:signal_copies")),
+                || {
+                    tiles_waited.set(tiles_sent.get());
+                    log.borrow_mut().push(format!("{tag}:copies_behind_tiles({})", tiles_waited.get()));
+                },
+                |p| {
+                    log.borrow_mut().push(format!("{tag}:copy_send_refs(pieces={})", p.len()));
+                    pieces_sent_count.set(pieces_sent_count.get() + 1);
+                    log.borrow_mut().push(format!("{tag}:pieces::sent"));
+                },
+            );
+        };
+
+        // Submission N: empty pieces, sparse maps a geometry chunk -> tiles_sent = 1, tiles_waited = 0.
+        run_sub("N", vec![], true, false, true, vec![(0x100, 0x900)], None);
+        assert_eq!((tiles_sent.get(), tiles_waited.get()), (1, 0));
+
+        // Submission N+1: sparse emits nothing, but tiles_sent(1) > tiles_waited(0) -> MUST split!
+        run_sub("N+1", vec![(0x200, 0x901)], false, false, false, vec![(0x100, 0x900)], None);
+        assert_eq!((tiles_sent.get(), tiles_waited.get()), (1, 1));
+        assert_eq!(pieces_sent_count.get(), 1);
+
+        // Submission N+2: sparse emits nothing, tiles_sent(1) <= tiles_waited(1), disjoint, no heap -> JOINS!
+        run_sub("N+2", vec![(0x200, 0x901)], false, false, false, vec![(0x100, 0x900)], None);
+        assert_eq!(pieces_sent_count.get(), 2);
+
+        // Submission N+3: unmap-only (tiles_sent unchanged, sparse_moved = true) -> MUST split!
+        run_sub("N+3", vec![(0x200, 0x901)], false, true, false, vec![(0x100, 0x900)], None);
+        assert_eq!(pieces_sent_count.get(), 3);
+
+        // Submission N+4: heap present -> MUST split!
+        run_sub("N+4", vec![(0x200, 0x901)], false, false, false, vec![(0x100, 0x900)], Some(vec![7]));
+        assert_eq!(pieces_sent_count.get(), 4);
+
+        // Submission N+5: destination raw-pointer collision -> MUST split!
+        run_sub("N+5", vec![(0x100, 0x901)], false, false, false, vec![(0x100, 0x900)], None);
+        assert_eq!(pieces_sent_count.get(), 5);
+
+        assert_eq!(
+            log.into_inner(),
+            vec![
+                "N:pieces::take(0)",
+                "N:sparse::send(moved=true,tiles_sent=1)",
+                "N:take_up(1)",
+                "N:take_heap(false)",
+                "N:copy_send_refs(non_pieces up=1,heap=false)",
+                "N+1:pieces::take(1)",
+                "N+1:sparse::send(moved=false,tiles_sent=1)",
+                "N+1:take_up(1)",
+                "N+1:take_heap(false)",
+                "N+1:copy_send_refs(non_pieces up=1,heap=false)",
+                "N+1:signal_copies",
+                "N+1:copies_behind_tiles(1)",
+                "N+1:copy_send_refs(pieces=1)",
+                "N+1:pieces::sent",
+                "N+2:pieces::take(1)",
+                "N+2:sparse::send(moved=false,tiles_sent=1)",
+                "N+2:take_up(1)",
+                "N+2:take_heap(false)",
+                "N+2:copy_send_refs(joined up+pieces=1+1)",
+                "N+2:pieces::sent",
+                "N+3:pieces::take(1)",
+                "N+3:sparse::send(moved=true,tiles_sent=1)",
+                "N+3:take_up(1)",
+                "N+3:take_heap(false)",
+                "N+3:copy_send_refs(non_pieces up=1,heap=false)",
+                "N+3:signal_copies",
+                "N+3:copies_behind_tiles(1)",
+                "N+3:copy_send_refs(pieces=1)",
+                "N+3:pieces::sent",
+                "N+4:pieces::take(1)",
+                "N+4:sparse::send(moved=false,tiles_sent=1)",
+                "N+4:take_up(1)",
+                "N+4:take_heap(true)",
+                "N+4:copy_send_refs(non_pieces up=1,heap=true)",
+                "N+4:signal_copies",
+                "N+4:copies_behind_tiles(1)",
+                "N+4:copy_send_refs(pieces=1)",
+                "N+4:pieces::sent",
+                "N+5:pieces::take(1)",
+                "N+5:sparse::send(moved=false,tiles_sent=1)",
+                "N+5:take_up(1)",
+                "N+5:take_heap(false)",
+                "N+5:copy_send_refs(non_pieces up=1,heap=false)",
+                "N+5:signal_copies",
+                "N+5:copies_behind_tiles(1)",
+                "N+5:copy_send_refs(pieces=1)",
+                "N+5:pieces::sent",
             ]
         );
     }

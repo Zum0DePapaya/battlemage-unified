@@ -118,6 +118,61 @@ impl Runs {
     }
 }
 
+fn sort_run_for_emit(run: &mut [usize], info: &impl Fn(usize) -> Info) {
+    if run.len() <= 1 {
+        return;
+    }
+    let key = |i: usize| {
+        let c = info(i);
+        (c.0, c.1, c.2)
+    };
+    // Fast check 1: entire run is already nondecreasing by `(dst, src, at)`.
+    let mut prev = key(run[0]);
+    let mut sorted = true;
+    for &i in &run[1..] {
+        let k = key(i);
+        if k < prev {
+            sorted = false;
+            break;
+        }
+        prev = k;
+    }
+    if sorted {
+        return;
+    }
+    // Fast check 2: maximal contiguous trailing `CopyClass::Heap` suffix that
+    // is already strictly increasing by key and strictly greater than every
+    // prefix key (so prefix and suffix cannot interleave).
+    let heap_class = super::CopyClass::Heap as usize;
+    let mut suffix_start = run.len();
+    let mut suffix_strictly_increasing = true;
+    let mut next_suffix_key: Option<(usize, usize, u64)> = None;
+    while suffix_start > 0 {
+        let c = info(run[suffix_start - 1]);
+        if c.5 != heap_class {
+            break;
+        }
+        let k = (c.0, c.1, c.2);
+        if let Some(next_k) = next_suffix_key
+            && k >= next_k
+        {
+            suffix_strictly_increasing = false;
+        }
+        next_suffix_key = Some(k);
+        suffix_start -= 1;
+    }
+    let suffix_len = run.len() - suffix_start;
+    if suffix_len >= 2
+        && suffix_strictly_increasing
+        && let Some(first_suffix_key) = next_suffix_key
+        && run[..suffix_start].iter().all(|&i| key(i) < first_suffix_key)
+    {
+        run[..suffix_start].sort_unstable_by_key(|&i| key(i));
+        return;
+    }
+    run.sort_unstable_by_key(|&i| key(i));
+}
+
 fn emit(
     run: &mut [usize],
     info: impl Fn(usize) -> Info,
@@ -125,10 +180,7 @@ fn emit(
     copy: impl FnMut(usize, u64),
 ) {
     if batch && run.len() > 1 {
-        run.sort_unstable_by_key(|&i| {
-            let c = info(i);
-            (c.0, c.1, c.2)
-        });
+        sort_run_for_emit(run, &info);
     }
     send(run.iter().copied(), info, batch, copy);
 }
@@ -298,4 +350,170 @@ fn two_reversed_adjacent_copies_coalesce() {
     let mut copies = Vec::new();
     emit(&mut [1, 0], |i| (1, 2, i as u64 * 64, i as u64 * 64, 64, 0), true, |i, len| copies.push((i, len)));
     assert_eq!(copies, [(0, 128)]);
+}
+
+#[cfg(test)]
+mod suffix_sort_tests {
+    use super::*;
+
+    const HEAP: usize = super::super::CopyClass::Heap as usize;
+    const OBJ: usize = super::super::CopyClass::Object as usize;
+    const TAKEN: usize = super::super::CopyClass::Taken as usize;
+    const PIECES: usize = super::super::CopyClass::Pieces as usize;
+
+    fn baseline_emit(run: &[usize], info: &impl Fn(usize) -> Info, batch: bool) -> Vec<(usize, u64)> {
+        let mut r = run.to_vec();
+        if batch && r.len() > 1 {
+            r.sort_unstable_by_key(|&i| {
+                let c = info(i);
+                (c.0, c.1, c.2)
+            });
+        }
+        let mut out = Vec::new();
+        send(r.iter().copied(), info, batch, |i, len| out.push((i, len)));
+        out
+    }
+
+    fn actual_emit(run: &[usize], info: &impl Fn(usize) -> Info, batch: bool) -> Vec<(usize, u64)> {
+        let mut r = run.to_vec();
+        let mut out = Vec::new();
+        emit(&mut r, info, batch, |i, len| out.push((i, len)));
+        out
+    }
+
+    #[test]
+    fn suffix_check_matches_full_sort_on_sorted_suffix_crossing_reversed_ties_and_mixed() {
+        let cases: &[(&str, Vec<Info>)] = &[
+            (
+                "already_sorted_mixed",
+                vec![
+                    (1, 1, 0, 0, 16, OBJ),
+                    (1, 1, 16, 16, 16, OBJ),
+                    (2, 1, 0, 0, 32, HEAP),
+                    (2, 1, 32, 32, 32, HEAP),
+                ],
+            ),
+            (
+                "unsorted_prefix_with_strict_sorted_heap_suffix",
+                vec![
+                    (1, 2, 64, 64, 16, OBJ),
+                    (1, 1, 0, 0, 16, TAKEN),
+                    (1, 2, 48, 48, 16, OBJ),
+                    (10, 5, 0, 0, 64, HEAP),
+                    (10, 5, 64, 64, 64, HEAP),
+                    (10, 5, 128, 128, 64, HEAP),
+                ],
+            ),
+            (
+                "prefix_crosses_into_heap_suffix_must_full_sort",
+                vec![
+                    (10, 5, 64, 64, 64, OBJ),
+                    (1, 1, 0, 0, 16, TAKEN),
+                    (10, 5, 0, 0, 64, HEAP),
+                    (10, 5, 128, 128, 64, HEAP),
+                ],
+            ),
+            (
+                "boundary_tie_between_prefix_and_heap_suffix_must_full_sort",
+                vec![
+                    (10, 5, 0, 0, 16, OBJ),
+                    (1, 1, 0, 0, 16, TAKEN),
+                    (10, 5, 0, 16, 16, HEAP),
+                    (10, 5, 32, 32, 16, HEAP),
+                ],
+            ),
+            (
+                "reversed_heap_suffix_must_full_sort",
+                vec![
+                    (1, 1, 32, 32, 16, OBJ),
+                    (1, 1, 0, 0, 16, OBJ),
+                    (10, 5, 128, 128, 64, HEAP),
+                    (10, 5, 64, 64, 64, HEAP),
+                    (10, 5, 0, 0, 64, HEAP),
+                ],
+            ),
+            (
+                "heap_suffix_with_equal_keys_must_full_sort",
+                vec![
+                    (2, 1, 0, 0, 16, OBJ),
+                    (1, 1, 0, 0, 16, PIECES),
+                    (10, 5, 0, 0, 0, HEAP),
+                    (10, 5, 0, 0, 0, HEAP),
+                    (10, 5, 64, 64, 64, HEAP),
+                ],
+            ),
+            (
+                "earlier_heap_separated_by_non_heap_and_source_gaps",
+                vec![
+                    (3, 1, 64, 100, 32, HEAP),
+                    (2, 1, 0, 0, 32, PIECES),
+                    (10, 1, 0, 0, 32, HEAP),
+                    (10, 1, 32, 64, 32, HEAP),
+                    (10, 2, 64, 0, 32, HEAP),
+                ],
+            ),
+            (
+                "zero_len_and_checked_overflow_entries",
+                vec![
+                    (5, 1, u64::MAX, 0, 16, OBJ),
+                    (1, 1, 0, 0, 0, TAKEN),
+                    (10, 1, 0, u64::MAX - 8, 16, HEAP),
+                    (10, 1, 16, 0, 16, HEAP),
+                ],
+            ),
+        ];
+
+        for (name, infos) in cases {
+            let run: Vec<usize> = (0..infos.len()).collect();
+            for batch in [false, true] {
+                let expected = baseline_emit(&run, &|i| infos[i], batch);
+                let actual = actual_emit(&run, &|i| infos[i], batch);
+                assert_eq!(actual, expected, "mismatch in case {name} (batch={batch})");
+            }
+        }
+    }
+
+    #[test]
+    fn suffix_check_differential_randomized_runs_match_full_sort() {
+        let mut seed = 0x5EED_CAFE_1234_5678u64;
+        let classes = [HEAP, OBJ, TAKEN, PIECES];
+        for trial in 0..800usize {
+            let n = (trial % 45) + 1;
+            let mut infos = Vec::with_capacity(n);
+            for idx in 0..n {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let tail_heap = trial % 3 == 0 && idx >= n / 2;
+                let (dst, src, at, off, len, class) = if tail_heap {
+                    (
+                        100 + (idx / 8),
+                        10,
+                        (idx as u64) * 64,
+                        (idx as u64) * 64,
+                        64,
+                        HEAP,
+                    )
+                } else {
+                    (
+                        ((seed >> 58) as usize) % 6,
+                        ((seed >> 52) as usize) % 3,
+                        ((seed >> 32) % 32) * 32,
+                        ((seed >> 16) % 32) * 32,
+                        if (seed & 7) == 0 { 0 } else { 32 },
+                        classes[((seed >> 8) as usize) % classes.len()],
+                    )
+                };
+                infos.push((dst, src, at, off, len, class));
+            }
+            let runs = super::super::copy_runs_core(infos.len(), |i| (infos[i].0, infos[i].2, infos[i].4));
+            for run in runs {
+                for batch in [false, true] {
+                    assert_eq!(
+                        actual_emit(&run, &|i| infos[i], batch),
+                        baseline_emit(&run, &|i| infos[i], batch),
+                        "trial={trial} batch={batch}"
+                    );
+                }
+            }
+        }
+    }
 }

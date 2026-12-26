@@ -3547,6 +3547,29 @@ pub(crate) struct AtAddress {
     pub(crate) host: Option<std::sync::Arc<HostTexture>>,
 }
 
+/// Snapshots placed-texture pins at `address` without heap allocation when at
+/// most 4 descriptions exist; spills all entries in map iteration order when
+/// more than 4 exist. Caller-owned `inline` and `spill` live outside the
+/// `PLACED_TEXTURES` read lock so the guard always drops before any pin drops.
+fn snapshot_placed_at(
+    address: u64,
+    inline: &mut [Option<Arc<Placed>>; 4],
+    spill: &mut Vec<Arc<Placed>>,
+) {
+    debug_assert!(inline.iter().all(Option::is_none) && spill.is_empty());
+    let map = PLACED_TEXTURES.read().unwrap_or_else(|e| e.into_inner());
+    if let Some(v) = map.get(&address) {
+        if v.len() <= inline.len() {
+            for (slot, entry) in inline.iter_mut().zip(v.values()) {
+                *slot = Some(entry.clone());
+            }
+        } else {
+            spill.reserve_exact(v.len());
+            spill.extend(v.values().cloned());
+        }
+    }
+}
+
 /// The textures the title fills ([`fills`]) whose memory starts at
 /// `address`: those it created there itself and those placed views there
 /// are shown through ([`texture_at`], one per description). For the video
@@ -3558,8 +3581,15 @@ pub(crate) fn with_textures_at<T>(address: u64, feed: impl FnOnce(Vec<AtAddress>
         let host = r.host.made.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(h, _)| h.clone());
         AtAddress { resource: this, placed, desc: r.desc, host }
     };
-    let pins = placed_at(address);
-    let mut found: Vec<AtAddress> = pins.iter().filter_map(|entry| entry.get().map(|p| at(p, true))).collect();
+    let mut inline: [Option<Arc<Placed>>; 4] = std::array::from_fn(|_| None);
+    let mut spill: Vec<Arc<Placed>> = Vec::new();
+    snapshot_placed_at(address, &mut inline, &mut spill);
+    let mut found: Vec<AtAddress> = inline
+        .iter()
+        .flatten()
+        .chain(spill.iter())
+        .filter_map(|entry| entry.get().map(|p| at(p, true)))
+        .collect();
     // Under the table's lock: a texture leaves it before it is freed.
     let addressed = ADDRESSED.lock().unwrap_or_else(|e| e.into_inner());
     found.extend(addressed.get(&address).into_iter().flatten().map(|&r| at(r as This, false)));
@@ -4591,6 +4621,120 @@ pub(crate) mod placed_unmap_tests {
         // The staged alias can still use the old identity until its view goes.
         assert!(made_for_views(this));
         texture_at_cache::handed_off(view);
+    }
+
+    #[test]
+    fn with_textures_at_inline_and_spill_preserve_order_lock_freedom_and_pin_lifetime() {
+        for count in [0usize, 1, 4, 5, 8] {
+            let memory = Box::new([0u8; 256]);
+            let at = memory.as_ptr() as u64;
+            let mut created = Vec::with_capacity(count);
+            for i in 0..count {
+                let mut desc = DESC;
+                desc[4] = 4 + (i as u32) * 4;
+                let this = texture_at(at, &desc).unwrap();
+                created.push(this);
+            }
+
+            // Snapshot directly: <=4 uses inline with zero spill allocation; >4 spills all in map order.
+            let expected_ptrs: Vec<usize> = placed_at(at)
+                .iter()
+                .map(|p| Arc::as_ptr(p) as usize)
+                .collect();
+            assert_eq!(expected_ptrs.len(), count);
+
+            let mut inline: [Option<Arc<Placed>>; 4] = std::array::from_fn(|_| None);
+            let mut spill: Vec<Arc<Placed>> = Vec::new();
+            snapshot_placed_at(at, &mut inline, &mut spill);
+            if count <= 4 {
+                assert_eq!(spill.capacity(), 0, "count={count} must not heap-allocate spill");
+                assert_eq!(inline.iter().flatten().count(), count);
+            } else {
+                assert!(inline.iter().all(Option::is_none), "count={count} must store all entries in spill");
+                assert_eq!(spill.len(), count);
+            }
+            let actual_ptrs: Vec<usize> = inline
+                .iter()
+                .flatten()
+                .chain(spill.iter())
+                .map(|p| Arc::as_ptr(p) as usize)
+                .collect();
+            assert_eq!(actual_ptrs, expected_ptrs, "map iteration order must be preserved for count={count}");
+            drop(spill);
+            drop(inline);
+
+            // Release TLS cache pins so only the table (and then `with_textures_at`) owns the Arc<Placed>.
+            let weaks: Vec<std::sync::Weak<Placed>> = placed_at(at).iter().map(Arc::downgrade).collect();
+            for &this in &created {
+                texture_at_cache::handed_off(this);
+            }
+
+            // Inside `feed`, `PLACED_TEXTURES` read lock must already be dropped so `cleanup(at)`
+            // (which acquires `PLACED_TEXTURES.write()`) + reinsert succeed without deadlock, while
+            // old pins stay alive until `feed` returns.
+            let mut reinserted = None;
+            let seen_count = with_textures_at(at, |found| {
+                assert_eq!(found.len(), count);
+                cleanup(at);
+                assert!(!present(at));
+                // Pins held by `with_textures_at` MUST keep every detached Placed alive during `feed`.
+                for w in &weaks {
+                    assert!(w.upgrade().is_some(), "pin dropped before feed returned (count={count})");
+                }
+                if count > 0 {
+                    let mut fresh_desc = DESC;
+                    fresh_desc[4] = 1024;
+                    reinserted = texture_at(at, &fresh_desc);
+                    assert!(reinserted.is_some());
+                }
+                found.len()
+            });
+            assert_eq!(seen_count, count);
+
+            // After `with_textures_at` returns, all old detached pins have dropped cleanly.
+            for w in &weaks {
+                assert!(w.upgrade().is_none(), "pin leaked after feed returned (count={count})");
+            }
+            if let Some(r) = reinserted {
+                texture_at_cache::handed_off(r);
+                cleanup(at);
+            }
+            assert!(!present(at));
+        }
+
+        // Verify unwind safety: panic inside `feed` keeps pins alive until unwind, then drops them
+        // cleanly with `PLACED_TEXTURES` lock free.
+        for count in [2usize, 6] {
+            let memory = Box::new([0u8; 256]);
+            let at = memory.as_ptr() as u64;
+            let mut created = Vec::with_capacity(count);
+            for i in 0..count {
+                let mut desc = DESC;
+                desc[4] = 4 + (i as u32) * 4;
+                created.push(texture_at(at, &desc).unwrap());
+            }
+            let weaks: Vec<std::sync::Weak<Placed>> = placed_at(at).iter().map(Arc::downgrade).collect();
+            for &this in &created {
+                texture_at_cache::handed_off(this);
+            }
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                with_textures_at(at, |found| {
+                    assert_eq!(found.len(), count);
+                    cleanup(at);
+                    for w in &weaks {
+                        assert!(w.upgrade().is_some());
+                    }
+                    panic!("simulated panic in with_textures_at feed");
+                });
+            }));
+            assert!(res.is_err());
+            for w in &weaks {
+                assert!(w.upgrade().is_none(), "pin must drop on unwind (count={count})");
+            }
+            // Write lock must remain acquirable after unwind.
+            cleanup(at);
+            assert!(!present(at));
+        }
     }
 
     #[test]
