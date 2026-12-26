@@ -686,8 +686,8 @@ impl<'a> PreparedScatter<'a> {
 /// on any validation or allocation failure so the caller can fall back to `copy_queue`.
 pub(crate) fn prepare<'a>(
     device: &ID3D12Device,
-    dst_buf: &ID3D12Resource,
-    queued: &'a [crate::heapfeed::Queued],
+    dst_buf: &'a ID3D12Resource,
+    taken: &'a crate::heapfeed::TakenFeed,
     number: u64,
 ) -> Result<PreparedScatter<'a>, ScatterReject> {
     // SAFETY: live D3D12 buffer resource.
@@ -698,18 +698,19 @@ pub(crate) fn prepare<'a>(
         std::collections::HashMap::with_capacity(8);
     let mut src_buffers: Vec<&'a ID3D12Resource> = Vec::with_capacity(8);
     let mut src_sizes: Vec<u64> = Vec::with_capacity(8);
-    let mut spans: Vec<SpanInput> = Vec::with_capacity(queued.len());
+    let mut spans: Vec<SpanInput> = Vec::with_capacity(taken.queued.len());
 
-    for q in queued {
-        let raw = q.buffer.as_raw() as usize;
+    for q in &taken.queued {
+        let src = taken.source(q);
+        let raw = src.as_raw() as usize;
         let src_id = if let Some(&id) = ptr_to_id.get(&raw) {
             id
         } else {
             let id = src_buffers.len();
             ptr_to_id.insert(raw, id);
-            src_buffers.push(&q.buffer);
+            src_buffers.push(src);
             // SAFETY: live upload buffer resource.
-            let width = unsafe { q.buffer.GetDesc() }.Width;
+            let width = unsafe { src.GetDesc() }.Width;
             src_sizes.push(width);
             id
         };

@@ -115,6 +115,81 @@ pub(crate) struct Piece {
     pub(crate) arena: Option<usize>,
 }
 
+/// Backing buffer of a [`RawPiece`] cut from [`Staging`]: either a stable
+/// arena index (zero COM clone on cut; snapshotted once per submission under
+/// the caller's lock via [`Staging::snapshot_arenas`]) or a standalone upload
+/// buffer owned directly by the piece.
+pub(crate) enum PieceBuf {
+    Arena(usize),
+    Own(ID3D12Resource),
+}
+
+#[inline]
+pub(crate) fn same_buf_source(
+    a_arena: Option<usize>,
+    b_arena: Option<usize>,
+    same_own: impl FnOnce() -> bool,
+) -> bool {
+    match (a_arena, b_arena) {
+        (Some(a), Some(b)) => a == b,
+        (None, None) => same_own(),
+        _ => false,
+    }
+}
+
+impl PieceBuf {
+    #[inline]
+    pub(crate) fn arena_index(&self) -> Option<usize> {
+        match self {
+            PieceBuf::Arena(i) => Some(*i),
+            PieceBuf::Own(_) => None,
+        }
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn is_own(&self) -> bool {
+        matches!(self, PieceBuf::Own(_))
+    }
+
+    #[inline]
+    pub(crate) fn same_source(&self, other: &Self) -> bool {
+        same_buf_source(self.arena_index(), other.arena_index(), || match (self, other) {
+            (PieceBuf::Own(a), PieceBuf::Own(b)) => a == b,
+            _ => false,
+        })
+    }
+}
+
+/// Upload memory cut for one upload without cloning the arena's COM resource.
+/// Arena cuts carry [`PieceBuf::Arena`] and rely on [`Staging::snapshot_arenas`]
+/// under the caller's lock before draining.
+pub(crate) struct RawPiece {
+    pub(crate) buf: PieceBuf,
+    /// Where the piece begins in its upload buffer.
+    pub(crate) offset: u64,
+    /// Where the CPU writes it (the buffer's mapping at `offset`).
+    pub(crate) data: *mut u8,
+}
+
+fn snapshot_slots<T, R>(
+    slots: &[Option<T>],
+    indices: impl IntoIterator<Item = usize>,
+    mut clone_item: impl FnMut(&T) -> R,
+) -> Vec<Option<R>> {
+    let mut out: Vec<Option<R>> = Vec::new();
+    for i in indices {
+        if i >= out.len() {
+            out.resize_with(i + 1, || None);
+        }
+        if out[i].is_none() {
+            let item = slots[i].as_ref().expect("queued arena index must be live");
+            out[i] = Some(clone_item(item));
+        }
+    }
+    out
+}
+
 /// One arena of upload memory.
 struct Arena {
     buffer: ID3D12Resource,
@@ -137,6 +212,16 @@ struct Usage {
 }
 
 impl Usage {
+    fn note_cut(&mut self) {
+        self.waiting += 1;
+        self.idle_since = None;
+    }
+
+    fn note_taken(&mut self, number: u64) {
+        self.waiting = self.waiting.saturating_sub(1);
+        self.sent_in = self.sent_in.max(number);
+    }
+
     fn reusable(&self, finished: u64) -> bool {
         self.waiting == 0 && self.sent_in <= finished
     }
@@ -274,6 +359,69 @@ impl Staging {
         }
     }
 
+    fn cut_ref(&mut self, len: u64) -> Result<RawPiece, Want> {
+        let (arena_len, piece_most) = self.sizes();
+        let (name, made) = (self.name, self.made);
+        let want = |own| Want { len, arena_len, own, name, made };
+        if len > piece_most {
+            return Err(want(true));
+        }
+        let piece = len.max(1).next_multiple_of(16);
+        if !self.has_room(piece) {
+            let finished = crate::host::finished();
+            let free = self
+                .arenas
+                .iter()
+                .position(|a| a.as_ref().is_some_and(|a| a.usage.reusable(finished) && piece <= a.len));
+            let Some(i) = free else {
+                return Err(want(false));
+            };
+            self.arenas[i].as_mut().unwrap().used = 0;
+            self.current = Some(i);
+        }
+        Ok(self.cut_current_ref(piece))
+    }
+
+    fn cut_ref_with(&mut self, len: u64, made: Made) -> Result<RawPiece, Made> {
+        if made.own {
+            if made.len < len {
+                return Err(made);
+            }
+            return Ok(RawPiece { buf: PieceBuf::Own(made.buffer), offset: 0, data: made.data });
+        }
+        let (_, piece_most) = self.sizes();
+        if len > piece_most {
+            return Err(made);
+        }
+        let arena = Some(Arena { buffer: made.buffer, data: made.data, used: 0, len: made.len, usage: Usage::default() });
+        let i = self.arenas.iter().position(Option::is_none).unwrap_or(self.arenas.len());
+        if i == self.arenas.len() {
+            self.arenas.push(arena);
+        } else {
+            self.arenas[i] = arena;
+        }
+        let piece = len.max(1).next_multiple_of(16);
+        if !self.has_room(piece) {
+            self.current = Some(i);
+        }
+        Ok(self.cut_current_ref(piece))
+    }
+
+    /// Like [`Staging::cut_from`], except arena cuts return [`PieceBuf::Arena`]
+    /// with zero COM `ID3D12Resource::clone`. Standalone uploads return
+    /// [`PieceBuf::Own`]. Callers must call [`Staging::snapshot_arenas`] under
+    /// their staging lock before draining.
+    pub(crate) fn cut_ref_from(&mut self, len: u64, made: &mut Option<Made>) -> Result<RawPiece, Want> {
+        match made.take().map(|m| self.cut_ref_with(len, m)) {
+            Some(Ok(piece)) => Ok(piece),
+            Some(Err(m)) => {
+                *made = Some(m);
+                self.cut_ref(len)
+            }
+            None => self.cut_ref(len),
+        }
+    }
+
     fn has_room(&self, piece: u64) -> bool {
         self.current
             .is_some_and(|i| self.arenas[i].as_ref().is_some_and(|a| a.used + piece <= a.len))
@@ -292,14 +440,34 @@ impl Staging {
         Piece { buffer: a.buffer.clone(), offset: at, data: unsafe { a.data.add(at as usize) }, arena: Some(i) }
     }
 
+    /// Like [`Staging::cut_current`], recording [`PieceBuf::Arena`] without
+    /// cloning `a.buffer`.
+    fn cut_current_ref(&mut self, piece: u64) -> RawPiece {
+        let i = self.current.expect("an arena with room is current");
+        let a = self.arenas[i].as_mut().unwrap();
+        let at = a.used;
+        a.used += piece;
+        a.usage.note_cut();
+        // SAFETY: inside the arena's mapping (`a.len` bytes).
+        RawPiece { buf: PieceBuf::Arena(i), offset: at, data: unsafe { a.data.add(at as usize) } }
+    }
+
+    /// Snapshots at most one owning `ID3D12Resource` clone per distinct used
+    /// arena index. Must be called under the caller's staging lock before
+    /// releasing it so no reference into `self.arenas` escapes the lock.
+    pub(crate) fn snapshot_arenas(
+        &self,
+        indices: impl IntoIterator<Item = usize>,
+    ) -> Vec<Option<ID3D12Resource>> {
+        snapshot_slots(&self.arenas, indices, |a| a.buffer.clone())
+    }
+
     /// A piece cut from arena `arena` (a [`Piece`]'s) is taken by
     /// submission `number`: the arena is used again once that one has
     /// finished. Nothing for a buffer of its own.
     pub(crate) fn taken(&mut self, arena: Option<usize>, number: u64) {
         if let Some(i) = arena {
-            let usage = &mut self.arenas[i].as_mut().unwrap().usage;
-            usage.waiting = usage.waiting.saturating_sub(1);
-            usage.sent_in = usage.sent_in.max(number);
+            self.arenas[i].as_mut().unwrap().usage.note_taken(number);
         }
     }
 
@@ -577,6 +745,75 @@ mod tests {
         let want_own = staging.cut(expected_piece + 16).err().expect("standalone buffer");
         assert!(want_own.own);
         assert_eq!(want_own.len, expected_piece + 16);
+    }
+
+    #[test]
+    fn cut_ref_from_usage_and_snapshot_arenas_dedup() {
+        // 1. `cut_ref_from` requests the exact same `Want` as `cut_from` on empty Staging.
+        let mut staging_ref = Staging::new("test ref", |_, _| {});
+        let mut staging_owned = Staging::new("test owned", |_, _| {});
+        let (_, piece_most) = staging_ref.sizes();
+        let mut made_ref = None;
+        let mut made_owned = None;
+
+        let w_ref_arena = staging_ref.cut_ref_from(256, &mut made_ref).err().expect("arena want");
+        let w_own_arena = staging_owned.cut_from(256, &mut made_owned).err().expect("arena want");
+        assert_eq!((w_ref_arena.own, w_ref_arena.len, w_ref_arena.arena_len), (w_own_arena.own, w_own_arena.len, w_own_arena.arena_len));
+        assert!(!w_ref_arena.own);
+
+        let w_ref_big = staging_ref.cut_ref_from(piece_most + 16, &mut made_ref).err().expect("own want");
+        let w_own_big = staging_owned.cut_from(piece_most + 16, &mut made_owned).err().expect("own want");
+        assert_eq!((w_ref_big.own, w_ref_big.len), (w_own_big.own, w_own_big.len));
+        assert!(w_ref_big.own);
+
+        // 2. `Usage` stays non-reusable until `note_taken` is called once per cut AND `finished >= sent_in`.
+        let mut usage = Usage { waiting: 0, sent_in: 5, idle_since: Some(100) };
+        usage.note_cut();
+        usage.note_cut();
+        assert_eq!(usage.waiting, 2);
+        assert_eq!(usage.idle_since, None);
+        assert!(!usage.reusable(100));
+
+        usage.note_taken(10);
+        assert_eq!(usage.waiting, 1);
+        assert_eq!(usage.sent_in, 10);
+        assert!(!usage.reusable(10));
+        assert!(!usage.reusable(100));
+
+        usage.note_taken(12);
+        assert_eq!(usage.waiting, 0);
+        assert_eq!(usage.sent_in, 12);
+        assert!(!usage.reusable(11), "arena must stay non-reusable while finished < sent_in");
+        assert!(usage.reusable(12), "arena becomes reusable once waiting == 0 and finished >= sent_in");
+
+        // 3. `snapshot_slots` (backing `Staging::snapshot_arenas`) sizes to `max_idx + 1`,
+        // returns empty when no arena indices are present, and clones each distinct used
+        // arena index at most once.
+        let slots: Vec<Option<&str>> = vec![Some("a0"), None, Some("a2"), Some("a3")];
+        let mut clones = 0usize;
+        let empty = snapshot_slots(&slots, std::iter::empty(), |s| {
+            clones += 1;
+            *s
+        });
+        assert!(empty.is_empty());
+        assert_eq!(clones, 0);
+
+        let snap = snapshot_slots(&slots, [2, 2, 0, 2, 0], |s| {
+            clones += 1;
+            *s
+        });
+        assert_eq!(snap.len(), 3);
+        assert_eq!(snap, vec![Some("a0"), None, Some("a2")]);
+        assert_eq!(clones, 2, "duplicate arena indices must be snapshotted at most once");
+
+        // 4. `PieceBuf::Arena` accessors & same_source check.
+        let a0 = PieceBuf::Arena(0);
+        let a0_dup = PieceBuf::Arena(0);
+        let a1 = PieceBuf::Arena(1);
+        assert_eq!(a0.arena_index(), Some(0));
+        assert!(!a0.is_own());
+        assert!(a0.same_source(&a0_dup));
+        assert!(!a0.same_source(&a1));
     }
 
     #[test]

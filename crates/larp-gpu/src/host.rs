@@ -3818,7 +3818,7 @@ const fn should_suppress_early_feed_for_scatter(
 impl Host {
     fn try_feed_early(
         &self,
-        take: impl FnOnce(u64) -> Option<(Vec<crate::heapfeed::Queued>, ID3D12Resource)>,
+        take: impl FnOnce(u64) -> Option<crate::heapfeed::TakenFeed>,
     ) {
         if should_suppress_early_feed_for_scatter(
             is_intel(),
@@ -3827,14 +3827,14 @@ impl Host {
         ) {
             return;
         }
-        try_feed_early_with(&self.submitted, take, |lock, number, (queued, buffer)| {
+        try_feed_early_with(&self.submitted, take, |lock, number, taken| {
             if crate::cardzones::times() {
-                record_scatter_diag(ScatterDiag::EarlyFeedSent, queued.len());
+                record_scatter_diag(ScatterDiag::EarlyFeedSent, taken.queued.len());
             }
-            let copies: Vec<_> = queued.iter().map(|q| CopyRef {
+            let copies: Vec<_> = taken.queued.iter().map(|q| CopyRef {
                 class: CopyClass::Heap,
-                to: &buffer,
-                from: &q.buffer,
+                to: &taken.dest,
+                from: taken.source(q),
                 offset: q.offset,
                 at: q.at,
                 len: q.len,
@@ -3842,9 +3842,14 @@ impl Host {
             self.copy_behind_scatter();
             self.copy_send_refs(number, &copies);
             self.note_heap_copy_sent();
+            drop(copies);
             let value = self.copy_sent.load(Ordering::Acquire);
-            let mut held = vec![buffer];
-            held.extend(queued.into_iter().filter(|q| q.arena.is_none()).map(|q| q.buffer));
+            let mut held = vec![taken.dest];
+            held.extend(taken.queued.into_iter().filter_map(|q| match q.buf {
+                crate::staging::PieceBuf::Own(b) => Some(b),
+                crate::staging::PieceBuf::Arena(_) => None,
+            }));
+            held.extend(taken.arenas.into_iter().flatten());
             EARLY_BUFFERS.lock().unwrap_or_else(|e| e.into_inner()).push((value, held));
             drop(lock);
             release_early(self);
@@ -3902,8 +3907,8 @@ fn locked_feed_retries_a_busy_send_only_on_the_next_chunk() {
                     assert_eq!(take_early_skips(), [1, 0]);
                 }
                 assert_eq!(h.copy_sent.load(Ordering::Acquire), before);
-                let (copies, _) = heapfeed::take_for_send(1).unwrap();
-                assert_eq!(copies.iter().map(|c| c.len).sum::<u64>(), (2 * n + 8192) as u64);
+                let taken = heapfeed::take_for_send(1).unwrap();
+                assert_eq!(taken.queued.iter().map(|c| c.len).sum::<u64>(), (2 * n + 8192) as u64);
                 assert_eq!(heapfeed::queued_bytes(), 0);
             }
         },
@@ -4022,7 +4027,13 @@ fn early_feed_versions_survive_a_delayed_graphics_read_body() {
         // SAFETY: this new upload is mapped for the entire requested size.
         unsafe { ptr.write_bytes(byte, size as usize) };
         crate::heapfeed::try_early(size, || {
-            h.try_feed_early(|_| Some((vec![crate::heapfeed::test_upload(src, size)], dst.clone())));
+            h.try_feed_early(|_| {
+                Some(crate::heapfeed::TakenFeed {
+                    queued: vec![crate::heapfeed::test_upload(src, size)],
+                    arenas: Vec::new(),
+                    dest: dst.clone(),
+                })
+            });
         });
     };
     crate::heapfeed::try_early(size - 1, || panic!("below threshold"));
@@ -12552,7 +12563,9 @@ impl Host {
             |pieces| !pieces.is_empty(),
             |pieces, (_, up), heap| {
                 let mut heap_scattered = false;
-                if let Some((queued, dst_buf)) = heap {
+                if let Some(taken) = heap {
+                    let queued = &taken.queued;
+                    let dst_buf = &taken.dest;
                     let diag = crate::cardzones::times();
                     let eligible_host = is_intel()
                         && enhanced_barriers_supported()
@@ -12580,7 +12593,7 @@ impl Host {
                         true
                     };
                     if can_scatter {
-                        match crate::scatter::prepare(&self.device, dst_buf, queued, number) {
+                        match crate::scatter::prepare(&self.device, dst_buf, taken, number) {
                             Ok(mut prepared) => {
                                 let raw_runs = prepared.plan.raw_runs;
                                 if prepared.plan.steps.is_empty() {
@@ -12678,7 +12691,9 @@ impl Host {
                         push_up(&mut up_refs, up);
                         self.copy_send_refs(number, &up_refs);
                     }
-                } else if let Some((queued, buffer)) = heap {
+                } else if let Some(taken) = heap {
+                    let queued = &taken.queued;
+                    let buffer = &taken.dest;
                     if !up.is_empty() && self.needs_copy_behind_scatter() {
                         let mut up_refs = Vec::with_capacity(up.len());
                         push_up(&mut up_refs, up);
@@ -12689,7 +12704,7 @@ impl Host {
                             heap_refs.push(CopyRef {
                                 class: CopyClass::Heap,
                                 to: buffer,
-                                from: &q.buffer,
+                                from: taken.source(q),
                                 offset: q.offset,
                                 at: q.at,
                                 len: q.len,
@@ -12705,7 +12720,7 @@ impl Host {
                             non_pieces.push(CopyRef {
                                 class: CopyClass::Heap,
                                 to: buffer,
-                                from: &q.buffer,
+                                from: taken.source(q),
                                 offset: q.offset,
                                 at: q.at,
                                 len: q.len,
@@ -12752,14 +12767,15 @@ impl Host {
                 retired_bytes = retired_bytes.saturating_add(bytes as usize);
                 retired_up.push(buf);
             }
-            if let Some((queued, buffer)) = heap {
-                for q in queued {
-                    if q.arena.is_none() {
+            if let Some(taken) = heap {
+                for q in taken.queued {
+                    if let crate::staging::PieceBuf::Own(b) = q.buf {
                         retired_bytes = retired_bytes.saturating_add(q.len as usize);
-                        retired_up.push(q.buffer);
+                        retired_up.push(b);
                     }
                 }
-                retired_up.push(buffer);
+                retired_up.extend(taken.arenas.into_iter().flatten());
+                retired_up.push(taken.dest);
             }
             if !pieces.is_empty() || !retired_up.is_empty() || !retired_shadows.is_empty() {
                 retire_release(retired_bytes, (pieces, retired_up, retired_shadows));
