@@ -373,7 +373,16 @@ export interface SettingsPatch {
   controls?: Record<string, string>;
 }
 
-export type PresetId = "b580Smooth" | "recommended" | "low" | "medium" | "high" | "ultra";
+export type PresetId =
+  | "b580Smooth"
+  | "recommended"
+  | "seriesS"
+  | "seriesX"
+  | "ps5Pro"
+  | "low"
+  | "medium"
+  | "high"
+  | "ultra";
 
 export interface PresetDiffRow {
   file: string;

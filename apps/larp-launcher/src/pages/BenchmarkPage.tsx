@@ -17,18 +17,21 @@ import {
 import { useLauncher } from "../context";
 import { ipc, type BenchRouteInfo, type BenchZoneDto } from "../ipc-contract";
 import {
+  assignBenchRunNumbers,
   compareReportZones,
   computeEnvParity,
   computeKpiDeltas,
   fmtSigned,
+  formatBenchRunLabel,
   formatDiscordMarkdown,
 } from "../lib/bench";
 import { errText } from "../lib/format";
 
-function shortReportLabel(r: { commitSha: string; timestampUtc: string; routeName: string; total: { avgFps: number } | null }) {
-  const date = r.timestampUtc.replace("T", " ").slice(0, 16);
-  const fps = r.total ? `${r.total.avgFps.toFixed(1)} FPS` : "—";
-  return `${r.commitSha.slice(0, 7)} · ${date} · ${fps}`;
+function shortReportLabel(
+  r: { commitSha: string; timestampUtc: string; routeName: string; total: { avgFps: number } | null },
+  runNumber?: number,
+) {
+  return formatBenchRunLabel(r, runNumber);
 }
 
 export default function BenchmarkPage() {
@@ -60,6 +63,11 @@ export default function BenchmarkPage() {
     }
   }, [ctx.benchReports, runAId, runBId]);
 
+  const runNumbers = useMemo(
+    () => assignBenchRunNumbers(ctx.benchReports),
+    [ctx.benchReports],
+  );
+
   const runA = useMemo(
     () => ctx.benchReports.find((r) => r.id === runAId) ?? ctx.benchReports[0] ?? null,
     [ctx.benchReports, runAId],
@@ -68,6 +76,8 @@ export default function BenchmarkPage() {
     () => (runBId ? ctx.benchReports.find((r) => r.id === runBId) ?? null : null),
     [ctx.benchReports, runBId],
   );
+  const runANum = runA ? runNumbers.get(runA.id) : undefined;
+  const runBNum = runB ? runNumbers.get(runB.id) : undefined;
 
   const parity = useMemo(() => computeEnvParity(runA, runB), [runA, runB]);
   const kpi = useMemo(() => computeKpiDeltas(runA, runB), [runA, runB]);
@@ -116,7 +126,7 @@ export default function BenchmarkPage() {
   const copyMarkdown = async () => {
     if (!runA) return;
     try {
-      await navigator.clipboard.writeText(formatDiscordMarkdown(runA, runB));
+      await navigator.clipboard.writeText(formatDiscordMarkdown(runA, runB, runNumbers));
       ctx.notify("Copied Discord Markdown comparison table.");
     } catch {
       ctx.notify("Clipboard unavailable.");
@@ -277,7 +287,7 @@ export default function BenchmarkPage() {
           <label className="flex items-center gap-2 text-[12px]" style={{ color: "var(--text-muted)" }}>
             <span className="font-semibold" style={{ color: "var(--text-primary)" }}>Run A</span>
             <select
-              className="l-select mono-sm text-[11.5px] max-w-[270px]"
+              className="l-select mono-sm text-[11.5px] max-w-[330px]"
               value={runA?.id ?? ""}
               onChange={(e) => setRunAId(e.target.value)}
               disabled={ctx.benchReports.length === 0}
@@ -287,7 +297,7 @@ export default function BenchmarkPage() {
               ) : (
                 ctx.benchReports.map((r) => (
                   <option key={r.id} value={r.id}>
-                    {shortReportLabel(r)}
+                    {shortReportLabel(r, runNumbers.get(r.id))}
                   </option>
                 ))
               )}
@@ -301,7 +311,7 @@ export default function BenchmarkPage() {
           <label className="flex items-center gap-2 text-[12px]" style={{ color: "var(--text-muted)" }}>
             <span className="font-semibold" style={{ color: "var(--text-primary)" }}>Baseline</span>
             <select
-              className="l-select mono-sm text-[11.5px] max-w-[270px]"
+              className="l-select mono-sm text-[11.5px] max-w-[330px]"
               value={runBId}
               onChange={(e) => setRunBId(e.target.value)}
               disabled={ctx.benchReports.length === 0}
@@ -309,7 +319,7 @@ export default function BenchmarkPage() {
               <option value="">None (single run)</option>
               {ctx.benchReports.map((r) => (
                 <option key={r.id} value={r.id}>
-                  {shortReportLabel(r)}
+                  {shortReportLabel(r, runNumbers.get(r.id))}
                 </option>
               ))}
             </select>
@@ -355,28 +365,46 @@ export default function BenchmarkPage() {
           value={kpi.avgFps != null ? kpi.avgFps.toFixed(2) : "—"}
           delta={kpi.avgDeltaPct != null ? fmtSigned(kpi.avgDeltaPct, 1, "%") : null}
           positive={kpi.avgDeltaPct != null ? kpi.avgDeltaPct >= 0 : undefined}
-          sub={runB?.total ? `vs ${runB.total.avgFps.toFixed(2)}` : runA?.routeName ?? "No run selected"}
+          sub={
+            runB?.total
+              ? `vs ${runBNum != null ? `#${runBNum} · ` : ""}${runB.total.avgFps.toFixed(2)}`
+              : runA
+                ? `${shortReportLabel(runA, runANum)} · ${runA.routeName}`
+                : "No run selected"
+          }
         />
         <KpiTile
           label="1% Low FPS"
           value={kpi.low1Fps != null ? kpi.low1Fps.toFixed(2) : "—"}
           delta={kpi.low1DeltaPct != null ? fmtSigned(kpi.low1DeltaPct, 1, "%") : null}
           positive={kpi.low1DeltaPct != null ? kpi.low1DeltaPct >= 0 : undefined}
-          sub={runB?.total ? `vs ${runB.total.low1pctFps.toFixed(2)}` : "Frame pacing floor"}
+          sub={
+            runB?.total
+              ? `vs ${runBNum != null ? `#${runBNum} · ` : ""}${runB.total.low1pctFps.toFixed(2)}`
+              : "Frame pacing floor"
+          }
         />
         <KpiTile
           label="Median Frame Time"
           value={kpi.medianMs != null ? `${kpi.medianMs.toFixed(2)} ms` : "—"}
           delta={kpi.medianDeltaMs != null ? fmtSigned(kpi.medianDeltaMs, 2, " ms") : null}
           positive={kpi.medianDeltaMs != null ? kpi.medianDeltaMs <= 0 : undefined}
-          sub={runB?.total ? `vs ${runB.total.medianMs.toFixed(2)} ms` : "Lower is faster"}
+          sub={
+            runB?.total
+              ? `vs ${runBNum != null ? `#${runBNum} · ` : ""}${runB.total.medianMs.toFixed(2)} ms`
+              : "Lower is faster"
+          }
         />
         <KpiTile
           label="P99 Frame Time"
           value={kpi.p99Ms != null ? `${kpi.p99Ms.toFixed(2)} ms` : "—"}
           delta={kpi.p99DeltaMs != null ? fmtSigned(kpi.p99DeltaMs, 2, " ms") : null}
           positive={kpi.p99DeltaMs != null ? kpi.p99DeltaMs <= 0 : undefined}
-          sub={runB?.total ? `vs ${runB.total.p99Ms.toFixed(2)} ms` : "Tail stutter metric"}
+          sub={
+            runB?.total
+              ? `vs ${runBNum != null ? `#${runBNum} · ` : ""}${runB.total.p99Ms.toFixed(2)} ms`
+              : "Tail stutter metric"
+          }
         />
       </section>
 
@@ -395,21 +423,30 @@ export default function BenchmarkPage() {
           <section className="l-card p-4 flex flex-col gap-2">
             <div className="flex items-center justify-between gap-3 flex-wrap">
               <div>
-                <h2 className="font-semibold text-[14px]">Zone Frame-Time Profile (ms)</h2>
+                <h2 className="font-semibold text-[14px]">
+                  Zone Frame-Time Profile (ms)
+                  <span className="mono-sm font-normal text-[11.5px] ml-2" style={{ color: "var(--text-muted)" }}>
+                    {shortReportLabel(runA, runANum)}
+                    {runB ? ` vs ${shortReportLabel(runB, runBNum)}` : ""}
+                  </span>
+                </h2>
                 <p className="text-[11.5px]" style={{ color: "var(--text-muted)" }}>
                   Lower is better · dashed horizontal guides mark 60 FPS (16.67 ms) and 30 FPS (33.33 ms)
                 </p>
               </div>
               <div className="flex items-center gap-3 mono-sm text-[11px]" style={{ color: "var(--text-muted)" }}>
                 <span className="inline-flex items-center gap-1.5">
-                  <span className="w-2.5 h-2.5 rounded-sm" style={{ background: "var(--accent)" }} /> Run A Median
+                  <span className="w-2.5 h-2.5 rounded-sm" style={{ background: "var(--accent)" }} />{" "}
+                  Run A {runANum != null ? `(#${runANum}) ` : ""}Median
                 </span>
                 <span className="inline-flex items-center gap-1.5">
-                  <span className="w-2.5 h-0.5" style={{ background: "var(--danger)" }} /> Run A P99
+                  <span className="w-2.5 h-0.5" style={{ background: "var(--danger)" }} />{" "}
+                  Run A {runANum != null ? `(#${runANum}) ` : ""}P99
                 </span>
                 {runB && (
                   <span className="inline-flex items-center gap-1.5">
-                    <span className="w-2.5 h-2.5 rounded-sm" style={{ background: "rgba(157,162,182,0.45)" }} /> Baseline
+                    <span className="w-2.5 h-2.5 rounded-sm" style={{ background: "rgba(157,162,182,0.45)" }} />{" "}
+                    Baseline {runBNum != null ? `(#${runBNum})` : ""}
                   </span>
                 )}
               </div>

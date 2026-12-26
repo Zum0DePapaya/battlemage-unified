@@ -2887,7 +2887,11 @@ fn detect_active_preset_label(
 ) -> &'static str {
     use crate::settings_io::{PresetId, preset_preview};
     for (id, label) in [
+        (PresetId::B580Smooth, "B580 12 GB Smooth"),
         (PresetId::Recommended, "Recommended (This PC)"),
+        (PresetId::SeriesS, "Series S"),
+        (PresetId::SeriesX, "Series X / PS5"),
+        (PresetId::Ps5Pro, "PS5 Pro"),
         (PresetId::Low, "Low"),
         (PresetId::Medium, "Medium"),
         (PresetId::High, "High"),

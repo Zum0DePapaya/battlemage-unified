@@ -101,19 +101,78 @@ export function fmtSigned(n: number, digits = 1, suffix = ""): string {
   return `${sign}${n.toFixed(digits)}${suffix}`;
 }
 
+/**
+ * Assigns stable chronological run numbers (#1 = oldest, #N = newest)
+ * sorted ascending by `timestampUtc` with `id` tie-breaker.
+ */
+export function assignBenchRunNumbers(
+  reports: readonly Pick<BenchReportDto, "id" | "timestampUtc">[],
+): Map<string, number> {
+  const sorted = [...reports].sort((a, b) => {
+    const ta = Date.parse(a.timestampUtc);
+    const tb = Date.parse(b.timestampUtc);
+    if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) {
+      return ta - tb;
+    }
+    const tsCmp = a.timestampUtc.localeCompare(b.timestampUtc);
+    if (tsCmp !== 0) return tsCmp;
+    return a.id.localeCompare(b.id);
+  });
+  const numbers = new Map<string, number>();
+  sorted.forEach((r, idx) => {
+    numbers.set(r.id, idx + 1);
+  });
+  return numbers;
+}
+
+/**
+ * Formats an ISO-8601 UTC timestamp in the user's local time as `MM-DD HH:mm`,
+ * falling back safely to a trimmed slice if unparseable.
+ */
+export function formatLocalBenchTimestamp(timestampUtc: string): string {
+  const raw = (timestampUtc ?? "").trim();
+  if (!raw) return "—";
+  const d = new Date(raw);
+  if (!Number.isNaN(d.getTime())) {
+    const pad2 = (n: number) => String(n).padStart(2, "0");
+    return `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  }
+  return raw.replace("T", " ").slice(0, 16);
+}
+
+/**
+ * Concise run label: `#12 · 12-26 16:54 · bd6264e · 28.2 FPS`.
+ */
+export function formatBenchRunLabel(
+  r: { commitSha: string; timestampUtc: string; total: { avgFps: number } | null },
+  runNumber?: number,
+): string {
+  const prefix = runNumber != null ? `#${runNumber} · ` : "";
+  const localTime = formatLocalBenchTimestamp(r.timestampUtc);
+  const sha = (r.commitSha || "unknown").slice(0, 7);
+  const fps = r.total ? `${r.total.avgFps.toFixed(1)} FPS` : "—";
+  return `${prefix}${localTime} · ${sha} · ${fps}`;
+}
+
 export function formatDiscordMarkdown(
   runA: BenchReportDto,
   runB: BenchReportDto | null,
+  runNumbers?: ReadonlyMap<string, number>,
 ): string {
   const rows = compareReportZones(runA, runB);
   const lines: string[] = [];
+  const numA = runNumbers?.get(runA.id);
+  const numB = runB ? runNumbers?.get(runB.id) : undefined;
+  const tagA = numA != null ? ` (#${numA} · ${formatLocalBenchTimestamp(runA.timestampUtc)})` : "";
+  const tagB =
+    runB && numB != null ? ` (#${numB} · ${formatLocalBenchTimestamp(runB.timestampUtc)})` : "";
   lines.push(`**Battlemage Unified Benchmark — \`${runA.routeName}\`**`);
   lines.push(
-    `Run A: \`${runA.commitSha}\` (${runA.adapterName ?? "GPU?"}, ${runA.driverVersion ?? "drv?"}, \`${runA.consoleProfile}\`)`,
+    `Run A${tagA}: \`${runA.commitSha}\` (${runA.adapterName ?? "GPU?"}, ${runA.driverVersion ?? "drv?"}, \`${runA.consoleProfile}\`)`,
   );
   if (runB) {
     lines.push(
-      `Baseline: \`${runB.commitSha}\` (${runB.adapterName ?? "GPU?"}, ${runB.driverVersion ?? "drv?"}, \`${runB.consoleProfile}\`)`,
+      `Baseline${tagB}: \`${runB.commitSha}\` (${runB.adapterName ?? "GPU?"}, ${runB.driverVersion ?? "drv?"}, \`${runB.consoleProfile}\`)`,
     );
   }
   lines.push("```");

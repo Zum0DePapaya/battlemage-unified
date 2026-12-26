@@ -1419,6 +1419,9 @@ pub fn import_settings_ini(
 pub enum PresetId {
     B580Smooth,
     Recommended,
+    SeriesS,
+    SeriesX,
+    Ps5Pro,
     Low,
     Medium,
     High,
@@ -1531,6 +1534,79 @@ fn apply_shared_quality_tier(patch: &mut SettingsPatch, tier_id: &str) {
     if let Some(preset) = schema::find_quality_preset(tier_id) {
         for &(k, v) in preset.entries {
             patch.settings.insert(k.to_owned(), v.to_owned());
+        }
+    }
+}
+
+/// Extra engine-read graphics keys beyond `QUALITY_PRESETS` touched by console presets
+/// (such as `Ps5Pro`) so switching back to `SeriesS` / `SeriesX` cleanly restores native defaults.
+const CONSOLE_EXTRA_GRAPHICS_KEYS: &[&str] = &[
+    "bvh_quality",
+    "damage_models_enabled",
+    "decoration_texture_shift",
+    "deepsurface_quality",
+    "directional_screen_space_shadow_quality",
+    "fur_display_quality",
+    "hair_gpu_memory_budget",
+    "map_msaa",
+    "motion_blur",
+    "people_props_texture_limit",
+    "people_texture_limit",
+    "shadow_alpha_shadow_quality",
+    "shadow_alpha_tinted_shadows",
+    "texture_streaming_quality",
+    "timecycle_quality",
+    "tree_tessellation_enabled",
+    "vehicle_hd_count",
+    "vehicle_texture_limit",
+    "vrs_enabled",
+    "water_simulation_quality",
+    "water_surface_wave_sim_quality",
+    "weapon_texture_limit",
+];
+
+fn reset_console_graphics_defaults(patch: &mut SettingsPatch) {
+    if let Some(preset) = schema::find_quality_preset("low") {
+        for &(k, _) in preset.entries {
+            patch.settings.insert(k.to_owned(), "default".to_owned());
+        }
+    }
+    for &k in CONSOLE_EXTRA_GRAPHICS_KEYS {
+        patch.settings.insert(k.to_owned(), "default".to_owned());
+    }
+}
+
+fn apply_console_frame_gen(
+    patch: &mut SettingsPatch,
+    hw: &HardwareInfo,
+    xess_fg_installed: bool,
+    nvidia_reflex: &str,
+) {
+    let fg_vram_ok = !is_uma_adapter(hw) && hw.vram_mb >= 9_500;
+    match hw.vendor {
+        GpuVendor::Intel => {
+            let ok = xess_fg_installed && fg_vram_ok;
+            patch
+                .settings
+                .insert("frame_generator".into(), if ok { "xess" } else { "default" }.into());
+            patch
+                .settings
+                .insert("frame_generation".into(), if ok { "2x" } else { "off" }.into());
+        }
+        GpuVendor::Nvidia => {
+            patch.settings.insert(
+                "frame_generator".into(),
+                if fg_vram_ok { "dlss" } else { "default" }.into(),
+            );
+            patch.settings.insert(
+                "frame_generation".into(),
+                if fg_vram_ok { "2x" } else { "off" }.into(),
+            );
+            patch.settings.insert("reflex".into(), nvidia_reflex.into());
+        }
+        GpuVendor::Amd | GpuVendor::Unknown => {
+            patch.settings.insert("frame_generator".into(), "default".into());
+            patch.settings.insert("frame_generation".into(), "off".into());
         }
     }
 }
@@ -1775,13 +1851,136 @@ pub fn compute_preset_patch(
             }
             patch.settings.insert("frame_rate".into(), "60".into());
         }
+        PresetId::SeriesS => {
+            // Native Xbox Series S parity profile (`Series S.ini`):
+            // clears title graphics overrides to `"default"` so the engine uses its Series S tier,
+            // keeps frame_rate = "120" (never "30"), vendor-appropriate upscaler, Balanced scaling,
+            // 0.4 sharpening on Intel/B580 (0.2 elsewhere), and uncapped Auto stream_budget.
+            reset_console_graphics_defaults(&mut patch);
+            patch.menu.insert("console".into(), "series-s".into());
+            patch.menu.insert("stream_budget".into(), String::new());
+            patch.settings.insert("frame_rate".into(), "120".into());
+            patch.settings.insert("upscaler".into(), upscaler.into());
+            patch.settings.insert("upscaler_mode".into(), "balanced".into());
+            patch.settings.insert(
+                "upscaler_sharpening".into(),
+                if hw.vendor == GpuVendor::Intel { "0.4" } else { "0.2" }.into(),
+            );
+            patch
+                .settings
+                .insert("texture_detail".into(), clamp_texture_detail("default", tex_detail).into());
+            patch.settings.insert("bvh_quality".into(), "default".into());
+            apply_console_frame_gen(&mut patch, hw, xess_fg_installed, "on");
+        }
+        PresetId::SeriesX => {
+            // Native Xbox Series X / PS5 parity profile (`XSX.ini`):
+            // clears title graphics overrides to `"default"` so the engine uses its Series X tier,
+            // keeps frame_rate = "120" (never "30"), vendor-appropriate upscaler, Quality scaling,
+            // 0.4 sharpening on Intel/B580 (off elsewhere), and uncapped Auto stream_budget.
+            reset_console_graphics_defaults(&mut patch);
+            patch.menu.insert("console".into(), "series-x".into());
+            patch.menu.insert("stream_budget".into(), String::new());
+            patch.settings.insert("frame_rate".into(), "120".into());
+            patch.settings.insert("upscaler".into(), upscaler.into());
+            patch.settings.insert("upscaler_mode".into(), "quality".into());
+            patch.settings.insert(
+                "upscaler_sharpening".into(),
+                if hw.vendor == GpuVendor::Intel { "0.4" } else { "off" }.into(),
+            );
+            patch
+                .settings
+                .insert("texture_detail".into(), clamp_texture_detail("default", tex_detail).into());
+            patch.settings.insert("bvh_quality".into(), "default".into());
+            apply_console_frame_gen(&mut patch, hw, xess_fg_installed, "boost");
+        }
+        PresetId::Ps5Pro => {
+            // PS5 Pro high-RT/shadow/water/texture parity profile (`PS5 Pro.ini`):
+            // Series X console base + PS5 Pro quality overrides (excluding dead UNUSED_BY_TITLE_KEYS),
+            // keeps frame_rate = "120" (never "30"), vendor-appropriate upscaler, Quality scaling,
+            // 0.4 sharpening on Intel/B580 (off elsewhere), and uncapped Auto stream_budget.
+            reset_console_graphics_defaults(&mut patch);
+            patch.menu.insert("console".into(), "series-x".into());
+            patch.menu.insert("stream_budget".into(), String::new());
+            patch.settings.insert("frame_rate".into(), "120".into());
+            patch.settings.insert("upscaler".into(), upscaler.into());
+            patch.settings.insert("upscaler_mode".into(), "quality".into());
+            patch.settings.insert(
+                "upscaler_sharpening".into(),
+                if hw.vendor == GpuVendor::Intel { "0.4" } else { "off" }.into(),
+            );
+            patch
+                .settings
+                .insert("texture_detail".into(), clamp_texture_detail("default", tex_detail).into());
+            apply_console_frame_gen(&mut patch, hw, xess_fg_installed, "boost");
+
+            patch.settings.insert("motion_blur".into(), "on".into());
+            patch.settings.insert("lighting_quality".into(), "high".into());
+            patch.settings.insert("particle_quality".into(), "high".into());
+            patch.settings.insert("subsurface_scatter_quality".into(), "high".into());
+            patch.settings.insert("tessellation".into(), "high".into());
+            patch.settings.insert("volumetrics_quality".into(), "medium".into());
+            patch.settings.insert("water_quality".into(), "high".into());
+            patch.settings.insert("damage_models_enabled".into(), "on".into());
+            patch.settings.insert("decal_quality".into(), "high".into());
+            patch.settings.insert("decoration_texture_shift".into(), "0".into());
+            patch.settings.insert("deepsurface_quality".into(), "high".into());
+            patch.settings.insert("fur_display_quality".into(), "high".into());
+            patch.settings.insert("grass_lod".into(), "default".into());
+            patch.settings.insert("hair_gpu_memory_budget".into(), "high".into());
+            patch.settings.insert("hair_simulation_quality".into(), "high".into());
+            patch.settings.insert("texture_streaming_quality".into(), "medium".into());
+            patch.settings.insert("people_texture_limit".into(), "high".into());
+            patch.settings.insert("people_props_texture_limit".into(), "high".into());
+            patch.settings.insert("pom_quality".into(), "high".into());
+            patch.settings.insert("shadow_alpha_shadow_quality".into(), "high".into());
+            patch.settings.insert("shadow_alpha_tinted_shadows".into(), "on".into());
+            patch.settings.insert("shadow_grass_shadows".into(), "high".into());
+            patch.settings.insert("shadow_long_shadows".into(), "on".into());
+            patch.settings.insert("shadow_particle_shadows".into(), "on".into());
+            patch.settings.insert("tree_quality".into(), "default".into());
+            patch.settings.insert("tree_tessellation_enabled".into(), "off".into());
+            patch.settings.insert("vehicle_texture_limit".into(), "ultra".into());
+            patch.settings.insert("vehicle_hd_count".into(), "2".into());
+            patch.settings.insert("volumetrics_lighting_quality".into(), "medium".into());
+            patch
+                .settings
+                .insert("volumetrics_raymarch_resolution_unclamped".into(), "on".into());
+            patch.settings.insert("water_lighting_quality".into(), "high".into());
+            patch.settings.insert("water_reflection_res_x".into(), "default".into());
+            patch.settings.insert("water_reflection_res_y".into(), "default".into());
+            patch.settings.insert("water_reflection_ssr".into(), "default".into());
+            patch.settings.insert("water_simulation_quality".into(), "high".into());
+            patch.settings.insert("water_surface_wave_sim_quality".into(), "high".into());
+            patch.settings.insert("weapon_texture_limit".into(), "medium".into());
+            patch.settings.insert("map_msaa".into(), "on".into());
+            patch.settings.insert("vrs_enabled".into(), "off".into());
+            patch.settings.insert("timecycle_quality".into(), "medium".into());
+            patch.settings.insert("bvh_quality".into(), "ultra".into());
+            patch.settings.insert("rt_directional_shadows".into(), "low".into());
+            patch.settings.insert("rt_local_shadows".into(), "low".into());
+            patch.settings.insert("rt_lod_light_shadows".into(), "on".into());
+            patch.settings.insert("rt_dynamic_shadows".into(), "on".into());
+            patch.settings.insert("global_illumination_quality".into(), "high".into());
+            patch.settings.insert("reflection_quality".into(), "high".into());
+            patch.settings.insert("mirror_quality".into(), "high".into());
+            patch.settings.insert("directional_shadow_quality".into(), "high".into());
+            patch.settings.insert("local_shadow_quality".into(), "high".into());
+            patch.settings.insert("shadow_soft_shadows".into(), "high".into());
+            patch
+                .settings
+                .insert("directional_screen_space_shadow_quality".into(), "2".into());
+        }
         PresetId::Low | PresetId::Medium | PresetId::High | PresetId::Ultra => {
             let tier_id = match id {
                 PresetId::Low => "low",
                 PresetId::Medium => "medium",
                 PresetId::High => "high",
                 PresetId::Ultra => "ultra",
-                PresetId::B580Smooth | PresetId::Recommended => unreachable!(),
+                PresetId::B580Smooth
+                | PresetId::Recommended
+                | PresetId::SeriesS
+                | PresetId::SeriesX
+                | PresetId::Ps5Pro => unreachable!(),
             };
             apply_shared_quality_tier(&mut patch, tier_id);
             let tier_tex = patch
@@ -3134,5 +3333,112 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn console_presets_series_s_series_x_and_ps5_pro_honor_vendor_vram_and_schema_rules() {
+        // Serde camelCase wire format contract
+        assert_eq!(serde_json::to_string(&PresetId::SeriesS).unwrap(), "\"seriesS\"");
+        assert_eq!(serde_json::to_string(&PresetId::SeriesX).unwrap(), "\"seriesX\"");
+        assert_eq!(serde_json::to_string(&PresetId::Ps5Pro).unwrap(), "\"ps5Pro\"");
+
+        let b580 = mock_hw(GpuVendor::Intel, 12_288);
+        let nv12 = mock_hw(GpuVendor::Nvidia, 12_288);
+        let amd16 = mock_hw(GpuVendor::Amd, 16_384);
+        let nv8 = mock_hw(GpuVendor::Nvidia, 8_192);
+
+        for (preset, expected_console, expected_mode) in [
+            (PresetId::SeriesS, "series-s", "balanced"),
+            (PresetId::SeriesX, "series-x", "quality"),
+            (PresetId::Ps5Pro, "series-x", "quality"),
+        ] {
+            // Intel B580 12 GB (with XeSS SR + FG)
+            let p_b580 = compute_preset_patch(preset, &b580, true, true);
+            assert_eq!(p_b580.menu.get("console").map(String::as_str), Some(expected_console));
+            assert_eq!(p_b580.menu.get("stream_budget").map(String::as_str), Some(""));
+            assert_eq!(p_b580.settings.get("upscaler").map(String::as_str), Some("xess"));
+            assert_eq!(p_b580.settings.get("upscaler_mode").map(String::as_str), Some(expected_mode));
+            assert_eq!(p_b580.settings.get("upscaler_sharpening").map(String::as_str), Some("0.4"));
+            assert_eq!(p_b580.settings.get("frame_rate").map(String::as_str), Some("120"));
+            assert_ne!(p_b580.settings.get("frame_rate").map(String::as_str), Some("30"));
+            assert_eq!(p_b580.settings.get("frame_generator").map(String::as_str), Some("xess"));
+            assert_eq!(p_b580.settings.get("frame_generation").map(String::as_str), Some("2x"));
+            assert_eq!(p_b580.settings.get("texture_detail").map(String::as_str), Some("default"));
+
+            // Intel B580 without XeSS falls back to FSR and FG off
+            let p_b580_nosdk = compute_preset_patch(preset, &b580, false, false);
+            assert_eq!(p_b580_nosdk.settings.get("upscaler").map(String::as_str), Some("fsr"));
+            assert_eq!(p_b580_nosdk.settings.get("frame_generator").map(String::as_str), Some("default"));
+            assert_eq!(p_b580_nosdk.settings.get("frame_generation").map(String::as_str), Some("off"));
+
+            // NVIDIA 12 GB uses DLSS + Reflex
+            let p_nv = compute_preset_patch(preset, &nv12, false, false);
+            assert_eq!(p_nv.menu.get("console").map(String::as_str), Some(expected_console));
+            assert_eq!(p_nv.menu.get("stream_budget").map(String::as_str), Some(""));
+            assert_eq!(p_nv.settings.get("upscaler").map(String::as_str), Some("dlss"));
+            assert_eq!(p_nv.settings.get("frame_rate").map(String::as_str), Some("120"));
+            assert_ne!(p_nv.settings.get("frame_rate").map(String::as_str), Some("30"));
+            assert_eq!(p_nv.settings.get("frame_generator").map(String::as_str), Some("dlss"));
+            assert_eq!(p_nv.settings.get("frame_generation").map(String::as_str), Some("2x"));
+
+            // AMD 16 GB uses FSR and keeps Anti-Lag 2 off
+            let p_amd = compute_preset_patch(preset, &amd16, false, false);
+            assert_eq!(p_amd.menu.get("console").map(String::as_str), Some(expected_console));
+            assert_eq!(p_amd.menu.get("stream_budget").map(String::as_str), Some(""));
+            assert_eq!(p_amd.settings.get("upscaler").map(String::as_str), Some("fsr"));
+            assert_eq!(p_amd.settings.get("antilag2").map(String::as_str), Some("off"));
+            assert_eq!(p_amd.settings.get("frame_rate").map(String::as_str), Some("120"));
+            assert_ne!(p_amd.settings.get("frame_rate").map(String::as_str), Some("30"));
+
+            // 8 GB GPU clamps texture_detail safely and keeps FG off
+            let p_nv8 = compute_preset_patch(preset, &nv8, false, false);
+            assert_eq!(p_nv8.settings.get("texture_detail").map(String::as_str), Some("1 level down"));
+            assert_eq!(p_nv8.settings.get("frame_generation").map(String::as_str), Some("off"));
+
+            // Validate every emitted key/value against schema and zero UNUSED_BY_TITLE_KEYS
+            for patch in [&p_b580, &p_b580_nosdk, &p_nv, &p_amd, &p_nv8] {
+                for (k, v) in &patch.settings {
+                    assert!(
+                        !schema::raw::is_unused_by_title(k),
+                        "{preset:?} must not emit unused key {k}"
+                    );
+                    schema::validate_setting_value(k, v).unwrap_or_else(|e| {
+                        panic!("{preset:?} emitted invalid {k}={v}: {e}")
+                    });
+                }
+            }
+        }
+
+        // PS5 Pro specific high-RT/shadow/water/texture parity checks
+        let ps5 = compute_preset_patch(PresetId::Ps5Pro, &b580, true, true);
+        assert_eq!(ps5.settings.get("global_illumination_quality").map(String::as_str), Some("high"));
+        assert_eq!(ps5.settings.get("reflection_quality").map(String::as_str), Some("high"));
+        assert_eq!(ps5.settings.get("mirror_quality").map(String::as_str), Some("high"));
+        assert_eq!(ps5.settings.get("directional_shadow_quality").map(String::as_str), Some("high"));
+        assert_eq!(ps5.settings.get("local_shadow_quality").map(String::as_str), Some("high"));
+        assert_eq!(ps5.settings.get("shadow_soft_shadows").map(String::as_str), Some("high"));
+        assert_eq!(ps5.settings.get("bvh_quality").map(String::as_str), Some("ultra"));
+        assert_eq!(ps5.settings.get("rt_directional_shadows").map(String::as_str), Some("low"));
+        assert_eq!(ps5.settings.get("rt_local_shadows").map(String::as_str), Some("low"));
+        assert_eq!(ps5.settings.get("rt_lod_light_shadows").map(String::as_str), Some("on"));
+        assert_eq!(ps5.settings.get("rt_dynamic_shadows").map(String::as_str), Some("on"));
+        assert_eq!(ps5.settings.get("volumetrics_quality").map(String::as_str), Some("medium"));
+        assert_eq!(ps5.settings.get("volumetrics_lighting_quality").map(String::as_str), Some("medium"));
+        assert_eq!(ps5.settings.get("volumetrics_raymarch_resolution_unclamped").map(String::as_str), Some("on"));
+        assert_eq!(ps5.settings.get("water_quality").map(String::as_str), Some("high"));
+        assert_eq!(ps5.settings.get("water_lighting_quality").map(String::as_str), Some("high"));
+        assert_eq!(ps5.settings.get("water_simulation_quality").map(String::as_str), Some("high"));
+        assert_eq!(ps5.settings.get("water_surface_wave_sim_quality").map(String::as_str), Some("high"));
+        assert_eq!(ps5.settings.get("vehicle_texture_limit").map(String::as_str), Some("ultra"));
+        assert_eq!(ps5.settings.get("people_texture_limit").map(String::as_str), Some("high"));
+        assert_eq!(ps5.settings.get("directional_screen_space_shadow_quality").map(String::as_str), Some("2"));
+
+        // Series S / Series X reset graphics overrides cleanly to "default"
+        let ss = compute_preset_patch(PresetId::SeriesS, &b580, true, true);
+        assert_eq!(ss.settings.get("global_illumination_quality").map(String::as_str), Some("default"));
+        assert_eq!(ss.settings.get("bvh_quality").map(String::as_str), Some("default"));
+        let sx = compute_preset_patch(PresetId::SeriesX, &b580, true, true);
+        assert_eq!(sx.settings.get("global_illumination_quality").map(String::as_str), Some("default"));
+        assert_eq!(sx.settings.get("bvh_quality").map(String::as_str), Some("default"));
     }
 }

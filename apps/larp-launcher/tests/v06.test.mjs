@@ -5,10 +5,13 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { computeVramEstimate, formatDeltaMb, formatGb } from "../src/lib/vram.ts";
 import {
+  assignBenchRunNumbers,
   compareReportZones,
   computeEnvParity,
   computeKpiDeltas,
+  formatBenchRunLabel,
   formatDiscordMarkdown,
+  formatLocalBenchTimestamp,
 } from "../src/lib/bench.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -454,4 +457,49 @@ test("L6c PlayPage defensive CLI budget override banner and App.tsx override ref
   assert.ok(app.includes("p.menu?.stream_budget !== undefined"));
   assert.ok(app.includes("p.menu?.card_budget !== undefined"));
   assert.ok(app.includes("p.menu?.console !== undefined"));
+});
+
+test("W7-Launcher: numbered local-time benchmark labels, console presets wiring, and closed-game restart badge fix", () => {
+  const reports = [
+    { id: "r-newest.json", timestampUtc: "2026-12-26T10:54:00Z", commitSha: "bd6264e99", total: { avgFps: 28.24 } },
+    { id: "r-oldest-b.json", timestampUtc: "2026-12-20T08:00:00Z", commitSha: "1111111aa", total: { avgFps: 22.0 } },
+    { id: "r-oldest-a.json", timestampUtc: "2026-12-20T08:00:00Z", commitSha: "0000000bb", total: null },
+  ];
+  const nums = assignBenchRunNumbers(reports);
+  assert.equal(nums.get("r-oldest-a.json"), 1);
+  assert.equal(nums.get("r-oldest-b.json"), 2);
+  assert.equal(nums.get("r-newest.json"), 3);
+
+  const localTs = formatLocalBenchTimestamp("2026-12-26T10:54:00Z");
+  assert.match(localTs, /^\d{2}-\d{2} \d{2}:\d{2}$/);
+  assert.equal(formatLocalBenchTimestamp("not-a-timestamp"), "not-a-timestamp");
+  assert.equal(formatLocalBenchTimestamp(""), "—");
+
+  const labelNewest = formatBenchRunLabel(reports[0], nums.get(reports[0].id));
+  assert.equal(labelNewest, `#3 · ${localTs} · bd6264e · 28.2 FPS`);
+  const labelNullTotal = formatBenchRunLabel(reports[2], nums.get(reports[2].id));
+  assert.ok(labelNullTotal.startsWith("#1 · "));
+  assert.ok(labelNullTotal.endsWith(" · 0000000 · —"));
+
+  const srcRoot = path.join(repoRoot, "apps/larp-launcher/src");
+  const readSrc = (rel) => fs.readFileSync(path.join(srcRoot, rel), "utf8");
+
+  // Console presets wired across ipc-contract, GraphicsPage, PlayPage, App
+  const ipc = readSrc("ipc-contract.ts");
+  assert.ok(ipc.includes('"seriesS"') && ipc.includes('"seriesX"') && ipc.includes('"ps5Pro"'));
+  const play = readSrc("pages/PlayPage.tsx");
+  assert.ok(play.includes('id: "seriesS"') && play.includes('id: "seriesX"') && play.includes('id: "ps5Pro"'));
+
+  // Closed-game restart badge fix in GraphicsPage
+  const gfx = readSrc("pages/GraphicsPage.tsx");
+  assert.ok(gfx.includes("ctx.running && restartRequiredCount > 0"));
+  assert.ok(gfx.includes("gameRunning={ctx.running}"));
+  assert.ok(gfx.includes("Next launch"));
+  assert.ok(gfx.includes("Applies on launch"));
+  assert.ok(gfx.includes("ps5ProLowVram"));
+
+  // BenchmarkPage uses numbered local-time labels and passes runNumbers to Discord export
+  const benchPage = readSrc("pages/BenchmarkPage.tsx");
+  assert.ok(benchPage.includes("assignBenchRunNumbers"));
+  assert.ok(benchPage.includes("formatDiscordMarkdown(runA, runB, runNumbers)"));
 });

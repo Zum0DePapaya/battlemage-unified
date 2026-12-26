@@ -143,10 +143,19 @@ const DEAD_START_KEYS = new Set(["panel_shown", "graphics_preset"]);
 const PRESETS: { id: PresetId; label: string }[] = [
   { id: "b580Smooth", label: "B580 12 GB Smooth" },
   { id: "recommended", label: "Recommended (This PC)" },
+  { id: "seriesS", label: "Series S (Console Parity)" },
+  { id: "seriesX", label: "Series X / PS5 (Console Parity)" },
+  { id: "ps5Pro", label: "PS5 Pro (High RT · 12 GB+)" },
   { id: "low", label: "Low" },
   { id: "medium", label: "Medium" },
   { id: "high", label: "High" },
   { id: "ultra", label: "Ultra (16 GB+ warning)" },
+];
+
+const CONSOLE_PRESET_BUTTONS: { id: PresetId; label: string; hint: string }[] = [
+  { id: "seriesS", label: "Series S", hint: "Xbox Series S parity (Balanced scaling, 120 FPS cap)" },
+  { id: "seriesX", label: "Series X / PS5", hint: "Xbox Series X / PS5 parity (Quality scaling, 120 FPS cap)" },
+  { id: "ps5Pro", label: "PS5 Pro", hint: "PS5 Pro high-RT/shadow/water/texture parity (12 GB+ VRAM recommended)" },
 ];
 
 type EntryKind = "setting" | "start" | "layer";
@@ -592,17 +601,38 @@ export default function GraphicsPage() {
 
   const activePreset = useMemo<PresetId | "custom">(() => {
     const s = ctx.snap?.settings ?? {};
+    const consoleVal = (ctx.state?.launch.consoleOverride ?? ctx.snap?.menu.console ?? "series-x").toLowerCase();
     const gi = (s.global_illumination_quality ?? "").toLowerCase();
     const rtDyn = (s.rt_dynamic_shadows ?? "").toLowerCase();
     const wx = s.water_reflection_res_x ?? "";
     const vol = (s.volumetrics_quality ?? "").toLowerCase();
+    const bvh = (s.bvh_quality ?? "").toLowerCase();
+    const waterLight = (s.water_lighting_quality ?? "").toLowerCase();
+    const lighting = (s.lighting_quality ?? "").toLowerCase();
     if (gi === "medium" && rtDyn === "off" && wx === "512" && vol === "low") return "b580Smooth";
+    if (consoleVal === "series-x" && gi === "high" && vol === "medium" && bvh === "ultra" && waterLight === "high") {
+      return "ps5Pro";
+    }
+    if ((!gi || gi === "default") && (!vol || vol === "default") && (!lighting || lighting === "default")) {
+      return consoleVal === "series-s" ? "seriesS" : "seriesX";
+    }
     if (gi === "low" && vol === "low") return "low";
     if (gi === "medium" && vol === "medium") return "medium";
     if (gi === "high" && vol === "high") return "high";
     if (gi === "ultra" && vol === "ultra") return "ultra";
     return "custom";
-  }, [ctx.snap]);
+  }, [ctx.snap, ctx.state?.launch.consoleOverride]);
+
+  const effectiveGpuVramMb = useMemo(() => {
+    const hw = ctx.hardware;
+    if (!hw) return 0;
+    if (hw.isUma) {
+      const budget = hw.localBudgetMb ?? 0;
+      return budget > 0 ? budget : Math.floor((hw.totalRamMb ?? 0) / 2);
+    }
+    return hw.vramMb ?? 0;
+  }, [ctx.hardware]);
+  const ps5ProLowVram = effectiveGpuVramMb > 0 && effectiveGpuVramMb < 10_240;
 
   const moveSelection = (dir: -1 | 1) => {
     if (visibleRows.length === 0) return;
@@ -696,6 +726,44 @@ export default function GraphicsPage() {
             </button>
           </div>
 
+          <div className="flex items-center gap-1 flex-none" role="group" aria-label="Console presets">
+            {CONSOLE_PRESET_BUTTONS.map((cp) => {
+              const isCurrent = activePreset === cp.id;
+              const isPs5Warn = cp.id === "ps5Pro" && ps5ProLowVram;
+              return (
+                <button
+                  key={cp.id}
+                  type="button"
+                  disabled={ctx.disabled}
+                  title={
+                    isPs5Warn
+                      ? `${cp.hint} — GPU reports ${formatGb(effectiveGpuVramMb)} (< 10 GB VRAM warning)`
+                      : cp.hint
+                  }
+                  onClick={() => {
+                    setSelectedPreset(cp.id);
+                    void ctx.openPreset(cp.id);
+                  }}
+                  className="l-btn !min-h-[28px] !py-0 !px-2 text-[11.5px]"
+                  style={
+                    isCurrent
+                      ? {
+                          background: "var(--accent-soft)",
+                          borderColor: "var(--accent-line)",
+                          color: "var(--accent-2)",
+                        }
+                      : undefined
+                  }
+                >
+                  <span>{cp.label}</span>
+                  {isPs5Warn && (
+                    <AlertTriangle size={11} style={{ color: "var(--warn)" }} aria-label="Low VRAM warning" />
+                  )}
+                </button>
+              );
+            })}
+          </div>
+
           <div className="relative flex items-center">
             <Search size={13} className="absolute left-2.5 pointer-events-none" style={{ color: "var(--text-faint)" }} />
             <input
@@ -743,6 +811,23 @@ export default function GraphicsPage() {
           </span>
         </div>
       </div>
+
+      {/* Non-blocking PS5 Pro low-VRAM advisory when GPU < 10 GB */}
+      {selectedPreset === "ps5Pro" && ps5ProLowVram && (
+        <div
+          className="flex-none flex items-center gap-2 px-3 py-1.5 rounded-md text-[11.5px]"
+          style={{
+            background: "var(--warn-soft)",
+            border: "var(--border-width) solid var(--warn-line)",
+            color: "var(--warn)",
+          }}
+        >
+          <AlertTriangle size={13} className="flex-none" />
+          <span>
+            PS5 Pro targets 12 GB+ VRAM (high RT, shadows, water &amp; textures). Detected {formatGb(effectiveGpuVramMb)} — you can still apply it, or use Series S / B580 Smooth for extra VRAM headroom.
+          </span>
+        </div>
+      )}
 
       {/* Pinned 52px Single-Row Stacked Dynamic VRAM Budget Bar */}
       <section
@@ -882,6 +967,7 @@ export default function GraphicsPage() {
                 selected={selectedKey === row.key}
                 disabled={ctx.hardLocked}
                 isIntelGpu={isIntelGpu}
+                gameRunning={ctx.running}
                 onNavigate={moveSelection}
                 onSelect={() => {
                   setSelectedKey(row.key);
@@ -918,6 +1004,7 @@ export default function GraphicsPage() {
                     selected={selectedKey === row.key}
                     disabled
                     isIntelGpu={isIntelGpu}
+                    gameRunning={ctx.running}
                     onNavigate={moveSelection}
                     onSelect={() => setSelectedKey(row.key)}
                     onChange={() => {}}
@@ -945,6 +1032,7 @@ export default function GraphicsPage() {
               value={inspectedVal}
               disabled={ctx.hardLocked}
               isIntelGpu={isIntelGpu}
+              gameRunning={ctx.running}
               onCloseDrawer={() => setDrawerOpen(false)}
               onCopyKey={async () => {
                 try {
@@ -977,7 +1065,7 @@ export default function GraphicsPage() {
             <span className="font-semibold">
               {dirtyCount} unsaved change{dirtyCount === 1 ? "" : "s"}
             </span>
-            {restartRequiredCount > 0 && (
+            {ctx.running && restartRequiredCount > 0 && (
               <span className="mono-sm text-[11.5px]" style={{ color: "var(--warn)" }}>
                 · {restartRequiredCount} require restart
               </span>
@@ -1021,15 +1109,30 @@ export default function GraphicsPage() {
                   <td className="py-1.5 pr-3 mono-sm" style={{ color: "var(--text-muted)" }}>{d.from || "default"}</td>
                   <td className="py-1.5 pr-3 mono-sm" style={{ color: "var(--accent-2)" }}>{d.to || "default"}</td>
                   <td className="py-1.5">
-                    <span className={`l-badge ${d.row.whenKind === "now" ? "l-pill-now" : d.row.whenKind === "reset" ? "l-pill-reset" : "l-pill-start"}`}>
-                      {d.row.whenKind === "now"
-                        ? "Live"
-                        : isIntelGpu
+                    {d.row.whenKind === "now" ? (
+                      <span className="l-badge l-pill-now">Live</span>
+                    ) : ctx.running ? (
+                      <span
+                        className={`l-badge ${d.row.whenKind === "reset" ? "l-pill-reset" : "l-pill-start"}`}
+                      >
+                        {isIntelGpu
                           ? "Restart required"
                           : d.row.whenKind === "reset"
                             ? "Reset"
                             : "Restart"}
-                    </span>
+                      </span>
+                    ) : (
+                      <span
+                        className="l-badge"
+                        style={{
+                          color: "var(--text-muted)",
+                          borderColor: "var(--border-default)",
+                          background: "var(--bg-card-2)",
+                        }}
+                      >
+                        Next launch
+                      </span>
+                    )}
                   </td>
                 </tr>
               ))}
@@ -1062,6 +1165,7 @@ function StepperRow({
   selected,
   disabled,
   isIntelGpu,
+  gameRunning,
   onNavigate,
   onSelect,
   onChange,
@@ -1072,6 +1176,7 @@ function StepperRow({
   selected: boolean;
   disabled: boolean;
   isIntelGpu: boolean;
+  gameRunning: boolean;
   onNavigate: (dir: -1 | 1) => void;
   onSelect: () => void;
   onChange: (nextVal: string) => void;
@@ -1173,16 +1278,27 @@ function StepperRow({
             </span>
           )}
           {row.whenKind !== "now" && !row.noReader && (
-            isIntelGpu ? (
+            gameRunning ? (
               <span
                 className="l-badge text-[10px] inline-flex items-center gap-1"
                 style={{ color: "var(--warn)", borderColor: "var(--warn)" }}
-                title="Live renderer resets are disabled on Intel Arc; restart the game to apply this setting."
+                title={
+                  isIntelGpu
+                    ? "Live renderer resets are disabled on Intel Arc; restart the game to apply this setting."
+                    : "Restart the game to apply this setting."
+                }
               >
                 <RotateCw size={10} className="flex-none" /> Restart required
               </span>
             ) : (
-              <RotateCw size={11} style={{ color: "var(--warn)" }} className="flex-none opacity-80" aria-label="Requires restart" />
+              <span
+                className="inline-flex items-center flex-none opacity-55"
+                style={{ color: "var(--text-faint)" }}
+                title="Applies on next launch (requires game restart if changed while running)."
+                aria-label="Applies on next launch"
+              >
+                <RotateCw size={11} className="flex-none" />
+              </span>
             )
           )}
           {isIntelGpu && INTEL_ARC_CLAMPED_LOW_KEYS.has(row.key) && isSettingAboveLow(value) && (
@@ -1259,6 +1375,7 @@ function InspectorPanel({
   value,
   disabled,
   isIntelGpu,
+  gameRunning,
   onCloseDrawer,
   onCopyKey,
   onResetDefault,
@@ -1268,6 +1385,7 @@ function InspectorPanel({
   value: string;
   disabled: boolean;
   isIntelGpu: boolean;
+  gameRunning: boolean;
   onCloseDrawer: () => void;
   onCopyKey: () => void;
   onResetDefault: () => void;
@@ -1353,23 +1471,32 @@ function InspectorPanel({
 
       {/* Live / Reset / Restart + Default */}
       <div className="flex items-center gap-2 flex-wrap">
-        <span
-          className={`l-badge ${
-            row.whenKind === "now"
-              ? "l-pill-now"
-              : row.whenKind === "reset"
-                ? "l-pill-reset"
-                : "l-pill-start"
-          }`}
-        >
-          {row.whenKind === "now"
-            ? "Live"
-            : isIntelGpu
+        {row.whenKind === "now" ? (
+          <span className="l-badge l-pill-now">Live</span>
+        ) : gameRunning ? (
+          <span
+            className={`l-badge ${
+              row.whenKind === "reset" ? "l-pill-reset" : "l-pill-start"
+            }`}
+          >
+            {isIntelGpu
               ? "Restart required"
               : row.whenKind === "reset"
                 ? "Renderer Reset"
-                : "New Session"}
-        </span>
+                : "Restart required"}
+          </span>
+        ) : (
+          <span
+            className="l-badge"
+            style={{
+              color: "var(--text-muted)",
+              borderColor: "var(--border-default)",
+              background: "var(--bg-card-2)",
+            }}
+          >
+            Applies on launch
+          </span>
+        )}
         <span className="mono-sm text-[11px]" style={{ color: "var(--text-faint)" }}>
           Default ({resolvedDefault})
         </span>

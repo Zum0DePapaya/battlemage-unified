@@ -86,6 +86,9 @@ const PATH_FIELDS: PathField[] = [
 
 const QUICK_PROFILES: { id: PresetId; label: string }[] = [
   { id: "b580Smooth", label: "B580 12 GB Smooth" },
+  { id: "seriesS", label: "Series S" },
+  { id: "seriesX", label: "Series X" },
+  { id: "ps5Pro", label: "PS5 Pro" },
   { id: "medium", label: "Balanced" },
   { id: "high", label: "Quality" },
 ];
@@ -492,15 +495,25 @@ export default function PlayPage() {
   // Detect active quick profile accurately from real settings.ini values
   const activeProfileLabel = useMemo(() => {
     const s = ctx.snap?.settings ?? {};
+    const consoleVal = (ctx.state?.launch.consoleOverride ?? ctx.snap?.menu.console ?? "series-x").toLowerCase();
     const gi = (s.global_illumination_quality ?? "").toLowerCase();
     const rtDyn = (s.rt_dynamic_shadows ?? "").toLowerCase();
     const wx = s.water_reflection_res_x ?? "";
     const vol = (s.volumetrics_quality ?? "").toLowerCase();
+    const bvh = (s.bvh_quality ?? "").toLowerCase();
+    const waterLight = (s.water_lighting_quality ?? "").toLowerCase();
+    const lighting = (s.lighting_quality ?? "").toLowerCase();
     if (gi === "medium" && rtDyn === "off" && wx === "512" && vol === "low") return "b580Smooth";
+    if (consoleVal === "series-x" && gi === "high" && vol === "medium" && bvh === "ultra" && waterLight === "high") {
+      return "ps5Pro";
+    }
+    if ((!gi || gi === "default") && (!vol || vol === "default") && (!lighting || lighting === "default")) {
+      return consoleVal === "series-s" ? "seriesS" : "seriesX";
+    }
     if (gi === "medium" && vol === "medium") return "medium";
     if (gi === "high" && vol === "high") return "high";
     return "custom";
-  }, [ctx.snap]);
+  }, [ctx.snap, ctx.state?.launch.consoleOverride]);
 
   const consoleProfile =
     (ctx.state?.launch.consoleOverride ?? ctx.snap?.menu.console ?? "series-s").toLowerCase() === "series-x"

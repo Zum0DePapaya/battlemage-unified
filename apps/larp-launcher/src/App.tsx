@@ -9,6 +9,7 @@ import {
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
   Activity,
+  AlertTriangle,
   Gamepad2,
   HeartPulse,
   History,
@@ -125,7 +126,7 @@ const NAV: { id: PageId; labelKey: UiKey; fallbackLabel: string; icon: typeof Pl
 
 const DEAD_START_KEYS = new Set(["panel_shown", "graphics_preset"]);
 
-const PRESET_TITLE_KEYS: Record<PresetId, UiKey> = {
+const PRESET_TITLE_KEYS: Partial<Record<PresetId, UiKey>> = {
   b580Smooth: "preset.b580Smooth" as UiKey,
   recommended: "preset.recommended",
   low: "preset.low",
@@ -133,6 +134,15 @@ const PRESET_TITLE_KEYS: Record<PresetId, UiKey> = {
   high: "preset.high",
   ultra: "preset.ultra",
 };
+
+function presetDisplayName(id: PresetId, t: (k: UiKey) => string): string {
+  if (id === "b580Smooth") return "B580 12 GB Smooth";
+  if (id === "seriesS") return "Series S";
+  if (id === "seriesX") return "Series X / PS5";
+  if (id === "ps5Pro") return "PS5 Pro";
+  const key = PRESET_TITLE_KEYS[id];
+  return key ? t(key) : id;
+}
 
 const CONTROLS_START_KEYS = new Set([
   "sensitivity",
@@ -947,7 +957,7 @@ export default function App() {
       const next = await ipc.applyPreset(id);
       setSnap(next);
       setPresetModal((cur) => (cur === activeModal ? null : cur));
-      notify(uiTRef.current("toast.presetApplied", { name: uiTRef.current(PRESET_TITLE_KEYS[id]) }));
+      notify(uiTRef.current("toast.presetApplied", { name: presetDisplayName(id, uiTRef.current) }));
       void refreshRecommended();
       void refreshBootstrap();
     } catch (e) {
@@ -1812,13 +1822,19 @@ export default function App() {
           (r) => (r.current ?? "").trim().toLowerCase() !== (r.target ?? "").trim().toLowerCase(),
         );
         const visiblePresetRows = presetShowAll ? presetModal.rows : changedRows;
+        const effectiveVramMb = hardware
+          ? hardware.isUma
+            ? (hardware.localBudgetMb ?? 0) > 0
+              ? (hardware.localBudgetMb ?? 0)
+              : Math.floor((hardware.totalRamMb ?? 0) / 2)
+            : (hardware.vramMb ?? 0)
+          : 0;
+        const showPs5ProVramWarn =
+          presetModal.id === "ps5Pro" && effectiveVramMb > 0 && effectiveVramMb < 10_240;
         return (
           <Modal
             title={uiT("modal.presetTitle", {
-              name:
-                presetModal.id === "b580Smooth"
-                  ? "B580 12 GB Smooth"
-                  : uiT(PRESET_TITLE_KEYS[presetModal.id]),
+              name: presetDisplayName(presetModal.id, uiT),
             })}
             onClose={closePreset}
             wide
@@ -1838,6 +1854,22 @@ export default function App() {
               </>
             }
           >
+            {showPs5ProVramWarn && (
+              <div
+                className="rounded-lg px-3 py-2 mb-3 text-xs flex items-start gap-2"
+                style={{
+                  background: "var(--warn-soft)",
+                  border: "var(--border-width) solid var(--warn-line)",
+                  color: "var(--warn)",
+                }}
+              >
+                <AlertTriangle size={14} className="flex-none mt-0.5" />
+                <span>
+                  PS5 Pro targets 12 GB+ VRAM (high RT, shadows, water &amp; textures). Your GPU reports{" "}
+                  {(effectiveVramMb / 1024).toFixed(1)} GB — you can still apply this preset, or choose Series S / B580 Smooth for more VRAM headroom.
+                </span>
+              </div>
+            )}
             <div className="flex items-center justify-between gap-3 mb-3 flex-wrap">
               <div className="l-seg" role="group" aria-label="Preset diff filter">
                 <button
