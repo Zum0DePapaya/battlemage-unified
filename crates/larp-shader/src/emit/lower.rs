@@ -7864,6 +7864,69 @@ impl<'a> Lower<'a> {
         self.s.m.bin(c, Bin::Or, r, sign)
     }
 
+    /// Gate 6 §3 constant-width BFE lowering on admitted Intel Xe2 hosts (`T₁`).
+    /// Returns `None` without mutating the module whenever the conservative fallback
+    /// (`Self::bfe`) must run (widths `>= 32`, or signed crossing / dynamic offsets).
+    fn bfe_const_width(
+        &mut self,
+        a: V,
+        off: Result<u32, V>,
+        width_k: u32,
+        signed: bool,
+    ) -> Option<V> {
+        if width_k == 0 {
+            return Some(self.s.m.i32(0));
+        }
+        if width_k >= 32 {
+            return None;
+        }
+        let c = self.cur;
+        match off {
+            Ok(raw_o) => {
+                let o = raw_o & 31;
+                if o + width_k < 32 {
+                    if !signed && o == 0 {
+                        let mask = self.s.m.i32((1u32 << width_k) - 1);
+                        Some(self.s.m.bin(c, Bin::And, a, mask))
+                    } else {
+                        let k_w = self.s.m.i32(width_k);
+                        let k_o = self.s.m.i32(o);
+                        let op = if signed { 51 } else { 52 };
+                        Some(self.s.op(
+                            c,
+                            "tertiary.i32",
+                            Attr::ReadNone,
+                            self.s.t.i32,
+                            op,
+                            &[k_w, k_o, a],
+                        ))
+                    }
+                } else if o + width_k == 32 {
+                    let k_o = self.s.m.i32(o);
+                    let shift = if signed { Bin::AShr } else { Bin::LShr };
+                    Some(self.s.m.bin(c, shift, a, k_o))
+                } else if !signed {
+                    let k_o = self.s.m.i32(o);
+                    Some(self.s.m.bin(c, Bin::LShr, a, k_o))
+                } else {
+                    None
+                }
+            }
+            Err(off_v) if !signed => {
+                let k_w = self.s.m.i32(width_k);
+                Some(self.s.op(
+                    c,
+                    "tertiary.i32",
+                    Attr::ReadNone,
+                    self.s.t.i32,
+                    52,
+                    &[k_w, off_v, a],
+                ))
+            }
+            Err(_) => None,
+        }
+    }
+
     /// `(a >> off[4:0]) & ((1 << width) - 1)`, sign-extended from the field's
     /// top bit when `signed`; widths from 32 on take every bit. A signed
     /// field that runs past bit 31 extends from bit 31, as the hardware
@@ -11198,10 +11261,23 @@ impl<'a> Lower<'a> {
             "s_bfe_u32" | "s_bfe_i32" => {
                 // src1: offset in bits 0-4, width in bits 16-22.
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
-                let (k16, k127) = (self.s.m.i32(16), self.s.m.i32(0x7F));
-                let w = self.s.m.bin(c, Bin::LShr, b, k16);
-                let w = self.s.m.bin(c, Bin::And, w, k127);
-                (self.bfe(a, b, w, name == "s_bfe_i32"), None)
+                let signed = name == "s_bfe_i32";
+                if intel_xe2_idiom_gate()
+                    && let Some(ctrl) = self.s.m.int_value(b)
+                    && let Some(r) = self.bfe_const_width(
+                        a,
+                        Ok((ctrl as u32) & 31),
+                        ((ctrl as u32) >> 16) & 0x7F,
+                        signed,
+                    )
+                {
+                    (r, None)
+                } else {
+                    let (k16, k127) = (self.s.m.i32(16), self.s.m.i32(0x7F));
+                    let w = self.s.m.bin(c, Bin::LShr, b, k16);
+                    let w = self.s.m.bin(c, Bin::And, w, k127);
+                    (self.bfe(a, b, w, signed), None)
+                }
             }
             "s_and_b32" | "s_or_b32" | "s_xor_b32" | "s_andn2_b32" | "s_orn2_b32"
             | "s_nand_b32" | "s_nor_b32" | "s_xnor_b32" => {
@@ -15690,8 +15766,24 @@ impl<'a> Lower<'a> {
             }
             "v_bfe_u32" | "v_bfe_i32" => {
                 let (a, off, w) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
-                let w = m31(self, w);
-                self.bfe(a, off, w, name == "v_bfe_i32")
+                let signed = name == "v_bfe_i32";
+                if intel_xe2_idiom_gate()
+                    && let Some(wk) = self.s.m.int_value(w)
+                    && let Some(r) = self.bfe_const_width(
+                        a,
+                        match self.s.m.int_value(off) {
+                            Some(o) => Ok((o as u32) & 31),
+                            None => Err(off),
+                        },
+                        (wk as u32) & 31,
+                        signed,
+                    )
+                {
+                    r
+                } else {
+                    let w = m31(self, w);
+                    self.bfe(a, off, w, signed)
+                }
             }
             "v_bfi_b32" => {
                 let (m, a, b) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
@@ -20024,11 +20116,24 @@ mod int_image_load_tests {
     /// every record of a DXIL bitcode stream produced by `emit::bitcode::Module`
     /// (unabbreviated LLVM 3.7 records).
     pub(super) fn dxil_records(dxil: &[u8], mut record: impl FnMut(Option<u64>, u64, &[u64])) {
-        // Bitcode begins at the `BC\xc0\xde` magic inside the DXIL part.
-        let start = dxil
-            .windows(4)
-            .position(|w| w == b"BC\xc0\xde")
-            .expect("BC magic in DXIL");
+        // Bitcode begins at the `BC\xc0\xde` magic inside the `DXIL` chunk (do not scan
+        // from byte 0 of a DXBC container: bytes 2..4 are `BC`, so any MD5 hash starting
+        // with `0xc0, 0xde` creates a false `BC\xc0\xde` match at offset 2).
+        let start = if dxil.len() >= 32 && &dxil[..4] == b"DXBC" {
+            let count = u32::from_le_bytes(dxil[28..32].try_into().unwrap()) as usize;
+            (0..count)
+                .find_map(|i| {
+                    let off = u32::from_le_bytes(dxil[32 + 4 * i..36 + 4 * i].try_into().unwrap())
+                        as usize;
+                    (&dxil[off..off + 4] == b"DXIL").then_some(off + 8 + 24)
+                })
+                .expect("DXIL chunk in DXBC container")
+        } else {
+            dxil.windows(4)
+                .position(|w| w == b"BC\xc0\xde")
+                .expect("BC magic in DXIL")
+        };
+        assert_eq!(&dxil[start..start + 4], b"BC\xc0\xde", "BC magic in DXIL");
         let bc = &dxil[start + 4..];
         struct Bits<'a> {
             data: &'a [u8],
@@ -24214,5 +24319,283 @@ mod gate6_xe2_idiom_tests {
             "dead mul_hi must be DCE'd: {dead_calls:?}"
         );
         assert_eq!(sfi0_flags(&dead_dxil) & 0x8000, 0);
+    }
+
+    /// Exact old-shift oracle for `Lower::bfe(a, off, width, signed)`.
+    fn bfe_oracle(a: u32, off: u32, width: u32, signed: bool) -> u32 {
+        let o = off & 31;
+        let shifted = if signed {
+            ((a as i32) >> o) as u32
+        } else {
+            a >> o
+        };
+        let full = width >= 32;
+        let w = width & 31;
+        let mask = if full { u32::MAX } else { (1u32 << w) - 1 };
+        let r = shifted & mask;
+        if !signed || full || w == 0 {
+            return r;
+        }
+        let left = (32 - w) & 31;
+        (((r << left) as i32) >> left) as u32
+    }
+
+    const fn s_mov_lit(sdst: u8, lit: u32) -> [u32; 2] {
+        [0xBE80_03FF | ((sdst as u32) << 16), lit]
+    }
+
+    #[test]
+    fn bfe_scalar_vector_controls() {
+        // Test patterns: 0, all-ones, all 32 one-hot bits, alternating patterns, sign edges.
+        let mut patterns = vec![0u32, u32::MAX, 0x5555_5555, 0xAAAA_AAAA, 0x7FFF_FFFF, 0x8000_0000];
+        for bit in 0..32u32 {
+            patterns.push(1u32 << bit);
+        }
+
+        let lower_xe2 = |body: &[u32]| {
+            let _g = HostGuard::set(
+                false, false, true, false, 16, true, INTEL_WAVE16_AGNOSTIC, Some(opt::ALL),
+            );
+            lower_cs(body)
+        };
+        let lower_nv = |body: &[u32]| {
+            let _g = HostGuard::set(false, false, false, false, 32, true, 0, Some(opt::ALL));
+            lower_cs(body)
+        };
+        let lower_amd = |body: &[u32]| {
+            let _g = HostGuard::set(true, true, false, false, 32, false, 0, Some(opt::ALL));
+            lower_cs(body)
+        };
+        let lower_alch = |body: &[u32]| {
+            let _g = HostGuard::set(false, false, true, true, 8, true, 0, Some(opt::ALL));
+            lower_cs(body)
+        };
+        let lower_wine = |body: &[u32]| {
+            let _g = HostGuard::set(false, false, false, false, 16, true, 0, Some(opt::ALL));
+            lower_cs(body)
+        };
+
+        // 1. Scalar s_bfe_u32 / s_bfe_i32 across all widths 0..=127 and offsets 0..=127 + u32::MAX.
+        // Exhaustively sweep all 128 widths at key offsets AND all 128 offsets at key widths,
+        // plus u32::MAX control and Gate 6 §3 explicit edge cases.
+        let mut scalar_ctrl_cases: Vec<(u32, u32)> = Vec::new();
+        for w in 0..=127u32 {
+            scalar_ctrl_cases.push((0, w));
+            scalar_ctrl_cases.push((5, w));
+            scalar_ctrl_cases.push((31, w));
+        }
+        for o in 0..=127u32 {
+            scalar_ctrl_cases.push((o, 0));
+            scalar_ctrl_cases.push((o, 1));
+            scalar_ctrl_cases.push((o, 8));
+            scalar_ctrl_cases.push((o, 24));
+            scalar_ctrl_cases.push((o, 31));
+            scalar_ctrl_cases.push((o, 32));
+        }
+        scalar_ctrl_cases.push((63, 2));
+        scalar_ctrl_cases.push((u32::MAX, u32::MAX));
+
+        let mut hit_ubfe_s = 0usize;
+        let mut hit_ibfe_s = 0usize;
+        for &(raw_o, raw_w) in &scalar_ctrl_cases {
+            let ctrl = if raw_o == u32::MAX && raw_w == u32::MAX {
+                u32::MAX
+            } else {
+                (raw_o & 0xFFFF) | ((raw_w & 0x7F) << 16)
+            };
+            let eff_o = ctrl & 31;
+            let eff_w = (ctrl >> 16) & 0x7F;
+            for (op, signed) in [(0x27u32, false), (0x28u32, true)] {
+                let mut body = Vec::new();
+                body.extend_from_slice(&s_mov_lit(6, ctrl));
+                body.push(sop2(op, 7, 6, 0)); // s_bfe_{u,i}32 s7, s0, s6
+                body.push(vop1(0x01, 0, 7));
+
+                let xe2 = lower_xe2(&body);
+                let (calls, _) = inspect_dxil_calls_and_extracts(&xe2, "dx.op.tertiary.i32");
+                let tert_ops: Vec<u32> = calls
+                    .iter()
+                    .filter(|(n, _)| n == "dx.op.tertiary.i32")
+                    .map(|(_, c)| *c)
+                    .collect();
+
+                if eff_w == 0 || eff_w >= 32 || eff_o + eff_w >= 32 || (!signed && eff_o == 0) {
+                    assert!(
+                        tert_ops.is_empty(),
+                        "s_bfe(signed={signed}, o={eff_o}, w={eff_w}) must not emit tertiary.i32: {tert_ops:?}"
+                    );
+                } else {
+                    let want = if signed { 51 } else { 52 };
+                    assert_eq!(
+                        tert_ops,
+                        vec![want],
+                        "s_bfe(signed={signed}, o={eff_o}, w={eff_w}) must emit opcode {want}"
+                    );
+                    if signed {
+                        hit_ibfe_s += 1;
+                    } else {
+                        hit_ubfe_s += 1;
+                    }
+                }
+
+                // Evaluate every pattern on key boundaries + representative sample on all cases.
+                let sample: &[u32] = if matches!(eff_w, 0 | 1 | 2 | 8 | 24 | 31 | 32 | 33 | 127)
+                    && matches!(eff_o, 0 | 1 | 5 | 8 | 16 | 30 | 31)
+                {
+                    &patterns
+                } else {
+                    &[0, u32::MAX, 0x8000_0000, 0x5555_5555, 0xAAAA_AAAA]
+                };
+                for &a in sample {
+                    let want = bfe_oracle(a, eff_o, eff_w, signed);
+                    let got = eval_dxil_single_block(&xe2, [a, 0, 0, 0], false);
+                    assert_eq!(
+                        got, want,
+                        "s_bfe(signed={signed}, a={a:#x}, o={eff_o}, w={eff_w}) mismatch"
+                    );
+                }
+            }
+        }
+        assert!(hit_ubfe_s > 0 && hit_ibfe_s > 0, "expected scalar Ubfe/Ibfe hits");
+
+        // 2. Vector v_bfe_u32 / v_bfe_i32: literal (off, w), dynamic off + literal w, and dynamic w.
+        let mut hit_ubfe_v = 0usize;
+        let mut hit_ibfe_v = 0usize;
+        let vec_cases: &[(u32, u32)] = &[
+            (0, 0), (5, 0), (31, 0),
+            (0, 1), (0, 8), (0, 24), (0, 31), (0, 32), (0, 33), (0, 127),
+            (1, 1), (4, 8), (8, 16), (16, 15), (16, 16), (24, 8), (24, 9),
+            (31, 1), (31, 2), (63, 2), (64, 8), (127, 31), (u32::MAX, u32::MAX),
+        ];
+        for &(raw_o, raw_w) in vec_cases {
+            let eff_o = raw_o & 31;
+            let eff_w = raw_w & 31; // RDNA v_bfe masks width to 5 bits
+            for (op, signed) in [(0x148u32, false), (0x149u32, true)] {
+                // 2a. Literal off and literal w (via s_mov_b32 literals into s6/s7).
+                let mut body = vec![vop1(0x01, 1, 0)]; // v1 = s0
+                body.extend_from_slice(&s_mov_lit(6, raw_o));
+                body.extend_from_slice(&s_mov_lit(7, raw_w));
+                body.push(vop1(0x01, 2, 6)); // v2 = raw_o
+                body.push(vop1(0x01, 3, 7)); // v3 = raw_w
+                body.extend_from_slice(&vop3(op, 0, 256 + 1, 256 + 2, 256 + 3));
+
+                let xe2 = lower_xe2(&body);
+                let nv = lower_nv(&body);
+                assert_eq!(lower_amd(&body), nv, "AMD excluded 0-byte identity");
+                assert_eq!(lower_alch(&body), nv, "Alchemist excluded 0-byte identity");
+                assert_eq!(lower_wine(&body), nv, "Wine excluded 0-byte identity");
+
+                let (calls, _) = inspect_dxil_calls_and_extracts(&xe2, "dx.op.tertiary.i32");
+                let tert_ops: Vec<u32> = calls
+                    .iter()
+                    .filter(|(n, _)| n == "dx.op.tertiary.i32")
+                    .map(|(_, c)| *c)
+                    .collect();
+                if eff_w == 0 || eff_o + eff_w >= 32 || (!signed && eff_o == 0) {
+                    assert!(
+                        tert_ops.is_empty(),
+                        "v_bfe(signed={signed}, o={eff_o}, w={eff_w}) must not emit tertiary.i32: {tert_ops:?}"
+                    );
+                } else {
+                    let want = if signed { 51 } else { 52 };
+                    assert_eq!(tert_ops, vec![want]);
+                    if signed {
+                        hit_ibfe_v += 1;
+                    } else {
+                        hit_ubfe_v += 1;
+                    }
+                }
+
+                for &a in &patterns {
+                    let want = bfe_oracle(a, eff_o, eff_w, signed);
+                    assert_eq!(
+                        eval_dxil_single_block(&xe2, [a, 0, 0, 0], false),
+                        want,
+                        "v_bfe const(signed={signed}, a={a:#x}, o={raw_o}, w={raw_w})"
+                    );
+                    assert_eq!(
+                        eval_dxil_single_block(&nv, [a, 0, 0, 0], false),
+                        want,
+                        "v_bfe baseline(signed={signed}, a={a:#x}, o={raw_o}, w={raw_w})"
+                    );
+                }
+
+                // 2b. Dynamic off (s1 -> v2) + literal w (s7 -> v3).
+                let mut dyn_off_body = vec![vop1(0x01, 1, 0), vop1(0x01, 2, 1)];
+                dyn_off_body.extend_from_slice(&s_mov_lit(7, raw_w));
+                dyn_off_body.push(vop1(0x01, 3, 7));
+                dyn_off_body.extend_from_slice(&vop3(op, 0, 256 + 1, 256 + 2, 256 + 3));
+
+                let xe2_do = lower_xe2(&dyn_off_body);
+                let (calls_do, _) = inspect_dxil_calls_and_extracts(&xe2_do, "dx.op.tertiary.i32");
+                let tert_do: Vec<u32> = calls_do
+                    .iter()
+                    .filter(|(n, _)| n == "dx.op.tertiary.i32")
+                    .map(|(_, c)| *c)
+                    .collect();
+                if !signed && eff_w > 0 {
+                    assert_eq!(tert_do, vec![52], "unsigned dyn-off literal w={eff_w} uses Ubfe 52");
+                } else {
+                    assert!(tert_do.is_empty(), "signed dyn-off or w=0 must not emit tertiary.i32");
+                }
+                for &a in &[0u32, u32::MAX, 0x8000_0000, 0x5555_5555, 0xAAAA_AAAA] {
+                    for &dyn_o in &[0u32, 1, 15, 31, 32, 63, 127, u32::MAX] {
+                        let want = bfe_oracle(a, dyn_o, eff_w, signed);
+                        assert_eq!(
+                            eval_dxil_single_block(&xe2_do, [a, dyn_o, 0, 0], false),
+                            want,
+                            "v_bfe dyn_off(signed={signed}, a={a:#x}, o={dyn_o}, w={raw_w})"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(hit_ubfe_v > 0 && hit_ibfe_v > 0, "expected vector Ubfe/Ibfe hits");
+
+        // Explicit Gate 6 §3 witness: a=0x80000000, off=63, w=2 -> unsigned 1, signed 0xffffffff.
+        assert_eq!(bfe_oracle(0x8000_0000, 63, 2, false), 1);
+        assert_eq!(bfe_oracle(0x8000_0000, 63, 2, true), u32::MAX);
+
+        // 3. Dynamic width equivalents: Xe2 must fall back to exact original shift path (no tertiary.i32)
+        // and match excluded hosts byte-for-byte on excluded hosts + semantically on Xe2.
+        for (op, signed) in [(0x148u32, false), (0x149u32, true)] {
+            let mut dyn_w = vec![vop1(0x01, 1, 0), vop1(0x01, 2, 1), vop1(0x01, 3, 2)];
+            dyn_w.extend_from_slice(&vop3(op, 0, 256 + 1, 256 + 2, 256 + 3));
+            let xe2 = lower_xe2(&dyn_w);
+            let nv = lower_nv(&dyn_w);
+            assert_eq!(lower_amd(&dyn_w), nv);
+            assert_eq!(lower_alch(&dyn_w), nv);
+            let (calls, _) = inspect_dxil_calls_and_extracts(&xe2, "dx.op.tertiary.i32");
+            assert!(calls.iter().all(|(n, _)| n != "dx.op.tertiary.i32"));
+            for &(a, o, w) in &[
+                (0x8000_0000u32, 63u32, 2u32),
+                (0xFFFF_FFFF, 0, 32),
+                (0x5555_5555, 7, 13),
+                (0xAAAA_AAAA, 24, 12),
+            ] {
+                let want = bfe_oracle(a, o, w & 31, signed);
+                assert_eq!(eval_dxil_single_block(&xe2, [a, o, w, 0], false), want);
+            }
+        }
+        // Scalar dynamic control (s_bfe_{u,i}32 s7, s0, s1) -> no tertiary.i32, exact oracle.
+        for (op, signed) in [(0x27u32, false), (0x28u32, true)] {
+            let body = [sop2(op, 7, 1, 0), vop1(0x01, 0, 7)];
+            let xe2 = lower_xe2(&body);
+            let nv = lower_nv(&body);
+            assert_eq!(lower_amd(&body), nv);
+            assert_eq!(lower_alch(&body), nv);
+            let (calls, _) = inspect_dxil_calls_and_extracts(&xe2, "dx.op.tertiary.i32");
+            assert!(calls.iter().all(|(n, _)| n != "dx.op.tertiary.i32"));
+            for &(a, o, w) in &[
+                (0x8000_0000u32, 63u32, 2u32),
+                (0x8000_0000, 0, 32),
+                (0x8000_0000, 5, 127),
+                (0x5555_5555, 0, 0),
+            ] {
+                let ctrl = (o & 31) | ((w & 0x7F) << 16);
+                let want = bfe_oracle(a, o & 31, w & 0x7F, signed);
+                assert_eq!(eval_dxil_single_block(&xe2, [a, ctrl, 0, 0], false), want);
+            }
+        }
     }
 }
