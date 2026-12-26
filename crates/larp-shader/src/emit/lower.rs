@@ -16248,18 +16248,33 @@ impl<'a> Lower<'a> {
                     let low = self.s.m.cmp(c, pred::IULT, lane, k32);
                     self.s.m.select(c, low, z, t)
                 };
-                // (1 << below) - 1, all ones from 32 on.
-                let (one, k32, ones) = (k(self, 1), k(self, 32), k(self, u32::MAX));
-                let sh = m31(self, below);
-                let m = self.s.m.bin(c, Bin::Shl, one, sh);
-                let m = self.s.m.bin(c, Bin::Sub, m, one);
-                let full = self.s.m.cmp(c, pred::IUGE, below, k32);
-                let m = self.s.m.select(c, full, ones, m);
-                let x = self.s.m.bin(c, Bin::And, a, m);
-                let n = self
-                    .s
-                    .op(c, "unaryBits.i32", Attr::ReadNone, self.s.t.i32, 31, &[x]);
-                self.s.m.bin(c, Bin::Add, n, b)
+                // S1.6T: on non-pixel stages, for bit-proven all-ones `i32` mask `a`,
+                // `countbits(below >= 32 ? 0xffff_ffff : (1 << (below & 31)) - 1)` is
+                // identically `UMin(below, 32)` (op 40) for every `below`.
+                if !self.s.pixel
+                    && self.s.m.type_of(a) == self.s.t.i32
+                    && matches!(self.s.m.int_value(a), Some(-1) | Some(0xFFFF_FFFF))
+                    && intel_xe2_idiom_gate()
+                {
+                    let k32 = k(self, 32);
+                    let n = self
+                        .s
+                        .op(c, "binary.i32", Attr::ReadNone, self.s.t.i32, 40, &[below, k32]);
+                    self.s.m.bin(c, Bin::Add, n, b)
+                } else {
+                    // (1 << below) - 1, all ones from 32 on.
+                    let (one, k32, ones) = (k(self, 1), k(self, 32), k(self, u32::MAX));
+                    let sh = m31(self, below);
+                    let m = self.s.m.bin(c, Bin::Shl, one, sh);
+                    let m = self.s.m.bin(c, Bin::Sub, m, one);
+                    let full = self.s.m.cmp(c, pred::IUGE, below, k32);
+                    let m = self.s.m.select(c, full, ones, m);
+                    let x = self.s.m.bin(c, Bin::And, a, m);
+                    let n = self
+                        .s
+                        .op(c, "unaryBits.i32", Attr::ReadNone, self.s.t.i32, 31, &[x]);
+                    self.s.m.bin(c, Bin::Add, n, b)
+                }
             }
             _ => return Err(name),
         })
@@ -27358,5 +27373,516 @@ mod gate6_xe2_idiom_tests {
             lower_wavewide_first(true, [64, 1, 1], false, false).dxil
         };
         assert_eq!(xe2_no_fold, veto_no_fold, "guarded_half_first FOLD=0 0-byte identity");
+    }
+
+    #[test]
+    fn prefix_physical_clip() {
+        // Count `dx.op.unaryBits.i32` op 31 (countbits) and `dx.op.binary.i32` op 40 (UMin).
+        fn count_mbcnt_ops(dxil: &[u8]) -> (usize, usize) {
+            let (calls, _) = inspect_dxil_calls_and_extracts(dxil, "");
+            let mut popcnt = 0;
+            let mut umin = 0;
+            for (n, op) in calls {
+                match (n.as_str(), op) {
+                    ("dx.op.unaryBits.i32", 31) => popcnt += 1,
+                    ("dx.op.binary.i32", 40) => umin += 1,
+                    _ => {}
+                }
+            }
+            (popcnt, umin)
+        }
+
+        // Evaluate single-block compute DXIL with parameterized `waveGetLaneIndex` (`lane`),
+        // `flattenedThreadIdInGroup` (`lane`), and user-data `s[0..=3]`.
+        fn eval_mbcnt_dxil(dxil: &[u8], user_data: [u32; 4], lane: u32) -> u32 {
+            #[derive(Clone, Copy, Debug)]
+            enum Val {
+                I1(bool),
+                I32(u32),
+                Quad([u32; 4]),
+                Opaque,
+            }
+            impl Val {
+                fn as_u32(self) -> u32 {
+                    match self {
+                        Self::I32(v) => v,
+                        other => panic!("expected i32, got {other:?}"),
+                    }
+                }
+                fn as_bool(self) -> bool {
+                    match self {
+                        Self::I1(v) => v,
+                        other => panic!("expected i1, got {other:?}"),
+                    }
+                }
+            }
+            #[derive(Clone, Copy, PartialEq, Eq)]
+            enum Ty {
+                Void,
+                I1,
+                I32,
+                Func(usize),
+                Other,
+            }
+            let mut types = Vec::new();
+            let mut globals_and_funcs = 0usize;
+            let mut symtab = std::collections::HashMap::<usize, String>::new();
+            let mut consts = Vec::new();
+            let mut cur_cty = 0usize;
+            let mut instrs: Vec<(u64, Vec<u64>)> = Vec::new();
+            let mut in_func = false;
+            dxil_records(dxil, |blk, code, ops| match blk {
+                Some(17) => {
+                    if code == 1 || code == 19 {
+                        return;
+                    }
+                    let ty = match code {
+                        2 => Ty::Void,
+                        7 => match ops[0] {
+                            1 => Ty::I1,
+                            32 => Ty::I32,
+                            _ => Ty::Other,
+                        },
+                        21 => Ty::Func(ops[1] as usize),
+                        _ => Ty::Other,
+                    };
+                    types.push(ty);
+                }
+                Some(8) => {
+                    if code == 7 || code == 8 {
+                        globals_and_funcs += 1;
+                    }
+                }
+                Some(14) => {
+                    if code == 1 && ops.len() > 1 {
+                        let s: String = ops[1..].iter().map(|&c| c as u8 as char).collect();
+                        symtab.insert(ops[0] as usize, s);
+                    }
+                }
+                Some(11) => match code {
+                    1 => cur_cty = ops[0] as usize,
+                    2 => consts.push(match types[cur_cty] {
+                        Ty::I1 => Val::I1(false),
+                        Ty::I32 => Val::I32(0),
+                        _ => Val::Opaque,
+                    }),
+                    3 | 7 => consts.push(Val::Opaque),
+                    4 => {
+                        let raw = ops[0];
+                        let v = if raw & 1 != 0 {
+                            (!(raw >> 1)).wrapping_add(1)
+                        } else {
+                            raw >> 1
+                        };
+                        consts.push(match types[cur_cty] {
+                            Ty::I1 => Val::I1((v & 1) != 0),
+                            Ty::I32 => Val::I32(v as u32),
+                            _ => Val::I32(v as u32),
+                        });
+                    }
+                    6 => consts.push(Val::I32(ops[0] as u32)),
+                    _ => {}
+                },
+                Some(12) => {
+                    if code == 1 {
+                        in_func = true;
+                    } else if in_func {
+                        instrs.push((code, ops.to_vec()));
+                    }
+                }
+                _ => {}
+            });
+            let mut values = vec![Val::Opaque; globals_and_funcs];
+            values.extend(consts);
+            let mut stored = None;
+            for &(code, ref ops) in &instrs {
+                let id = values.len();
+                let arg = |rel: u64| values[id - rel as usize];
+                match code {
+                    2 => {
+                        let (a, b, op) = (arg(ops[0]).as_u32(), arg(ops[1]).as_u32(), ops[2]);
+                        let r = match op {
+                            0 => a.wrapping_add(b),
+                            1 => a.wrapping_sub(b),
+                            2 => a.wrapping_mul(b),
+                            7 => a.wrapping_shl(b & 31),
+                            8 => a.wrapping_shr(b & 31),
+                            9 => ((a as i32).wrapping_shr(b & 31)) as u32,
+                            10 => a & b,
+                            11 => a | b,
+                            12 => a ^ b,
+                            _ => panic!("mbcnt eval binop {op}"),
+                        };
+                        values.push(Val::I32(r));
+                    }
+                    3 => values.push(arg(ops[0])),
+                    10 | 11 | 12 => {}
+                    26 => {
+                        let Val::Quad(q) = arg(ops[0]) else {
+                            panic!("extract non-quad");
+                        };
+                        values.push(Val::I32(q[ops[1] as usize]));
+                    }
+                    28 => {
+                        let p = ops[2];
+                        let (x, y) = (arg(ops[0]).as_u32(), arg(ops[1]).as_u32());
+                        let r = match p {
+                            32 => x == y,
+                            33 => x != y,
+                            34 => x > y,
+                            35 => x >= y,
+                            36 => x < y,
+                            37 => x <= y,
+                            _ => panic!("mbcnt eval icmp {p}"),
+                        };
+                        values.push(Val::I1(r));
+                    }
+                    29 => {
+                        let (t, f, c) = (arg(ops[0]), arg(ops[1]), arg(ops[2]).as_bool());
+                        values.push(if c { t } else { f });
+                    }
+                    34 => {
+                        let fty = types[ops[2] as usize];
+                        let is_void = matches!(fty, Ty::Func(ret) if types[ret] == Ty::Void);
+                        let callee_id = id - ops[3] as usize;
+                        let name = symtab.get(&callee_id).map(String::as_str).unwrap_or("");
+                        let args: Vec<Val> = ops[4..].iter().map(|&r| arg(r)).collect();
+                        let res = match name {
+                            "dx.op.createHandleFromBinding"
+                            | "dx.op.createHandleFromHeap"
+                            | "dx.op.annotateHandle" => Val::Opaque,
+                            "dx.op.cbufferLoadLegacy.i32" => {
+                                let row = args[2].as_u32();
+                                Val::Quad(if row == 0 { user_data } else { [0; 4] })
+                            }
+                            "dx.op.rawBufferLoad.f32" | "dx.op.rawBufferLoad.i32" => {
+                                Val::Quad([0; 4])
+                            }
+                            "dx.op.rawBufferStore.i32" => {
+                                stored = Some(args[4].as_u32());
+                                Val::Opaque
+                            }
+                            "dx.op.waveGetLaneIndex" | "dx.op.flattenedThreadIdInGroup.i32" => {
+                                Val::I32(lane)
+                            }
+                            "dx.op.waveReadLaneFirst.i32" => Val::I32(lane & !31),
+                            "dx.op.unaryBits.i32" => {
+                                let (op, x) = (args[0].as_u32(), args[1].as_u32());
+                                assert_eq!(op, 31);
+                                Val::I32(x.count_ones())
+                            }
+                            "dx.op.binary.i32" => {
+                                let (op, x, y) =
+                                    (args[0].as_u32(), args[1].as_u32(), args[2].as_u32());
+                                Val::I32(match op {
+                                    39 => x.max(y),
+                                    40 => x.min(y),
+                                    _ => panic!("binary.i32 {op}"),
+                                })
+                            }
+                            other => panic!("mbcnt eval unsupported call {other}"),
+                        };
+                        if !is_void {
+                            values.push(res);
+                        }
+                    }
+                    other => panic!("mbcnt eval opcode {other}"),
+                }
+            }
+            stored.expect("mbcnt eval missing store")
+        }
+
+        // 1. Direct mathematical oracle across lanes 0..=127, both low & high halves, holes,
+        // and overflow in `b`.
+        let b_vals: &[u32] = &[0, 1, 7, 31, 32, 0x7FFF_FFFF, 0xFFFF_FFE0, 0xFFFF_FFFE, 0xFFFF_FFFF];
+        for lane in 0u32..=127 {
+            for hi in [false, true] {
+                let below = if !hi { lane } else { lane.saturating_sub(32) };
+                let mask = if below >= 32 {
+                    u32::MAX
+                } else {
+                    (1u32 << (below & 31)).wrapping_sub(1)
+                };
+                let orig_n = (u32::MAX & mask).count_ones();
+                let clip_n = below.min(32);
+                assert_eq!(clip_n, orig_n, "lane={lane} hi={hi}");
+                for &b in b_vals {
+                    assert_eq!(clip_n.wrapping_add(b), orig_n.wrapping_add(b));
+                }
+            }
+        }
+
+        // 2. Real Wave32 CS lowering: `v_mbcnt_lo_u32_b32` and `v_mbcnt_hi_u32_b32` with all-ones
+        // (`-1` inline const 193 AND literal `0xFFFF_FFFF` via `s_mov_b32`), plus dynamic `b = s0`.
+        // Also test Wave64 CS upper lanes (both `lo` and `hi` on a 64-thread CS).
+        let build_mbcnt = |hi: bool, mask_kind: &str| -> Vec<u32> {
+            let op: u32 = if hi { 0x366 } else { 0x365 };
+            match mask_kind {
+                "const_neg1" => {
+                    // v_mbcnt_{lo,hi}_u32_b32 v0, -1 (193), s0 (0)
+                    vop3(op, 0, 193, 0, 0).to_vec()
+                }
+                "lit_all_ones" => {
+                    let mut w = s_mov_lit(6, u32::MAX).to_vec();
+                    w.extend_from_slice(&vop3(op, 0, 6, 0, 0));
+                    w
+                }
+                "lit_non_ones" => {
+                    let mut w = s_mov_lit(6, 0x7FFF_FFFF).to_vec();
+                    w.extend_from_slice(&vop3(op, 0, 6, 0, 0));
+                    w
+                }
+                "dyn_mask" => {
+                    // v_mbcnt_{lo,hi}_u32_b32 v0, s1 (dynamic mask), s0 (b)
+                    vop3(op, 0, 1, 0, 0).to_vec()
+                }
+                _ => unreachable!(),
+            }
+        };
+
+        for hi in [false, true] {
+            for mask_kind in ["const_neg1", "lit_all_ones"] {
+                let body = build_mbcnt(hi, mask_kind);
+                let xe2 = {
+                    let _g = HostGuard::set(
+                        false, false, true, false, 16, true, INTEL_WAVE16_AGNOSTIC, Some(opt::ALL),
+                    );
+                    lower_cs(&body)
+                };
+                let veto = {
+                    let _g = HostGuard::set(
+                        true, true, true, false, 16, true, INTEL_WAVE16_AGNOSTIC, Some(opt::ALL),
+                    );
+                    lower_cs(&body)
+                };
+                let (x_pop, x_umin) = count_mbcnt_ops(&xe2);
+                let (v_pop, _) = count_mbcnt_ops(&veto);
+                assert_eq!(x_pop, 0, "hi={hi} {mask_kind}: Xe2 must eliminate op 31 countbits");
+                assert_eq!(v_pop, 1, "hi={hi} {mask_kind}: baseline should have 1 op 31 countbits");
+                assert!(x_umin >= 1, "hi={hi} {mask_kind}: Xe2 must emit UMin (op 40)");
+
+                // Evaluate across lanes 0..=127 and all `b` including overflow!
+                for lane in 0u32..=127 {
+                    for &b in &[0u32, 1, 0xFFFF_FFE0, 0xFFFF_FFFF] {
+                        let got_x = eval_mbcnt_dxil(&xe2, [b, 0, 0, 0], lane);
+                        let got_v = eval_mbcnt_dxil(&veto, [b, 0, 0, 0], lane);
+                        assert_eq!(
+                            got_x, got_v,
+                            "hi={hi} {mask_kind} lane={lane} b={b:#x}: xe2={got_x:#x} vs veto={got_v:#x}"
+                        );
+                    }
+                }
+            }
+
+            // Non-all-ones masks MUST be rejected (0-byte identical to gated-off host).
+            for mask_kind in ["lit_non_ones", "dyn_mask"] {
+                let body = build_mbcnt(hi, mask_kind);
+                let xe2 = {
+                    let _g = HostGuard::set(
+                        false, false, true, false, 16, true, INTEL_WAVE16_AGNOSTIC, Some(opt::ALL),
+                    );
+                    lower_cs(&body)
+                };
+                let veto = {
+                    let _g = HostGuard::set(
+                        true, true, true, false, 16, true, INTEL_WAVE16_AGNOSTIC, Some(opt::ALL),
+                    );
+                    lower_cs(&body)
+                };
+                assert_eq!(xe2, veto, "hi={hi} {mask_kind} must refuse with 0-byte delta");
+            }
+        }
+
+        // 3. Wave64 CS upper lanes (lo + hi pair on 64-thread CS lowered to Wave32 host):
+        {
+            let mut words = vec![
+                0xBE80_0380u32 | (5 << 16),
+                (0x3Du32 << 26) | (0x02 << 18) | (8 << 6) | (4 >> 1),
+                125u32 << 25,
+            ];
+            words.extend_from_slice(&vop3(0x365, 0, 193, 0, 0)); // v_mbcnt_lo_u32_b32 v0, -1, s0
+            words.extend_from_slice(&vop3(0x366, 0, 193, 256 + 0, 0)); // v_mbcnt_hi_u32_b32 v0, -1, v0
+            words.extend_from_slice(&[
+                (0x38u32 << 26) | (0x1Cu32 << 18),
+                (128u32 << 24) | ((8u32 >> 2) << 16),
+                S_ENDPGM,
+            ]);
+            let lower_w64 = || {
+                let native = NativeProgram {
+                    stage: HwStage::Cs,
+                    wave64: true,
+                    vgprs: 8,
+                    layout: vec![
+                        RootParam {
+                            root: RootType::Constants,
+                            table_offset_dwords: 0,
+                            sgprs: 4,
+                            base_register: 0,
+                            user_data: 0,
+                            slot: 0,
+                        },
+                        RootParam {
+                            root: RootType::Table,
+                            table_offset_dwords: 0,
+                            sgprs: 1,
+                            base_register: 0,
+                            user_data: 4,
+                            slot: 1,
+                        },
+                    ],
+                    used: vec![UsedResource {
+                        kind: ResourceType::Uav,
+                        root: RootType::Table,
+                        table_offset_dwords: 0,
+                        lower_bound: 0,
+                        stride: 0,
+                        dwords: 4,
+                        user_data: 4,
+                        slot: 1,
+                    }],
+                    io: StageIo::Cs(ComputeIo {
+                        rsrc2: 5 << 1,
+                        threads: [64, 1, 1],
+                    }),
+                    code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+                };
+                let p = ir::build_on(&native.code, native.wave64, native.vgprs, true).expect("ir");
+                let st = structure::structure(&p).expect("st");
+                let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("res");
+                let io = io::raise(&p, &native).expect("io");
+                lower(&Parts {
+                    native: &native,
+                    p: &p,
+                    st: &st,
+                    io: &io,
+                    res: &res,
+                    inputs: Vec::new(),
+                    outputs: Vec::new(),
+                    prims: Vec::new(),
+                    mesh_stride: 0,
+                })
+                .expect("lower")
+                .dxil
+            };
+            let xe2 = {
+                let _g = HostGuard::set(
+                    false, false, true, false, 16, true, INTEL_WAVE16_AGNOSTIC, Some(opt::ALL),
+                );
+                lower_w64()
+            };
+            let veto = {
+                let _g = HostGuard::set(
+                    true, true, true, false, 16, true, INTEL_WAVE16_AGNOSTIC, Some(opt::ALL),
+                );
+                lower_w64()
+            };
+            let (x_pop, _) = count_mbcnt_ops(&xe2);
+            let (v_pop, _) = count_mbcnt_ops(&veto);
+            assert_eq!(x_pop, 0, "Wave64 CS lo+hi pair must drop both op 31 countbits");
+            assert_eq!(v_pop, 2, "Wave64 CS lo+hi baseline should have 2 op 31 countbits");
+        }
+
+        // 4. Pixel stage exclusion: MUST NOT fold on pixel shaders (0-byte identical to off host,
+        // preserving `wave32_pixel_lane_number_stays_in_the_console_wave`).
+        {
+            let lower_ps = || {
+                let mut words = Vec::new();
+                words.extend_from_slice(&vop3(0x365, 4, 193, 128, 128)); // v_mbcnt_lo_u32_b32 v4, -1, 0
+                words.extend_from_slice(&vop3(0x366, 4, 193, 256 + 4, 128)); // v_mbcnt_hi_u32_b32 v4, -1, v4
+                words.extend_from_slice(&[vop1(0x006, 4, 256 + 4), 0xF800_180F, 0x0404_0404, S_ENDPGM]);
+                let native = NativeProgram {
+                    stage: HwStage::Ps,
+                    wave64: false,
+                    vgprs: 8,
+                    layout: Vec::new(),
+                    used: Vec::new(),
+                    io: StageIo::Ps {
+                        inputs: Vec::new(),
+                        input_addr: 0,
+                        db_shader_control: 0,
+                        cb_shader_mask: 0xF,
+                        patches: Vec::new(),
+                    },
+                    code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+                };
+                let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir");
+                let st = structure::structure(&p).expect("st");
+                let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("res");
+                let io = io::raise(&p, &native).expect("io");
+                let target = super::SigElement {
+                    name: "SV_Target".into(),
+                    index: 0,
+                    kind: 16,
+                    comp: 9,
+                    interp: 0,
+                    row: Some(0),
+                    col: 0,
+                    cols: 4,
+                    usage: 15,
+                    half: false,
+                };
+                lower(&Parts {
+                    native: &native,
+                    p: &p,
+                    st: &st,
+                    io: &io,
+                    res: &res,
+                    inputs: Vec::new(),
+                    outputs: vec![target],
+                    prims: Vec::new(),
+                    mesh_stride: 0,
+                })
+                .expect("lower")
+                .dxil
+            };
+            let xe2_ps = {
+                let _g = HostGuard::set(
+                    false, false, true, false, 16, true, INTEL_WAVE16_AGNOSTIC, Some(opt::ALL),
+                );
+                lower_ps()
+            };
+            let off_ps = {
+                let _g = HostGuard::set(
+                    false, false, true, false, 0, true, INTEL_WAVE16_AGNOSTIC, Some(opt::ALL),
+                );
+                lower_ps()
+            };
+            assert_eq!(xe2_ps, off_ps, "pixel stage must be excluded with 0-byte delta");
+            let (ps_pop, _) = count_mbcnt_ops(&xe2_ps);
+            assert_eq!(ps_pop, 2, "pixel stage must retain op 31 countbits");
+        }
+
+        // 5. Excluded-host 0-byte DXIL identity across Alchemist, NVIDIA, AMD Wave64, Wine,
+        // unknown capabilities, and FOLD=0.
+        let body = build_mbcnt(false, "const_neg1");
+        let nv_base = {
+            let _g = HostGuard::set(false, false, false, false, 32, true, 0, Some(opt::ALL));
+            lower_cs(&body)
+        };
+        for &(label, amd, amd_w, intel_w, xe_hpg, min_w, w32) in &[
+            ("Alchemist xe_hpg", false, false, true, true, 8, true),
+            ("AMD Wave64", true, true, false, false, 32, false),
+            ("Wine", false, false, false, false, 16, true),
+            ("Unknown min_wave=0", false, false, true, false, 0, true),
+        ] {
+            let got = {
+                let _g = HostGuard::set(amd, amd_w, intel_w, xe_hpg, min_w, w32, 0, Some(opt::ALL));
+                lower_cs(&body)
+            };
+            assert_eq!(got, nv_base, "prefix_physical_clip 0-byte identity failed for {label}");
+        }
+        let xe2_no_fold = {
+            let _g = HostGuard::set(
+                false, false, true, false, 16, true, INTEL_WAVE16_AGNOSTIC, Some(0),
+            );
+            lower_cs(&body)
+        };
+        let veto_no_fold = {
+            let _g = HostGuard::set(
+                true, true, true, false, 16, true, INTEL_WAVE16_AGNOSTIC, Some(0),
+            );
+            lower_cs(&body)
+        };
+        assert_eq!(xe2_no_fold, veto_no_fold, "prefix_physical_clip FOLD=0 0-byte identity");
     }
 }
