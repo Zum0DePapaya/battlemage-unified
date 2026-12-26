@@ -2798,6 +2798,54 @@ impl Module {
         }
     }
 
+    /// Strict definedness proof for DXIL resource handles (`P1-D`): accepts ONLY recognized
+    /// handle chains whose dynamic index is guaranteed defined. Fails closed on depth exhaustion,
+    /// cycles, or unknown handle producers.
+    fn is_defined_handle(
+        &self,
+        v: V,
+        depth: u32,
+        visiting: &mut Vec<u32>,
+        proven: &mut FxHashMap<u32, ()>,
+    ) -> bool {
+        let V::Inst(id) = v else {
+            return false;
+        };
+        if depth == 0 || visiting.contains(&id) {
+            return false;
+        }
+        let Some(inst) = self.insts.get(id as usize) else {
+            return false;
+        };
+        visiting.push(id);
+        let ok = match &inst.op {
+            Op::Call(f, args) => {
+                let fname = self.funcs.get(*f as usize).map_or("", |fd| fd.name.as_str());
+                match fname {
+                    "dx.op.annotateHandle" => {
+                        args.len() == 3
+                            && self.int_k(args[0]) == Some((32, 216))
+                            && self.is_defined_handle(args[1], depth - 1, visiting, proven)
+                    }
+                    "dx.op.createHandleFromHeap" => {
+                        args.len() == 4
+                            && self.int_k(args[0]) == Some((32, 218))
+                            && self.is_guaranteed_defined(args[1], depth - 1, visiting, proven)
+                    }
+                    "dx.op.createHandleFromBinding" => {
+                        args.len() == 4
+                            && self.int_k(args[0]) == Some((32, 217))
+                            && self.is_guaranteed_defined(args[2], depth - 1, visiting, proven)
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        };
+        visiting.pop();
+        ok
+    }
+
     /// Strict definedness proof (`S1.5`): returns `true` ONLY when `v` is guaranteed free of
     /// `undef` and `poison` across its entire dependency cone within `depth`. Fails closed
     /// (`false`) on depth exhaustion, cycles, unknown producers, `undef`, out-of-range/dynamic
@@ -2900,13 +2948,18 @@ impl Module {
                                     match fname {
                                         "dx.op.rawBufferLoad.f32" | "dx.op.rawBufferLoad.i32" => {
                                             // Required `elem_off` (`args[3]`) is `undef` for raw
-                                            // loads and is NOT data poison; verify handle is
-                                            // non-undef, byte offset `args[2]` is defined, and
-                                            // extracted component `comp` is inside the load mask.
+                                            // loads and is NOT data poison; verify handle chain has
+                                            // a defined index, byte offset `args[2]` is defined,
+                                            // and extracted component `comp` is inside the mask.
                                             *comp < 4
                                                 && args.len() == 6
                                                 && self.int_k(args[0]) == Some((32, 139))
-                                                && matches!(args[1], V::Inst(_))
+                                                && self.is_defined_handle(
+                                                    args[1],
+                                                    depth,
+                                                    visiting,
+                                                    proven,
+                                                )
                                                 && self.is_undef(args[3])
                                                 && self.int_k(args[4]).is_some_and(|(bw, m)| {
                                                     bw == 8 && (m & (1u64 << *comp)) != 0
@@ -2924,7 +2977,12 @@ impl Module {
                                             *comp < 4
                                                 && args.len() == 3
                                                 && self.int_k(args[0]) == Some((32, 59))
-                                                && matches!(args[1], V::Inst(_))
+                                                && self.is_defined_handle(
+                                                    args[1],
+                                                    depth,
+                                                    visiting,
+                                                    proven,
+                                                )
                                                 && self.is_guaranteed_defined(
                                                     args[2],
                                                     depth - 1,
@@ -2936,7 +2994,12 @@ impl Module {
                                             *comp < 4
                                                 && args.len() == 4
                                                 && self.int_k(args[0]) == Some((32, 68))
-                                                && matches!(args[1], V::Inst(_))
+                                                && self.is_defined_handle(
+                                                    args[1],
+                                                    depth,
+                                                    visiting,
+                                                    proven,
+                                                )
                                                 && self.is_guaranteed_defined(
                                                     args[2],
                                                     depth - 1,
@@ -4541,14 +4604,14 @@ impl Module {
             return !proofs.is_empty();
         }
 
-        // Module-wide use counts, single users, body positions, and nonlocal bitcast flags
+        // Module-wide use counts, single users, body positions, and bitcast counts
         // for S1.7 single-use second-address-chain and local contiguous unpack verification.
         let (
             dyn_use_count,
             dyn_term_used,
             dyn_single_user,
             dyn_def_pos,
-            dyn_nonlocal_bitcast,
+            dyn_bc_count,
         ) = if dyn_info.len() >= 2 {
             let mut def_pos = vec![(usize::MAX, usize::MAX); n_insts];
             for (b, blk) in self.blocks.iter().enumerate() {
@@ -4559,13 +4622,11 @@ impl Module {
             let mut uc = vec![0u32; n_insts];
             let mut tu = vec![false; n_insts];
             let mut su = vec![None::<u32>; n_insts];
-            let mut nl_bc = vec![false; n_insts];
-            for (b, blk) in self.blocks.iter().enumerate() {
+            let mut bc_count = vec![0u32; n_insts];
+            for blk in &self.blocks {
                 for &id in blk.phis.iter().chain(&blk.body) {
-                    if let Op::Cast(Cast::Bitcast, V::Inst(u)) = self.insts[id as usize].op
-                        && def_pos[u as usize].0 != b
-                    {
-                        nl_bc[u as usize] = true;
+                    if let Op::Cast(Cast::Bitcast, V::Inst(u)) = self.insts[id as usize].op {
+                        bc_count[u as usize] = bc_count[u as usize].saturating_add(1);
                     }
                     visit_operands(&self.insts[id as usize].op, |v| {
                         if let V::Inst(u) = v {
@@ -4586,7 +4647,7 @@ impl Module {
                     su[ui] = None;
                 }
             }
-            (uc, tu, su, def_pos, nl_bc)
+            (uc, tu, su, def_pos, bc_count)
         } else {
             (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new())
         };
@@ -4905,11 +4966,15 @@ impl Module {
                                 continue;
                             };
 
-                            // Optional permitted local unpack bitcasts: if `ext1` or `ext2` is
-                            // bitcasted, it must be a single-use live local bitcast (with `bc1`
-                            // before `ext2_pos` and `bc2` contiguous at `ext2_pos + 1`), rejecting
-                            // nonlocal or extra unpack casts.
-                            let bc1_ok = if !dyn_term_used[ext1 as usize]
+                            // Optional permitted local unpack bitcasts (`P1-H`): `ext1` / `ext2`
+                            // must have EITHER zero bitcast users (`dyn_bc_count == 0`), OR a
+                            // single total user (`dyn_use_count == 1 && !dyn_term_used`) which is
+                            // a live local bitcast (`bc1` strictly between `ext1_pos` and
+                            // `ext2_pos`, `bc2` contiguous at `ext2_pos + 1`). Rejects any mixed,
+                            // multiple, nonlocal, or delayed bitcast.
+                            let bc1_ok = if dyn_bc_count[ext1 as usize] == 0 {
+                                Some(None)
+                            } else if !dyn_term_used[ext1 as usize]
                                 && dyn_use_count[ext1 as usize] == 1
                                 && let Some(u1) = dyn_single_user[ext1 as usize]
                                 && matches!(self.insts[u1 as usize].op, Op::Cast(Cast::Bitcast, V::Inst(e)) if e == ext1)
@@ -4924,15 +4989,15 @@ impl Module {
                                 } else {
                                     None
                                 }
-                            } else if dyn_nonlocal_bitcast[ext1 as usize] {
-                                None
                             } else {
-                                Some(None)
+                                None
                             };
                             let Some(bc1) = bc1_ok else {
                                 continue;
                             };
-                            let bc2_ok = if !dyn_term_used[ext2 as usize]
+                            let bc2_ok = if dyn_bc_count[ext2 as usize] == 0 {
+                                true
+                            } else if !dyn_term_used[ext2 as usize]
                                 && dyn_use_count[ext2 as usize] == 1
                                 && let Some(u2) = dyn_single_user[ext2 as usize]
                                 && matches!(self.insts[u2 as usize].op, Op::Cast(Cast::Bitcast, V::Inst(e)) if e == ext2)
@@ -4940,7 +5005,7 @@ impl Module {
                                 dyn_live[u2 as usize]
                                     && dyn_def_pos[u2 as usize] == (b, ext2_pos + 1)
                             } else {
-                                !dyn_nonlocal_bitcast[ext2 as usize]
+                                false
                             };
                             if !bc2_ok {
                                 continue;
@@ -10355,6 +10420,41 @@ mod tests {
                     let f2 = s.m.extract(b, r2, 0);
                     s.m.cast(b, Cast::Bitcast, f2, s.t.i32)
                 }
+                "defined_heap_handle_lshr16" => {
+                    let hh = s.heap_handle(b, x, false, false, (11, 0));
+                    let r2 = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[hh, zero, undef, m1, k4]);
+                    let f2 = s.m.extract(b, r2, 0);
+                    let x2 = s.m.cast(b, Cast::Bitcast, f2, s.t.i32);
+                    let hi = s.m.bin(b, Bin::LShr, x2, k16);
+                    s.m.bin(b, Bin::And, hi, m16)
+                }
+                "poison_heap_handle_lshr16" => {
+                    let bad_idx = s.m.bin(b, Bin::Shl, x, k32);
+                    let hh = s.heap_handle(b, bad_idx, false, false, (11, 0));
+                    let r2 = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[hh, zero, undef, m1, k4]);
+                    let f2 = s.m.extract(b, r2, 0);
+                    let x2 = s.m.cast(b, Cast::Bitcast, f2, s.t.i32);
+                    let hi = s.m.bin(b, Bin::LShr, x2, k16);
+                    s.m.bin(b, Bin::And, hi, m16)
+                }
+                "poison_binding_handle_lshr16" => {
+                    let bad_idx = s.m.bin(b, Bin::Shl, x, k32);
+                    let r0 = s.m.i32(0);
+                    let r3 = s.m.i32(3);
+                    let cls0 = s.m.i8(0);
+                    let bind = s.m.aggregate(s.t.bind, &[r0, r3, zero, cls0]);
+                    let no = s.m.bool(false);
+                    let bh_raw = s.op(b, "createHandleFromBinding", Attr::ReadNone, s.t.handle, 217, &[bind, bad_idx, no]);
+                    let res_props = s.m.named_struct("dx.types.ResourceProperties", vec![s.t.i32, s.t.i32]);
+                    let k11 = s.m.i32(11);
+                    let props = s.m.aggregate(res_props, &[k11, zero]);
+                    let bh = s.op(b, "annotateHandle", Attr::ReadNone, s.t.handle, 216, &[bh_raw, props]);
+                    let r2 = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[bh, zero, undef, m1, k4]);
+                    let f2 = s.m.extract(b, r2, 0);
+                    let x2 = s.m.cast(b, Cast::Bitcast, f2, s.t.i32);
+                    let hi = s.m.bin(b, Bin::LShr, x2, k16);
+                    s.m.bin(b, Bin::And, hi, m16)
+                }
                 _ => unreachable!(),
             };
             s.op(b, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140, &[uav, zero, undef, out, undef, undef, undef, m1, k4]);
@@ -10375,7 +10475,7 @@ mod tests {
                 .count()
         };
 
-        for kind in ["lshr16", "lshr16_sym", "zext16"] {
+        for kind in ["lshr16", "lshr16_sym", "zext16", "defined_heap_handle_lshr16"] {
             let mut xe2 = build_half_mod(kind);
             {
                 let _g = Xe2OptHostGuard::xe2();
@@ -10398,6 +10498,8 @@ mod tests {
             "phi_undef_lshr",
             "handle_cone",
             "binding_handle_cone",
+            "poison_heap_handle_lshr16",
+            "poison_binding_handle_lshr16",
         ] {
             let mut xe2 = build_half_mod(kind);
             {
@@ -10757,6 +10859,8 @@ mod tests {
             InterveningSend,      // unrelated rawBufferLoad between load1 and load2 (REJECTED)
             EarlyConsumer,          // xor(x1, 7) between load1 and load2 (REJECTED)
             EarlyConsumerAfterLoad2,// xor(x1, 7) between load2 and extract2 (P1-H REJECTED)
+            Ext2MixedDirectAndBitcast, // extract2 has BOTH live direct user AND later local bitcast (P1-H REJECTED)
+            Ext1MixedDirectAndBitcast, // extract1 has BOTH live local bitcast AND live direct user (P1-H REJECTED)
             DeadSecondExtract,      // extract(r2, 0) reachable but discarded (P1-F REJECTED)
             SharedSecondAddr,       // Add(A, 4) also stored externally (REJECTED)
             GenericOverlap,         // constant 112/116 + dynamic A/A+4 in same block (each fuses ONCE)
@@ -10859,7 +10963,25 @@ mod tests {
                 early_val = s.m.bin(b, Bin::Xor, x1, k7);
             }
             let f2 = s.m.extract(b, r2, 0);
-            let mut x2 = s.m.cast(b, Cast::Bitcast, f2, s.t.i32);
+            let mut x2 = if matches!(case, DynPairCase::Ext2MixedDirectAndBitcast) {
+                // P1-H: `f2` has a live direct float consumer AND a later live local bitcast
+                // in the same block (`dyn_use_count[f2] > 1` with a local bitcast).
+                let one_f = s.m.f32(1.0f32.to_bits());
+                let f2_add = s.m.bin(b, Bin::Add, f2, one_f);
+                let f2_add_i = s.m.cast(b, Cast::Bitcast, f2_add, s.t.i32);
+                let f2_bc_late = s.m.cast(b, Cast::Bitcast, f2, s.t.i32);
+                s.m.bin(b, Bin::Xor, f2_add_i, f2_bc_late)
+            } else {
+                s.m.cast(b, Cast::Bitcast, f2, s.t.i32)
+            };
+            if matches!(case, DynPairCase::Ext1MixedDirectAndBitcast) {
+                // P1-H: `f1` has a live local bitcast `x1` AND a live direct float consumer
+                // after `ext2` (`dyn_use_count[f1] > 1` with a local bitcast).
+                let one_f = s.m.f32(1.0f32.to_bits());
+                let f1_add = s.m.bin(b, Bin::Add, f1, one_f);
+                let f1_add_i = s.m.cast(b, Cast::Bitcast, f1_add, s.t.i32);
+                x2 = s.m.bin(b, Bin::Xor, x2, f1_add_i);
+            }
             if matches!(case, DynPairCase::StatusExtract) {
                 let st = s.m.extract(b, r2, 4);
                 x2 = s.m.bin(b, Bin::Or, x2, st);
@@ -10950,6 +11072,8 @@ mod tests {
             ("InterveningSend", DynPairCase::InterveningSend),
             ("EarlyConsumer", DynPairCase::EarlyConsumer),
             ("EarlyConsumerAfterLoad2", DynPairCase::EarlyConsumerAfterLoad2),
+            ("Ext2MixedDirectAndBitcast", DynPairCase::Ext2MixedDirectAndBitcast),
+            ("Ext1MixedDirectAndBitcast", DynPairCase::Ext1MixedDirectAndBitcast),
             ("SharedSecondAddr", DynPairCase::SharedSecondAddr),
         ] {
             let xe2 = run_opt(case, true);
