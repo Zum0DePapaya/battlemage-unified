@@ -1,4 +1,6 @@
-// Shared Wave=NONE Xe2-HPG (Arc B580) volumetric cloud / atmosphere gather template.
+// Shared Xe2-HPG (Arc B580) volumetric cloud / atmosphere gather template
+// (Wave=NONE for GATHER_HAS_LOCAL_VOLUMES=0 classes 2/6; pinned [WaveSize(32)] for
+// GATHER_HAS_LOCAL_VOLUMES=1 class 7 so the 8x4 group executes as one logical 32-lane wave).
 // Structurally derived from the -Gis 80K-thread verified 8bbcbda6008eaa37 donor,
 // lowered to larp-amd's native b0 ud[2] + t252/t253 + ResourceDescriptorHeap + HEAP_VIEW_SLOT
 // contract (ZERO b128..b132 DirectConstant, ZERO slot 1u, ZERO WaveReadLaneFirst(gidx) & ~31u).
@@ -7,7 +9,7 @@
 // BEFORE this header so apps/larp/build.rs compiles both 1M and heap-2097152/ variants):
 //   GATHER_CLASS             : 2u (8bbcbda6), 6u (df3aef23), 7u (90f66a7c)
 //   GATHER_BIT2              : 0 or 1 (ground/fog-mask cloud-height & scattering term)
-//   GATHER_HAS_LOCAL_VOLUMES : 0 or 1 (Bit-0 froxel local fog volumes cluster loop)
+//   GATHER_HAS_LOCAL_VOLUMES : 0 or 1 (Bit-0 froxel local fog volumes cluster loop; pins [WaveSize(32)])
 
 #ifndef GATHER_CLASS
 #error "GATHER_CLASS must be defined before including gather_classified_xe2.hlsli"
@@ -304,6 +306,9 @@ static const uint K_INV_62X        = 104u;
 float mk_f(uint idx) { return asfloat(march_k[idx]); }
 uint  mk_u(uint idx) { return march_k[idx]; }
 
+#if GATHER_HAS_LOCAL_VOLUMES
+[WaveSize(32)]
+#endif
 [numthreads(8, 4, 1)]
 void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gidx : SV_GroupIndex)
 {
@@ -928,7 +933,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gidx : SV_
             float lf_tint_blend = 0.0f;
 
 #if GATHER_HAS_LOCAL_VOLUMES
-            // Bit-0 local fog volumes cluster loop (WaveActiveBitOr + wave-invariant degenerate zero-exp guard).
+            // Bit-0 local fog volumes cluster loop (requires [WaveSize(32)] so both WaveActiveBitOr
+            // unions cover the full 8x4 group; wave-invariant degenerate zero-exp guard preserved).
             float lf_sum_ext_w = v1430;
             float lf_step_t = saturate((v661 - mk_f(K_CB132_1_X)) * lf_inv_span);
             if (lf_step_t < asfloat(0x3f800001u))

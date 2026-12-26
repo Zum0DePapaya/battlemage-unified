@@ -3231,4 +3231,54 @@ mod shadow_ray_tile_sync_tests {
         assert_eq!(max_col_idx, 319);
         assert_eq!(max_frame_record_end, 23_072);
     }
+
+    #[test]
+    fn gc7_one_wave_union() {
+        // 8x4x1 threadgroup = 32 lanes.
+        // Active lane 0 (lower half) sees summary 0x01 and word mask 0x0000_0001;
+        // active lane 16 (upper half) sees summary 0x10 and word mask 0x0000_0002.
+        let mut active = [false; 32];
+        let mut summary = [0u32; 32];
+        let mut word_bkt0 = [0u32; 32];
+        active[0] = true;
+        summary[0] = 0x01;
+        word_bkt0[0] = 0x0000_0001;
+        active[16] = true;
+        summary[16] = 0x10;
+        word_bkt0[16] = 0x0000_0002;
+
+        let wave_or = |vals: &[u32; 32], start: usize, len: usize| -> u32 {
+            (start..start + len)
+                .filter(|&i| active[i])
+                .fold(0u32, |acc, i| acc | vals[i])
+        };
+
+        // Single 32-lane logical wave sees the full union of both summary and data masks.
+        let single_summary = wave_or(&summary, 0, 32) & 0x1f;
+        let single_word = wave_or(&word_bkt0, 0, 32);
+        assert_eq!(single_summary, 0x11);
+        assert_eq!((single_summary.trailing_zeros(), 31 - single_summary.leading_zeros()), (0, 4));
+        assert_eq!(single_word, 0x0000_0003);
+
+        // Split 16-lane waves diverge on both OR sites (losing the opposite half's buckets and bits).
+        let half0_summary = wave_or(&summary, 0, 16) & 0x1f;
+        let half1_summary = wave_or(&summary, 16, 16) & 0x1f;
+        let half0_word = wave_or(&word_bkt0, 0, 16);
+        let half1_word = wave_or(&word_bkt0, 16, 16);
+        assert_ne!(half0_summary, single_summary);
+        assert_ne!(half1_summary, single_summary);
+        assert_ne!(half0_word, single_word);
+        assert_ne!(half1_word, single_word);
+
+        // Verify GC_2 and GC_6 wrappers exclude GATHER_HAS_LOCAL_VOLUMES while GC_7 enables it.
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+        let gc7_src = std::fs::read_to_string(dir.join("90f66a7ce8cd6085.compute.hlsl")).unwrap();
+        let gc2_src = std::fs::read_to_string(dir.join("8bbcbda6008eaa37.compute.hlsl")).unwrap();
+        let gc6_src = std::fs::read_to_string(dir.join("df3aef23e6df0b24.compute.hlsl")).unwrap();
+        assert!(gc7_src.contains("#include \"view_heap_layout.hlsli\""));
+        assert!(gc7_src.contains("#define GATHER_HAS_LOCAL_VOLUMES 1"));
+        assert!(!gc7_src.contains("Wave=NONE"));
+        assert!(gc2_src.contains("#define GATHER_HAS_LOCAL_VOLUMES 0"));
+        assert!(gc6_src.contains("#define GATHER_HAS_LOCAL_VOLUMES 0"));
+    }
 }
