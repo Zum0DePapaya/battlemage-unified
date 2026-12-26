@@ -9860,6 +9860,57 @@ impl<'a> Lower<'a> {
         self.s.m.select(c, any, at, first)
     }
 
+    /// S1.3 single-half `first_lane` for a pinned 32-lane host wave inside 64-thread
+    /// WaveWide exchange:
+    /// - Fresh ballot (`Ok(guard)`): extracts word `0` only, dropping the impossible `hi`
+    ///   word and second `FirstbitLo`.
+    /// - Cached ballot (`Err(half_ballot)`): reuses the selected half's 32-bit ballot word.
+    /// - `full_wave == true` (all 32 physical lanes proven executing, so physical lane 0 is
+    ///   active): drops `waveReadLaneFirst` + `waveGetLaneIndex` + final `select`, emitting
+    ///   `WaveReadLaneAt(x, any ? FirstbitLo(B) : 0)` directly.
+    /// - `full_wave == false`: retains `waveReadLaneFirst` + self-index fallback + final
+    ///   `select`, simplifying only the impossible high word on the fresh path.
+    fn first_lane_half_local(
+        &mut self,
+        x: V,
+        guard_or_ballot: Result<V, V>,
+        full_wave: bool,
+    ) -> (V, V, V) {
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        self.s.flags |= flags::WAVE_OPS;
+        let first = if full_wave {
+            None
+        } else {
+            Some(self.s.op(c, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[x]))
+        };
+        let lo = match guard_or_ballot {
+            Ok(g) => {
+                let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+                let r = self.s.op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[g]);
+                self.s.m.extract(c, r, 0)
+            }
+            Err(half_ballot) => half_ballot,
+        };
+        let z = self.s.m.i32(0);
+        let flo = self.s.op(c, "unaryBits.i32", Attr::ReadNone, i32t, 32, &[lo]);
+        let any = self.s.m.cmp(c, pred::NE, lo, z);
+        if let Some(first) = first {
+            let me = if LANE_PAIRS.get() {
+                z
+            } else {
+                self.s.op(c, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[])
+            };
+            let lane = self.s.m.select(c, any, flo, me);
+            let at = self.read_lane(x, lane);
+            (self.s.m.select(c, any, at, first), any, lo)
+        } else {
+            let lane = self.s.m.select(c, any, flo, z);
+            let at = self.read_lane(x, lane);
+            (at, any, lo)
+        }
+    }
+
     fn read_lane(&mut self, x: V, lane: V) -> V {
         self.s.op(
             self.cur,
@@ -14933,6 +14984,21 @@ impl<'a> Lower<'a> {
                         return int(self, mine);
                     }
                     let c = self.cur;
+                    let pinned_half_local = guard.is_some()
+                        && intel_xe2_idiom_gate()
+                        && !self.s.pixel
+                        && self.x.native.stage == HwStage::Cs
+                        && self.s.wave_size == Some(32)
+                        && self.cs_group_size == 64
+                        && !LANE_PAIRS.get()
+                        && self.span.is_none()
+                        && self.guard_depth == 0
+                        && self.inner.get(self.cur_ir).copied().flatten().is_none()
+                        && self.all_lanes(self.cur_ir);
+                    let full_physical_wave = pinned_half_local
+                        && self.gone_slot.is_none()
+                        && own_loop_tests(self.x.st)
+                            .is_some_and(|t| !t.get(self.cur_ir).copied().unwrap_or(true));
                     if guard.is_none() && super::shader_opt() & super::bitcode::opt::FIRST != 0 {
                         // Every lane is in EXEC: the console's first lane is
                         // lane 0, which the lower half of every console wave
@@ -14954,7 +15020,11 @@ impl<'a> Lower<'a> {
                         let k32 = self.s.m.i32(32);
                         let is_lo = self.s.m.cmp(c, pred::IULT, cl, k32);
                         let my_half = self.s.m.select(c, is_lo, lo_b, hi_b);
-                        let mine = self.first_lane_from_half_ballot(a, my_half);
+                        let mine = if pinned_half_local {
+                            self.first_lane_half_local(a, Err(my_half), full_physical_wave).0
+                        } else {
+                            self.first_lane_from_half_ballot(a, my_half)
+                        };
                         let (lo, hi) = self.exchange_halves(c, mine);
                         let z = self.s.m.i32(0);
                         let lo_none = self.s.m.cmp(c, pred::EQ, lo_b, z);
@@ -14965,7 +15035,16 @@ impl<'a> Lower<'a> {
                         // Exchange the 32-bit half ballot word instead of `ZExt(any)` so
                         // `(lo_has, hi_has)` populates `wave64_ballots` for subsequent
                         // ballot / `scc_some` / `wave_wide` / `v_readfirstlane_b32` uses.
-                        let (mine, any, lo_w) = self.first_lane(a, guard);
+                        let (mine, any, lo_w) = if pinned_half_local {
+                            let (m, any, lo) = self.first_lane_half_local(
+                                a,
+                                Ok(guard.expect("checked")),
+                                full_physical_wave,
+                            );
+                            (m, any, Some(lo))
+                        } else {
+                            self.first_lane(a, guard)
+                        };
                         let i32t = self.s.t.i32;
                         let has_or_ballot = match lo_w {
                             Some(w) => w,
@@ -14985,7 +15064,16 @@ impl<'a> Lower<'a> {
                         let use_hi = self.s.m.bin(c, Bin::And, in_hi, lo_none);
                         self.s.m.select(c, use_hi, hi, lo)
                     } else {
-                        let (mine, any, _) = self.first_lane(a, guard);
+                        let (mine, any, _) = if pinned_half_local {
+                            let (m, any, lo) = self.first_lane_half_local(
+                                a,
+                                Ok(guard.expect("checked")),
+                                full_physical_wave,
+                            );
+                            (m, any, Some(lo))
+                        } else {
+                            self.first_lane(a, guard)
+                        };
                         let i32t = self.s.t.i32;
                         let has = self.s.m.cast(c, Cast::ZExt, any, i32t);
                         let (lo_has, hi_has) = self.exchange_halves(c, has);
@@ -26887,5 +26975,388 @@ mod gate6_xe2_idiom_tests {
             lower_heap_case(4, &[0, 1, 2, 3], false, HwStage::Cs, false)
         };
         assert_eq!(xe2_no_fold, veto_no_fold, "stride_choice_one_join FOLD=0 0-byte identity");
+    }
+
+    #[test]
+    fn guarded_half_first() {
+        // Count key wave/sync calls in lowered DXIL:
+        // (waveActiveBallot, FirstbitLo op 32, waveReadLaneFirst, waveReadLaneAt, barrier)
+        fn count_wave_ops(dxil: &[u8]) -> (usize, usize, usize, usize, usize) {
+            let (calls, _) = inspect_dxil_calls_and_extracts(dxil, "");
+            let mut ballot = 0;
+            let mut fbl = 0;
+            let mut rlf = 0;
+            let mut rla = 0;
+            let mut bar = 0;
+            for (n, op) in calls {
+                match (n.as_str(), op) {
+                    ("dx.op.waveActiveBallot", 116) => ballot += 1,
+                    ("dx.op.unaryBits.i32", 32) => fbl += 1,
+                    ("dx.op.waveReadLaneFirst.i32", 118) => rlf += 1,
+                    ("dx.op.waveReadLaneAt.i32", 117) => rla += 1,
+                    ("dx.op.barrier", 80) => bar += 1,
+                    _ => {}
+                }
+            }
+            (ballot, fbl, rlf, rla, bar)
+        }
+
+        // Exact Wave32-half behavioral oracle for `first_lane_half_local` vs original `first_lane`,
+        // testing both `full_wave = true` and `full_wave = false` (including absent physical lane 0),
+        // all 4 empty/nonempty half combinations, bits 0/31, holes, and both physical-to-console
+        // wave mappings (proving no reliance on flattened thread 0 == physical lane 0).
+        fn sim_half_first(
+            active_phys: u32,
+            guard_mask: u32,
+            vals: &[u32; 32],
+            full_wave: bool,
+        ) -> (u32, u32) {
+            assert!(active_phys != 0);
+            if full_wave {
+                assert_eq!(active_phys, u32::MAX, "full_wave requires all 32 physical lanes");
+            }
+            let b = active_phys & guard_mask;
+            let any = b != 0;
+            let flo = if any { b.trailing_zeros() } else { 32 };
+            let phys_first = active_phys.trailing_zeros() as usize;
+            let orig = if any { vals[flo as usize] } else { vals[phys_first] };
+            let opt = if full_wave {
+                let idx = if any { flo as usize } else { 0 };
+                assert!((active_phys >> idx) & 1 != 0, "WaveReadLaneAt must target an active lane");
+                vals[idx]
+            } else {
+                // `full_wave = false`: retains waveReadLaneFirst + self-index fallback + final select.
+                // Verify for every active lane `me`.
+                let mut out = None;
+                for me in 0..32usize {
+                    if (active_phys >> me) & 1 == 0 {
+                        continue;
+                    }
+                    let idx = if any { flo as usize } else { me };
+                    assert!((active_phys >> idx) & 1 != 0);
+                    let at = vals[idx];
+                    let res = if any { at } else { vals[phys_first] };
+                    if let Some(prev) = out {
+                        assert_eq!(prev, res);
+                    }
+                    out = Some(res);
+                }
+                out.unwrap()
+            };
+            assert_eq!(opt, orig);
+            (opt, b)
+        }
+
+        // 1. Exhaustive half-combination simulation across both wave orderings (normal & swapped),
+        // bits 0/31, holes, empty/nonempty combinations, and absent physical lane 0!
+        let half_masks: &[u32] = &[
+            0x0000_0000, // empty
+            0x0000_0001, // bit 0 only
+            0x8000_0000, // bit 31 only
+            0x8000_0001, // bits 0 and 31
+            0x0010_0008, // holes: bits 3 and 20
+            0xFFFF_FFFF, // all bits
+        ];
+        let lo_vals: [u32; 32] = std::array::from_fn(|i| 0x1000 + i as u32);
+        let hi_vals: [u32; 32] = std::array::from_fn(|i| 0x2000 + i as u32);
+        for &lo_g in half_masks {
+            for &hi_g in half_masks {
+                let full_mask64 = u64::from(lo_g) | (u64::from(hi_g) << 32);
+                let want = if full_mask64 != 0 {
+                    let lane = full_mask64.trailing_zeros() as usize;
+                    if lane < 32 { lo_vals[lane] } else { hi_vals[lane - 32] }
+                } else {
+                    lo_vals[0] // both empty -> console lane 0
+                };
+                // Test both physical wave assignments: wave 0 = lo / wave 1 = hi AND swapped!
+                for swap in [false, true] {
+                    let (w0_vals, w0_g, w1_vals, w1_g) = if !swap {
+                        (&lo_vals, lo_g, &hi_vals, hi_g)
+                    } else {
+                        (&hi_vals, hi_g, &lo_vals, lo_g)
+                    };
+                    let (m0, b0) = sim_half_first(u32::MAX, w0_g, w0_vals, true);
+                    let (m1, b1) = sim_half_first(u32::MAX, w1_g, w1_vals, true);
+                    let (lo_m, lo_b, hi_m, hi_b) = if !swap {
+                        (m0, b0, m1, b1)
+                    } else {
+                        (m1, b1, m0, b0)
+                    };
+                    let use_hi = (hi_b != 0) && (lo_b == 0);
+                    let got = if use_hi { hi_m } else { lo_m };
+                    assert_eq!(got, want, "lo_g={lo_g:#x} hi_g={hi_g:#x} swap={swap}");
+                }
+            }
+        }
+        // Sparse active physical wave with physical lane 0 ABSENT (`full_wave = false` fallback):
+        for active_phys in [0x0000_0088u32, 0x8000_0004, 0xFFFF_FFFE] {
+            for &g in half_masks {
+                sim_half_first(active_phys, g, &lo_vals, false);
+            }
+        }
+
+        // 2. Real Wave64-on-Wave32 compute shader lowering with TWO guarded `v_readfirstlane_b32`
+        // reads under the same EXEC guard (exercising BOTH fresh ballot miss AND cached ballot hit!).
+        fn lower_wavewide_first(
+            wave64: bool,
+            threads: [u32; 3],
+            nested_branch: bool,
+            own_loop_test: bool,
+        ) -> super::Lowered {
+            // s0 = mask_lo, s1 = mask_hi (from constants); s4 = output UAV table.
+            // v0 = tid_x.
+            let mut words = vec![
+                // s_mov_b32 s5, 0; s_load_dwordx4 s[8:11], s[4:5], 0
+                0xBE80_0380u32 | (5 << 16),
+                (0x3Du32 << 26) | (0x02 << 18) | (8 << 6) | (4 >> 1),
+                125u32 << 25,
+                // v1 = v0 + 10 (per-lane value A, not alike!)
+                (0x25u32 << 25) | (1 << 17) | (0 << 9) | (128 + 10),
+                // v2 = v0 + 20 (per-lane value B, not alike!)
+                (0x25u32 << 25) | (2 << 17) | (0 << 9) | (128 + 20),
+            ];
+            // Trigger cross-half WaveWide exchange (`console_lanes = true`, `crosses = true`,
+            // `exchange = Some((slot, false, all))`, pinned `WaveSize(32)`) on Wave64 CS:
+            // v_readlane_b32 s20, v0, 0
+            words.extend_from_slice(&vop3(0x360, 20, 256 + 0, 128, 0));
+            if nested_branch {
+                // Divergent branch around the guarded reads (`all_lanes == false` inside body!):
+                // v_cmp_gt_u32 vcc, v0, s2 -> s_and_saveexec_b64 s[16:17], vcc -> s_cbranch_execz +skip
+                words.extend_from_slice(&vop3(0x0C4, 106, 256 + 0, 2, 0));
+                words.push(0xBE80_0000u32 | (16 << 16) | (0x24 << 8) | 106); // s_and_saveexec_b64
+                words.push(0xBF88_0000u32 | 9u32); // s_cbranch_execz +9 dwords
+            }
+            let loop_hdr_words = words.len();
+            if own_loop_test {
+                // Make this block a per-lane loop header (`own_loop_tests[b] == true`):
+                // v_cmp_lt_u32 vcc, v0, s2 -> s_and_saveexec_b64 s[18:19], vcc
+                words.extend_from_slice(&vop3(0x0C1, 106, 256 + 0, 2, 0));
+                words.push(0xBE80_0000u32 | (18 << 16) | (0x24 << 8) | 106);
+            }
+            // Guard: v_cmp_ge_u32 vcc, v0, s0 (selects lanes tid >= s0)
+            words.extend_from_slice(&vop3(0x0C6, 106, 256 + 0, 0, 0));
+            if wave64 {
+                // s_and_saveexec_b64 s[12:13], vcc
+                words.push(0xBE80_0000u32 | (12 << 16) | (0x24 << 8) | 106);
+            } else {
+                // s_and_saveexec_b32 s12, vcc_lo
+                words.push(0xBE80_0000u32 | (12 << 16) | (0x3C << 8) | 106);
+            }
+            // First guarded v_readfirstlane_b32 s14, v1 (CACHE MISS -> fresh ballot)
+            words.push(0x7E00_0000u32 | (14 << 17) | (0x02 << 9) | (256 + 1));
+            // Second guarded v_readfirstlane_b32 s15, v2 (CACHE HIT -> cached half ballot!)
+            words.push(0x7E00_0000u32 | (15 << 17) | (0x02 << 9) | (256 + 2));
+            if wave64 {
+                // s_mov_b64 exec, s[12:13]
+                words.push(0xBE80_0400u32 | (126 << 16) | 12);
+            } else {
+                // s_mov_b32 exec_lo, s12
+                words.push(0xBE80_0300u32 | (126 << 16) | 12);
+            }
+            if own_loop_test {
+                // s_cbranch_execnz back to loop_hdr_words (per-lane exit loop!)
+                let rel = (loop_hdr_words as i32 - words.len() as i32 - 1) as u16;
+                words.push(0xBF89_0000u32 | u32::from(rel));
+                // restore exec from s[18:19]
+                words.push(0xBE80_0400u32 | (126 << 16) | 18);
+            }
+            if nested_branch {
+                // restore exec from s[16:17]
+                words.push(0xBE80_0400u32 | (126 << 16) | 16);
+            }
+            // Store s14 to UAV[0] and s15 to UAV[4]
+            words.push(vop1(0x01, 3, 14));
+            words.push(vop1(0x01, 4, 15));
+            words.extend_from_slice(&[
+                (0x38u32 << 26) | (0x1Cu32 << 18),
+                (128u32 << 24) | ((8u32 >> 2) << 16) | (3u32 << 8),
+                (0x38u32 << 26) | (0x1Cu32 << 18) | 4,
+                (128u32 << 24) | ((8u32 >> 2) << 16) | (4u32 << 8),
+                S_ENDPGM,
+            ]);
+
+            let native = NativeProgram {
+                stage: HwStage::Cs,
+                wave64,
+                vgprs: 8,
+                layout: vec![
+                    RootParam {
+                        root: RootType::Constants,
+                        table_offset_dwords: 0,
+                        sgprs: 4,
+                        base_register: 0,
+                        user_data: 0,
+                        slot: 0,
+                    },
+                    RootParam {
+                        root: RootType::Table,
+                        table_offset_dwords: 0,
+                        sgprs: 1,
+                        base_register: 0,
+                        user_data: 4,
+                        slot: 1,
+                    },
+                ],
+                used: vec![UsedResource {
+                    kind: ResourceType::Uav,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 4,
+                    slot: 1,
+                }],
+                io: StageIo::Cs(ComputeIo {
+                    rsrc2: 5 << 1,
+                    threads,
+                }),
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            let p = ir::build_on(&native.code, native.wave64, native.vgprs, true).expect("ir");
+            let st = structure::structure(&p).expect("st");
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("res");
+            let io = io::raise(&p, &native).expect("io");
+            lower(&Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            })
+            .expect("lower")
+        }
+
+        // Hit + Miss on pinned Wave32 64-thread WaveWide compute shader:
+        let xe2 = {
+            let _g = HostGuard::set(
+                false, false, true, false, 16, true, INTEL_WAVE16_AGNOSTIC, Some(opt::ALL),
+            );
+            lower_wavewide_first(true, [64, 1, 1], false, false)
+        };
+        let veto = {
+            let _g = HostGuard::set(
+                true, true, true, false, 16, true, INTEL_WAVE16_AGNOSTIC, Some(opt::ALL),
+            );
+            lower_wavewide_first(true, [64, 1, 1], false, false)
+        };
+        // Final Wave32 pin invariant must stay intact!
+        assert_eq!(xe2.wave_size, Some(32), "S1.3 must preserve final WaveSize(32) pin");
+        assert_eq!(veto.wave_size, Some(32));
+        let (x_bal, x_fbl, x_rlf, x_rla, x_bar) = count_wave_ops(&xe2.dxil);
+        let (v_bal, v_fbl, v_rlf, v_rla, v_bar) = count_wave_ops(&veto.dxil);
+        assert_eq!(x_bal, v_bal, "ballot count (cache hit/miss) must stay unchanged");
+        assert_eq!(x_bar, v_bar, "exchange barrier count must stay unchanged");
+        assert_eq!(x_rla, v_rla, "WaveReadLaneAt count must stay unchanged");
+        assert!(
+            x_fbl < v_fbl,
+            "S1.3 must drop impossible high-word FirstbitLo: xe2={x_fbl} vs veto={v_fbl}"
+        );
+        assert!(
+            x_rlf < v_rlf,
+            "S1.3 full-wave path must drop WaveReadLaneFirst broadcasts: xe2={x_rlf} vs veto={v_rlf}"
+        );
+
+        // Per-lane loop test (`own_loop_tests == true`): `full_physical_wave` is FALSE, so
+        // `waveReadLaneFirst` fallback MUST be retained (only impossible high FirstbitLo dropped).
+        let xe2_loop = {
+            let _g = HostGuard::set(
+                false, false, true, false, 16, true, INTEL_WAVE16_AGNOSTIC, Some(opt::ALL),
+            );
+            lower_wavewide_first(true, [64, 1, 1], false, true)
+        };
+        let veto_loop = {
+            let _g = HostGuard::set(
+                true, true, true, false, 16, true, INTEL_WAVE16_AGNOSTIC, Some(opt::ALL),
+            );
+            lower_wavewide_first(true, [64, 1, 1], false, true)
+        };
+        assert_eq!(xe2_loop.wave_size, Some(32));
+        let (_, xl_fbl, xl_rlf, _, xl_bar) = count_wave_ops(&xe2_loop.dxil);
+        let (_, vl_fbl, vl_rlf, _, vl_bar) = count_wave_ops(&veto_loop.dxil);
+        assert_eq!(xl_bar, vl_bar, "loop exchange barrier count must stay unchanged");
+        assert_eq!(
+            xl_rlf, vl_rlf,
+            "when full physical participation is NOT proven, WaveReadLaneFirst fallback must stay"
+        );
+        assert!(
+            xl_fbl <= vl_fbl,
+            "fresh path in unproven loop should drop or keep FirstbitLo: xe2={xl_fbl} vs veto={vl_fbl}"
+        );
+
+        // 3. Rejection cases: partial group (32 threads -> small, no exchange), non-64 group
+        // (128 threads), unpinned/non-Wave64 (32-lane guest), and nested divergent branch
+        // (`all_lanes == false`) must all refuse with 0-byte delta vs gated-off host!
+        for (label, wave64, threads, nested) in [
+            ("partial 32-thread group", true, [32, 1, 1], false),
+            ("128-thread group", true, [128, 1, 1], false),
+            ("non-Wave64 guest", false, [64, 1, 1], false),
+            ("nested divergent branch", true, [64, 1, 1], true),
+        ] {
+            let xe2_r = {
+                let _g = HostGuard::set(
+                    false, false, true, false, 16, true, INTEL_WAVE16_AGNOSTIC, Some(opt::ALL),
+                );
+                lower_wavewide_first(wave64, threads, nested, false)
+            };
+            let off_r = {
+                let _g = HostGuard::set(
+                    false, false, true, false, 0, true, INTEL_WAVE16_AGNOSTIC, Some(opt::ALL),
+                );
+                lower_wavewide_first(wave64, threads, nested, false)
+            };
+            assert_eq!(
+                xe2_r.dxil, off_r.dxil,
+                "guarded_half_first must reject {label} with 0-byte delta"
+            );
+        }
+
+        // 4. Excluded-host 0-byte DXIL identity across Alchemist, NVIDIA, AMD Wave64, Wine,
+        // unknown capabilities, and FOLD=0.
+        let nv_base = {
+            let _g = HostGuard::set(false, false, false, false, 32, true, 0, Some(opt::ALL));
+            lower_wavewide_first(true, [64, 1, 1], false, false).dxil
+        };
+        for &(label, amd, amd_w, intel_w, xe_hpg, min_w, w32) in &[
+            ("Alchemist xe_hpg", false, false, true, true, 8, true),
+            ("Wine", false, false, false, false, 16, true),
+            ("Unknown min_wave=0", false, false, true, false, 0, true),
+        ] {
+            let got = {
+                let _g = HostGuard::set(amd, amd_w, intel_w, xe_hpg, min_w, w32, 0, Some(opt::ALL));
+                lower_wavewide_first(true, [64, 1, 1], false, false).dxil
+            };
+            assert_eq!(got, nv_base, "guarded_half_first 0-byte identity failed for {label}");
+        }
+        // AMD Wave64 natively executes Wave64 (no exchange): compare against AMD with veto.
+        let amd_a = {
+            let _g = HostGuard::set(true, true, false, false, 32, false, 0, Some(opt::ALL));
+            lower_wavewide_first(true, [64, 1, 1], false, false).dxil
+        };
+        let amd_b = {
+            let _g = HostGuard::set(
+                true, true, false, false, 32, false, INTEL_WAVE16_AGNOSTIC, Some(opt::ALL),
+            );
+            lower_wavewide_first(true, [64, 1, 1], false, false).dxil
+        };
+        assert_eq!(amd_a, amd_b, "guarded_half_first AMD Wave64 0-byte identity");
+        // FOLD=0 on Xe2 must match FOLD=0 on gated-off host byte-for-byte.
+        let xe2_no_fold = {
+            let _g = HostGuard::set(
+                false, false, true, false, 16, true, INTEL_WAVE16_AGNOSTIC, Some(0),
+            );
+            lower_wavewide_first(true, [64, 1, 1], false, false).dxil
+        };
+        let veto_no_fold = {
+            let _g = HostGuard::set(
+                true, true, true, false, 16, true, INTEL_WAVE16_AGNOSTIC, Some(0),
+            );
+            lower_wavewide_first(true, [64, 1, 1], false, false).dxil
+        };
+        assert_eq!(xe2_no_fold, veto_no_fold, "guarded_half_first FOLD=0 0-byte identity");
     }
 }
