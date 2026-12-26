@@ -4064,6 +4064,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     // indices, without mutating `MAP`.
     let mut pre_effective_flags: Vec<Option<u32>> = vec![None; jobs.len()];
     let mut inherit_kept_from: Vec<Option<usize>> = vec![None; jobs.len()];
+    let mut kept_origin: Vec<Option<KeptOrigin>> = vec![None; jobs.len()];
     let batch_pre_recorded = Recorded {
         list: l.id(),
         submitted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -4073,12 +4074,12 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         let mut pre_staged: BTreeMap<u64, (StandingMeta, Option<Arc<Kept>>)> = BTreeMap::new();
         for i in 0..jobs.len() {
             let input = job_plan_input(&jobs[i]);
-            let (standing_meta, standing_kept) = if let Some((meta, kept)) = pre_staged.get(&input.dest) {
-                (Some(meta.clone()), kept.clone())
+            let (standing_meta, standing_kept, standing_origin) = if let Some((meta, kept)) = pre_staged.get(&input.dest) {
+                (Some(meta.clone()), kept.clone(), meta.in_batch_index.map(KeptOrigin::InBatch))
             } else if let Some(s) = m.as_ref().and_then(|m| m.get(&input.dest)) {
-                (Some(standing_meta_from_structure(s)), s.indices.clone())
+                (Some(standing_meta_from_structure(s)), s.indices.clone(), Some(KeptOrigin::MapVersion(s.version)))
             } else {
-                (None, None)
+                (None, None, None)
             };
             let Ok(plan) = plan_job(l.id(), input, standing_meta.as_ref()) else {
                 continue;
@@ -4087,6 +4088,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             if plan.updating && !jobs[i].decodes.is_empty() {
                 if let Some(kept) = standing_kept.as_ref().filter(|k| k.takes(&jobs[i].decodes)) {
                     jobs[i].kept = Some(kept.clone());
+                    kept_origin[i] = standing_origin;
                 } else if let Some(src_idx) = plan.in_batch_source
                     && same_job_decodes(&jobs[src_idx].decodes, &jobs[i].decodes)
                 {
@@ -4113,7 +4115,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 recorded: batch_pre_recorded.clone(),
                 in_batch_index: Some(i),
             };
-            let next_kept = jobs[i].kept.clone().or_else(|| plan.updating.then_some(standing_kept).flatten());
+            let next_kept = jobs[i].kept.clone();
             pre_staged.insert(input.dest, (next_meta, next_kept));
         }
     }
@@ -4209,6 +4211,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             l.keep(&kept.resource);
             C[C_DECODES_KEPT].fetch_add(kept.at.len() as u64, Ordering::Relaxed);
             jobs[i].kept = Some(kept);
+            kept_origin[i] = Some(KeptOrigin::InBatch(src));
             continue;
         }
         let job = &mut jobs[i];
@@ -4276,14 +4279,28 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     }
 
     // Phase 3: Authoritative planning & storage/range staging in command order (NO `MAP`
-    // mutations yet). Preceding BLAS builds populate `batch_bottoms` so any subsequent TLAS
-    // instance pass in this batch sees their planned VAs/leases/ranges alongside visible
-    // bottoms from `MAP`.
+    // mutations and NO live-array instance dispatches yet). Preceding BLAS builds populate
+    // `batch_bottoms` so any subsequent TLAS instance pass in this batch sees their planned
+    // VAs/leases/ranges alongside visible bottoms from `MAP`.
     struct StandingResources {
         meta: StandingMeta,
         resource: ID3D12Resource,
         lease: Option<Arc<Lease>>,
         range: Option<Arc<Range>>,
+    }
+    struct PreparedInstances {
+        out: ID3D12Resource,
+        array: Arc<Range>,
+        source: u64,
+        bias: u32,
+        table_gpu: u64,
+        offsets_gpu: u64,
+        out_gpu: u64,
+        table_entries: u32,
+        #[cfg(feature = "diagnostics")]
+        table: Vec<u64>,
+        #[cfg(feature = "diagnostics")]
+        offsets: Vec<u32>,
     }
     struct PlannedRecord {
         job_index: usize,
@@ -4301,13 +4318,18 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         range: Option<Arc<Range>>,
         ranges: Option<Arc<Vec<Arc<Range>>>>,
         instance_descs: u64,
+        prepared_instances: Option<PreparedInstances>,
         scratch_pos: Result<u64, u64>,
         slot: Option<(Arc<PostBuild>, u32)>,
     }
+    let keep_written = |written: &[ID3D12Resource]| {
+        for w in written {
+            l.keep(w);
+        }
+    };
     let mut batch_staged: BTreeMap<u64, StandingResources> = BTreeMap::new();
     let mut batch_bottoms: BTreeMap<u64, BottomOverride> = BTreeMap::new();
     let mut planned: Vec<PlannedRecord> = Vec::new();
-    let mut has_tables = false;
     let mut scratch_len = 0u64;
     let mut sized = 0u32;
 
@@ -4348,10 +4370,18 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 continue;
             }
         };
+        if !inherited_kept_origin_valid(
+            kept_origin[k],
+            plan.updating,
+            plan.expected_map_version,
+            plan.in_batch_source,
+        ) {
+            continue;
+        }
 
-        // Top levels: resolve visible bottoms for `l.id()` overlaid with preceding in-batch
-        // BLAS builds in `batch_bottoms`, then record the instances compute pass.
-        let (instance_descs, holds, ranges) = if job.top {
+        // Top levels: prepare fallible instance inputs only; defer binding/dispatching into
+        // the live `array_gpu` until Phase 6 after scratch allocation and Phase 5 commit.
+        let (instance_descs, holds, ranges, prepared_instances) = if job.top {
             if let Some((source, bias)) = job.instances {
                 let Some(array) = job.array.clone() else {
                     continue;
@@ -4377,53 +4407,32 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 };
                 // SAFETY: `bytes` of upload memory the list holds; the offsets fit.
                 unsafe { std::ptr::copy_nonoverlapping(offsets.as_ptr().cast::<u8>(), data, offsets.len() * 4) };
-                ready.copies.instances.bind(l);
-                l.hold(Box::new(array.clone()));
-                #[cfg(feature = "diagnostics")]
-                count_instances(&job.described, table, offsets);
-                let array_gpu = ready.copies.gpu + array.at;
-                // SAFETY: an open list, live buffers.
+                // SAFETY: an open list, live buffer owned by `PreparedInstances`.
                 let out_gpu = unsafe { out.GetGPUVirtualAddress() };
-                // SAFETY: an open list, live buffers.
-                unsafe {
-                    let constants = [job.count, (table.len() / 2) as u32, bias, 0];
-                    let cmd = l.list();
-                    cmd.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
-                    cmd.SetComputeRootShaderResourceView(1, source - u64::from(bias));
-                    cmd.SetComputeRootShaderResourceView(2, table_gpu);
-                    cmd.SetComputeRootShaderResourceView(3, offsets_gpu);
-                    cmd.SetComputeRootUnorderedAccessView(4, out_gpu);
-                    cmd.SetComputeRootUnorderedAccessView(
-                        5,
-                        ready.counts_gpu + u64::from(larp_shader::emit::sites::RT_COUNTS) * 4,
-                    );
-                    cmd.SetComputeRootUnorderedAccessView(6, array_gpu);
-                }
-                if enhanced {
-                    crate::barriers::wait(l, crate::barriers::Wait::RtBeforePositionPass);
-                } else {
-                    // SAFETY: an open list, live buffers.
-                    unsafe { l.list().ResourceBarrier(&[uav_barrier_for(&ready.copies._pool)]) };
-                }
-                // SAFETY: an open list, live buffers.
-                unsafe {
-                    l.note_own("layer: ray-tracing instances' pass before a top-level build (compute)");
-                    l.list().Dispatch(job.count.div_ceil(64), 1, 1);
-                }
-                l.keep(&ready.counts);
-                POS[X_ARRAYS].fetch_add(1, Ordering::Relaxed);
-                passes = true;
-                has_tables = true;
-                written.push(out);
-                (out_gpu, Some(holds), Some(ranges))
+                let table_entries = (table.len() / 2) as u32;
+                let prepared = PreparedInstances {
+                    out,
+                    array,
+                    source,
+                    bias,
+                    table_gpu,
+                    offsets_gpu,
+                    out_gpu,
+                    table_entries,
+                    #[cfg(feature = "diagnostics")]
+                    table: table.clone(),
+                    #[cfg(feature = "diagnostics")]
+                    offsets: offsets.clone(),
+                };
+                (out_gpu, Some(holds), Some(ranges), Some(prepared))
             } else if job.count > 0 {
                 Refusal::NoCopy.count();
                 continue;
             } else {
-                (0, None, None)
+                (0, None, None, None)
             }
         } else {
-            (0, None, None)
+            (0, None, None, None)
         };
 
         if plan.update_without {
@@ -4545,33 +4554,14 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             range,
             ranges,
             instance_descs,
+            prepared_instances,
             scratch_pos,
             slot: None,
         });
     }
 
-    if !written.is_empty() {
-        if enhanced {
-            crate::barriers::wait(l, crate::barriers::Wait::RtAfter);
-        } else {
-            input_barriers(
-                &written,
-                has_tables,
-                || [uav_barrier_for(&ready.copies._pool), uav_barrier_for(&ready.counts)],
-                |w| transition(w, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
-                |barriers| {
-                    // SAFETY: the list is open. The live inputs in written are kept below.
-                    // The pool and counts belong to ready for the lifetime of the device.
-                    unsafe { l.list().ResourceBarrier(barriers) };
-                },
-            );
-        }
-        for w in &written {
-            l.keep(w);
-        }
-    }
-
     if planned.is_empty() {
+        keep_written(&written);
         return passes;
     }
 
@@ -4587,6 +4577,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             drop(batch_bottoms);
             drop(batch_staged);
             drop(planned);
+            keep_written(&written);
             return passes;
         };
         Some(scratch)
@@ -4615,11 +4606,11 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         let m = guard.get_or_insert_with(BTreeMap::new);
         let mut replaced: Vec<Structure> = Vec::new();
         let mut rejected: Vec<PlannedRecord> = Vec::new();
-        let mut batch_committed_version: BTreeMap<u64, u64> = BTreeMap::new();
+        let mut batch_committed_version: BTreeMap<usize, u64> = BTreeMap::new();
         let mut rejected_bottom = false;
         for p in planned {
             let current = m.get(&p.dest).map(|s| (s.version, s.recorded.visible_to(l.id())));
-            let expected_batch = p.plan.in_batch_source.and_then(|_| batch_committed_version.get(&p.dest).copied());
+            let expected_batch = p.plan.in_batch_source.and_then(|src| batch_committed_version.get(&src).copied());
             let batch_dep_failed = p.plan.in_batch_source.is_some() && expected_batch.is_none();
             if batch_dep_failed
                 || should_reject_tlas_on_batch_bottom_abort(p.top, p.used_batch_bottoms, rejected_bottom)
@@ -4675,7 +4666,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             if let Some(old) = old {
                 replaced.push(old);
             }
-            batch_committed_version.insert(p.dest, p.version);
+            batch_committed_version.insert(p.job_index, p.version);
             committed.push(p);
         }
         release_after_unlock(guard, (replaced, rejected));
@@ -4684,11 +4675,76 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     drop(batch_staged);
 
     if committed.is_empty() {
+        keep_written(&written);
         return passes;
     }
 
-    // Phase 6: Record keeps, descriptors, counters, diagnostics, barriers, position copies,
-    // and `BuildRaytracingAccelerationStructure` commands for committed records.
+    // Phase 6: Record committed TLAS instance passes (only after Phase 4 & 5 succeed),
+    // shared input barriers for decode + instance buffers, keeps, descriptors, counters,
+    // diagnostics, position copies, and `BuildRaytracingAccelerationStructure` commands.
+    emit_committed_instances(
+        true,
+        &mut written,
+        committed.iter_mut().filter_map(|c| c.prepared_instances.take().map(|inst| (c.job_index, inst))),
+        |written, (job_index, inst)| {
+            let job = &jobs[job_index];
+            ready.copies.instances.bind(l);
+            l.hold(Box::new(inst.array.clone()));
+            #[cfg(feature = "diagnostics")]
+            count_instances(&job.described, &inst.table, &inst.offsets);
+            let array_gpu = ready.copies.gpu + inst.array.at;
+            // SAFETY: an open list, live buffers.
+            unsafe {
+                let constants = [job.count, inst.table_entries, inst.bias, 0];
+                let cmd = l.list();
+                cmd.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+                cmd.SetComputeRootShaderResourceView(1, inst.source - u64::from(inst.bias));
+                cmd.SetComputeRootShaderResourceView(2, inst.table_gpu);
+                cmd.SetComputeRootShaderResourceView(3, inst.offsets_gpu);
+                cmd.SetComputeRootUnorderedAccessView(4, inst.out_gpu);
+                cmd.SetComputeRootUnorderedAccessView(
+                    5,
+                    ready.counts_gpu + u64::from(larp_shader::emit::sites::RT_COUNTS) * 4,
+                );
+                cmd.SetComputeRootUnorderedAccessView(6, array_gpu);
+            }
+            if enhanced {
+                crate::barriers::wait(l, crate::barriers::Wait::RtBeforePositionPass);
+            } else {
+                // SAFETY: an open list, live buffers.
+                unsafe { l.list().ResourceBarrier(&[uav_barrier_for(&ready.copies._pool)]) };
+            }
+            // SAFETY: an open list, live buffers.
+            unsafe {
+                l.note_own("layer: ray-tracing instances' pass before a top-level build (compute)");
+                l.list().Dispatch(job.count.div_ceil(64), 1, 1);
+            }
+            l.keep(&ready.counts);
+            POS[X_ARRAYS].fetch_add(1, Ordering::Relaxed);
+            passes = true;
+            written.push(inst.out);
+        },
+        |written, has_tables| {
+            if !written.is_empty() {
+                if enhanced {
+                    crate::barriers::wait(l, crate::barriers::Wait::RtAfter);
+                } else {
+                    input_barriers(
+                        written,
+                        has_tables,
+                        || [uav_barrier_for(&ready.copies._pool), uav_barrier_for(&ready.counts)],
+                        |w| transition(w, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                        |barriers| {
+                            // SAFETY: the list is open. The live inputs in written are kept below.
+                            // The pool and counts belong to ready for the lifetime of the device.
+                            unsafe { l.list().ResourceBarrier(barriers) };
+                        },
+                    );
+                }
+                keep_written(written);
+            }
+        },
+    );
     let mut descs = Vec::with_capacity(committed.len());
     let mut scratch_at: Vec<(Result<u64, u64>, u64, u64)> = Vec::with_capacity(committed.len());
     let mut writes: Vec<(usize, Arc<Range>)> = Vec::new();
@@ -5515,6 +5571,60 @@ fn can_commit_plan(
     }
 }
 
+/// Exact provenance of inherited decoded triangle indices (`Kept`) reused during Phase 1/2.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeptOrigin {
+    /// Inherited from a standing `MAP` entry at a specific monotonic `version`.
+    MapVersion(u64),
+    /// Inherited from an earlier job index in the same `record_jobs` batch.
+    InBatch(usize),
+}
+
+/// Validates in Phase 3 that a job which skipped index decoding by inheriting `Kept` still
+/// updates the exact standing structure (`MAP` version or in-batch producer) that supplied
+/// those decoded indices. Rejects stale reuse on same-shape replacement, removal/downgrade
+/// to a full build, or in-batch predecessor failure.
+#[inline]
+fn inherited_kept_origin_valid(
+    origin: Option<KeptOrigin>,
+    updating: bool,
+    expected_map_version: Option<Option<u64>>,
+    in_batch_source: Option<usize>,
+) -> bool {
+    match origin {
+        None => true,
+        Some(KeptOrigin::MapVersion(v)) => updating && expected_map_version == Some(Some(v)),
+        Some(KeptOrigin::InBatch(src)) => updating && in_batch_source == Some(src),
+    }
+}
+
+/// Commit-gated TLAS instance dispatch + shared input-barrier sequencing.
+/// Only invokes `dispatch` for committed TLAS jobs when Phase 4 scratch succeeded, then
+/// invokes `on_barriers(has_tables)` so decode and committed instance buffers are barriered
+/// and kept before `BuildRaytracingAccelerationStructure`.
+fn emit_committed_instances<C, T, FDispatch, FBarrier>(
+    scratch_ok: bool,
+    ctx: &mut C,
+    committed_instances: impl IntoIterator<Item = T>,
+    mut dispatch: FDispatch,
+    mut on_barriers: FBarrier,
+) -> usize
+where
+    FDispatch: FnMut(&mut C, T),
+    FBarrier: FnMut(&mut C, bool),
+{
+    if !scratch_ok {
+        return 0;
+    }
+    let mut count = 0usize;
+    for inst in committed_instances {
+        dispatch(ctx, inst);
+        count += 1;
+    }
+    on_barriers(ctx, count > 0);
+    count
+}
+
 /// Rejects a staged TLAS in Phase 5 if its Phase 3 instance pass saw preceding in-batch
 /// BLAS builds (`used_batch_bottoms`) and any preceding BLAS in the batch was rejected.
 #[inline]
@@ -5590,7 +5700,7 @@ fn rt_temp_buffer_state(enhanced: bool) -> D3D12_RESOURCE_STATES {
 /// when `enhanced`, legacy `uav_barrier()` otherwise) and updates `active_scratch`,
 /// `active_dest`, and `built_blas`.
 fn intra_batch_needs_barrier(
-    enhanced: bool,
+    _enhanced: bool,
     is_top: bool,
     built_blas: &mut bool,
     active_scratch: &mut Vec<(u64, u64)>,
@@ -5599,7 +5709,7 @@ fn intra_batch_needs_barrier(
     dest: (u64, u64),
 ) -> bool {
     let overlap = batch_needs_barrier(active_scratch, active_dest, scratch, dest);
-    let blas_to_tlas = enhanced && is_top && *built_blas;
+    let blas_to_tlas = is_top && *built_blas;
     let need = overlap || blas_to_tlas;
     if blas_to_tlas && !overlap {
         active_scratch.clear();
@@ -7416,8 +7526,8 @@ mod live_parts_tests {
     fn intra_batch_rt_barrier_handles_blas_to_tlas_and_overlap_without_duplicates() {
         use super::intra_batch_needs_barrier;
 
-        // Disjoint BLAS -> TLAS triggers a barrier on Enhanced and resets active sets,
-        // while staying false on Legacy.
+        // Disjoint BLAS -> TLAS triggers a barrier on BOTH Enhanced and Legacy and resets
+        // `built_blas` plus active scratch/dest tracking to the TLAS range.
         let mut scratch = Vec::new();
         let mut dest = Vec::new();
         let mut built_blas = false;
@@ -7457,7 +7567,7 @@ mod live_parts_tests {
             (0x10000, 0x11000),
         ));
         assert!(legacy_blas);
-        assert!(!intra_batch_needs_barrier(
+        assert!(intra_batch_needs_barrier(
             false,
             true,
             &mut legacy_blas,
@@ -7466,6 +7576,9 @@ mod live_parts_tests {
             (0x3000, 0x4000),
             (0x20000, 0x21000),
         ));
+        assert!(!legacy_blas);
+        assert_eq!(legacy_scratch, vec![(0x3000, 0x4000)]);
+        assert_eq!(legacy_dest, vec![(0x20000, 0x21000)]);
 
         // Simultaneous BLAS -> TLAS + scratch overlap on Enhanced returns true once and resets built_blas.
         let mut both_scratch = Vec::new();
@@ -8331,5 +8444,99 @@ mod w6b1_rt_t1_t2_tests {
         }
         assert_eq!(committed, vec!["tlas_before", "tlas_independent"]);
         assert_eq!(rejected, vec!["blas_conflict", "tlas_dependent"]);
+    }
+
+    #[test]
+    fn b1_committed_only_instance_dispatch_never_writes_live_array_on_abort() {
+        use super::emit_committed_instances;
+
+        // 1. Phase 4 scratch OOM: zero live-array dispatches recorded, old lookup array untouched.
+        let mut events: Vec<&'static str> = Vec::new();
+        let mut live_lookup = [0xAAu32; 4];
+        let count = emit_committed_instances(
+            false,
+            &mut events,
+            [("tlas_0", 0xBBu32)],
+            |events, (_, val)| {
+                events.push("dispatch");
+                live_lookup[0] = val;
+            },
+            |events, _| events.push("barrier"),
+        );
+        assert_eq!(count, 0);
+        assert!(events.is_empty());
+        assert_eq!(live_lookup, [0xAA; 4]);
+
+        // 2. Phase 5 rejection (e.g. version conflict / batch_dep_failed / rejected_bottom):
+        // committed list is empty (or contains only non-TLAS jobs), so live lookup array is untouched.
+        let mut events: Vec<&'static str> = Vec::new();
+        let mut live_lookup = [0xAAu32; 4];
+        let committed_after_phase5: Vec<(&'static str, u32)> = Vec::new();
+        let count = emit_committed_instances(
+            true,
+            &mut events,
+            committed_after_phase5,
+            |events, (_, val)| {
+                events.push("dispatch");
+                live_lookup[0] = val;
+            },
+            |events, has_tables| {
+                assert!(!has_tables);
+                events.push("barrier_no_tables");
+            },
+        );
+        assert_eq!(count, 0);
+        assert_eq!(events, vec!["barrier_no_tables"]);
+        assert_eq!(live_lookup, [0xAA; 4]);
+
+        // 3. Committed TLAS: dispatches run first into live lookup array, followed by shared
+        // input barrier with `has_tables == true`.
+        let mut events: Vec<&'static str> = Vec::new();
+        let mut live_lookup = [0xAAu32; 4];
+        let count = emit_committed_instances(
+            true,
+            &mut events,
+            [("tlas_1", 0x11u32), ("tlas_2", 0x22u32)],
+            |events, (tag, val)| {
+                events.push(tag);
+                live_lookup[0] = val;
+            },
+            |events, has_tables| {
+                assert!(has_tables);
+                events.push("barrier_with_tables");
+            },
+        );
+        assert_eq!(count, 2);
+        assert_eq!(events, vec!["tlas_1", "tlas_2", "barrier_with_tables"]);
+        assert_eq!(live_lookup[0], 0x22);
+    }
+
+    #[test]
+    fn s3_inherited_kept_origin_validation_blocks_stale_reuse() {
+        use super::{KeptOrigin, inherited_kept_origin_valid};
+
+        // No inherited kept indices -> always valid regardless of update/full build.
+        assert!(inherited_kept_origin_valid(None, false, Some(None), None));
+        assert!(inherited_kept_origin_valid(None, true, Some(Some(7)), None));
+
+        // MAP-inherited indices valid only when still updating the exact same MAP version.
+        assert!(inherited_kept_origin_valid(Some(KeptOrigin::MapVersion(42)), true, Some(Some(42)), None));
+        // Same-shape replacement A (v42) -> B (v43) must be rejected.
+        assert!(!inherited_kept_origin_valid(Some(KeptOrigin::MapVersion(42)), true, Some(Some(43)), None));
+        // Removal / downgrade to full build must be rejected even if version matches or is absent.
+        assert!(!inherited_kept_origin_valid(Some(KeptOrigin::MapVersion(42)), false, Some(None), None));
+        assert!(!inherited_kept_origin_valid(Some(KeptOrigin::MapVersion(42)), false, Some(Some(42)), None));
+        // Unexpected switch to an in-batch source must be rejected.
+        assert!(!inherited_kept_origin_valid(Some(KeptOrigin::MapVersion(42)), true, None, Some(0)));
+
+        // In-batch inherited indices valid only when still updating the exact predecessor job.
+        assert!(inherited_kept_origin_valid(Some(KeptOrigin::InBatch(3)), true, None, Some(3)));
+        // In-batch predecessor failed/skipped (falls back to MAP or None) -> rejected.
+        assert!(!inherited_kept_origin_valid(Some(KeptOrigin::InBatch(3)), true, Some(Some(42)), None));
+        assert!(!inherited_kept_origin_valid(Some(KeptOrigin::InBatch(3)), false, Some(None), None));
+        // Different predecessor index -> rejected.
+        assert!(!inherited_kept_origin_valid(Some(KeptOrigin::InBatch(3)), true, None, Some(2)));
+        // Downgraded from update to full build -> rejected.
+        assert!(!inherited_kept_origin_valid(Some(KeptOrigin::InBatch(3)), false, None, Some(3)));
     }
 }
