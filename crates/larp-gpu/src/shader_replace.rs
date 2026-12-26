@@ -1410,9 +1410,12 @@ const GC7_COMPUTE_HASH: ReplacementHash = ReplacementHash(0x90f6_6a7c_e8cd_6085)
 const GC3_COMPUTE_HASH: ReplacementHash = ReplacementHash(0x915e_d81e_a580_a276);
 
 /// Authenticated per-heap BLAKE3 digests `(wide_heap, blake3_hex)` for reviewed
-/// B580 `GC_7` (`90f66a7ce8cd6085`) compute replacements. Empty until Commit 20
-/// (`GC.6`) verifies compiled DXIL metadata and byte-identity proofs.
-const GC7_APPROVED_DIGESTS: &[(bool, &str)] = &[];
+/// B580 `GC_7` (`90f66a7ce8cd6085`) compute replacements, verified against
+/// freshly compiled DXC SM 6.6 `WaveSize(32)` `(8, 4, 1)` artifacts.
+const GC7_APPROVED_DIGESTS: &[(bool, &str)] = &[
+    (false, "93bae44c1ac472d32e7e6161321e5944775ac1702df00d8f3b4799cd1490cd3e"),
+    (true, "001ea87817cede0518611facbf61c0da84f6185499339147a8b0ab7ca5d803fe"),
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ComputePolicy {
@@ -3602,5 +3605,82 @@ mod shadow_ray_tile_sync_tests {
         let mut bad_s0 = valid_gc7_host();
         bad_s0.static_samplers[0].filter |= 0x80;
         assert!(gc7_verify_candidate(true, false, &approved, &good_dxil, true, &bad_s0).is_err());
+    }
+
+    #[test]
+    fn gc7_final_pair() {
+        use super::{GC7_APPROVED_DIGESTS, bindings, compute_dxil_meta, declared, gc7_verify_candidate};
+        use crate::host::gc7_host_caps_eligible;
+
+        assert_eq!(GC7_APPROVED_DIGESTS.len(), 2);
+        assert!(!GC7_APPROVED_DIGESTS[0].0 && GC7_APPROVED_DIGESTS[1].0);
+        assert_ne!(GC7_APPROVED_DIGESTS[0].1, GC7_APPROVED_DIGESTS[1].1);
+
+        let target = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/shader-replace");
+        let gc7_default_path = target.join("90f66a7ce8cd6085.compute.dxil");
+        let gc7_wide_path = target.join("heap-2097152/90f66a7ce8cd6085.compute.dxil");
+        if !gc7_default_path.is_file() || !gc7_wide_path.is_file() {
+            return;
+        }
+        let default_bytes = std::fs::read(&gc7_default_path).unwrap();
+        let wide_bytes = std::fs::read(&gc7_wide_path).unwrap();
+        let default_hex = blake3::hash(&default_bytes).to_hex().to_string();
+        let wide_hex = blake3::hash(&wide_bytes).to_hex().to_string();
+        assert_eq!(default_hex, GC7_APPROVED_DIGESTS[0].1);
+        assert_eq!(wide_hex, GC7_APPROVED_DIGESTS[1].1);
+
+        // Both DXIL containers must be DXC-validated (non-zero DXBC digest) and carry
+        // exact cs_6_6, PSV compute stage 5, WaveSize(32), numthreads(8, 4, 1).
+        for (label, bytes) in [("default", &default_bytes), ("wide", &wide_bytes)] {
+            assert_ne!(&bytes[4..20], &[0u8; 16], "{label} GC_7 missing DXBC digest");
+            let meta = compute_dxil_meta(bytes).expect("GC_7 meta");
+            assert_eq!(meta.shader_model, (6, 6), "{label} SM");
+            assert_eq!(meta.psv_stage, Some(5), "{label} PSV stage");
+            assert_eq!(meta.wave_lanes, Some((32, 32)), "{label} wave_lanes");
+            assert_eq!(meta.numthreads, Some((8, 4, 1)), "{label} numthreads");
+        }
+
+        let host = valid_gc7_host();
+        // Every PSV0 binding in both compiled GC_7 DXILs must be declared by the verified interface.
+        for bytes in [&default_bytes, &wide_bytes] {
+            let c = larp_shader::Container::parse(bytes).unwrap();
+            for b in bindings(&c).unwrap() {
+                assert!(b.upper >= b.lower && b.upper - b.lower < 256);
+                for r in b.lower..=b.upper {
+                    assert!(declared(&host, &b, r), "undeclared binding {b} reg {r}");
+                }
+            }
+        }
+
+        // Exact matching heap passes on eligible B580 host; opposite heap is rejected.
+        let b580_ok = gc7_host_caps_eligible(true, false, true, 0xe20b, 0x66, true, Some((16, 32)));
+        assert!(b580_ok);
+        assert!(gc7_verify_candidate(b580_ok, false, GC7_APPROVED_DIGESTS, &default_bytes, true, &host).is_ok());
+        assert!(gc7_verify_candidate(b580_ok, true, GC7_APPROVED_DIGESTS, &wide_bytes, true, &host).is_ok());
+        assert!(gc7_verify_candidate(b580_ok, true, GC7_APPROVED_DIGESTS, &default_bytes, true, &host).is_err());
+        assert!(gc7_verify_candidate(b580_ok, false, GC7_APPROVED_DIGESTS, &wide_bytes, true, &host).is_err());
+
+        // Host matrix: excluded adapters always fail closed and preserve original HostShader.
+        let excluded_hosts = [
+            gc7_host_caps_eligible(true, false, true, 0x56a0, 0x66, true, Some((16, 32))), // Alchemist
+            gc7_host_caps_eligible(true, false, true, 0x7d55, 0x66, true, Some((16, 32))), // Xe-LPG UMA
+            gc7_host_caps_eligible(true, false, true, 0x64a0, 0x66, true, Some((16, 32))), // 130V UMA
+            gc7_host_caps_eligible(true, false, true, 0xb080, 0x66, true, Some((16, 32))), // B390 UMA
+            gc7_host_caps_eligible(true, false, false, 0xe20b, 0x66, true, Some((32, 32))), // NV/AMD
+            gc7_host_caps_eligible(true, true, true, 0xe20b, 0x66, true, Some((16, 32))),  // Wine
+        ];
+        for caps in excluded_hosts {
+            assert!(!caps);
+            assert!(gc7_verify_candidate(caps, false, GC7_APPROVED_DIGESTS, &default_bytes, true, &host).is_err());
+            assert!(gc7_verify_candidate(caps, true, GC7_APPROVED_DIGESTS, &wide_bytes, true, &host).is_err());
+        }
+
+        // Refusal restoration: host DXIL and metadata stay intact when candidate is refused.
+        let mut preserved = valid_gc7_host();
+        let orig_dxil = preserved.dxil.clone();
+        assert!(gc7_verify_candidate(false, false, GC7_APPROVED_DIGESTS, &default_bytes, true, &preserved).is_err());
+        assert_eq!(preserved.dxil, orig_dxil);
+        assert!(super::apply("90f66a7ce8cd6085", "compute", &mut preserved).is_none());
+        assert_eq!(preserved.dxil, orig_dxil);
     }
 }
