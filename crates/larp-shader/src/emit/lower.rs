@@ -2788,6 +2788,45 @@ pub(super) fn host_intel_windows() -> bool {
     host_intel_windows_for(host_is_intel(), super::on_wine())
 }
 
+/// Pure admission predicate `T₁` for Gate 6 native Intel Xe2 lowering (#2 `mul_hi`,
+/// #3 BFE/MAD24, #4 f32 class): explicitly vetoes AMD and contradictory host state,
+/// requires native Windows Intel non-Xe-HPG with known `min_wave` in `1..=16`,
+/// `INTEL_WAVE16_AGNOSTIC`, and `bitcode::opt::FOLD`.
+pub(super) fn intel_xe2_idiom_gate_for(
+    amd: bool,
+    amd_windows: bool,
+    intel_windows: bool,
+    xe_hpg: bool,
+    min_wave: u32,
+    forms: u32,
+    shader_opt: u32,
+) -> bool {
+    !amd_windows
+        && !amd
+        && intel_windows
+        && !xe_hpg
+        && (1..=16).contains(&min_wave)
+        && (forms & INTEL_WAVE16_AGNOSTIC != 0)
+        && (shader_opt & super::bitcode::opt::FOLD != 0)
+}
+
+/// Live Gate 6 `T₁` admission check (vetoes `host_amd_windows()` first; no new `LARP_*`
+/// env var or cache-key bit).
+pub(super) fn intel_xe2_idiom_gate() -> bool {
+    if host_amd_windows() {
+        return false;
+    }
+    intel_xe2_idiom_gate_for(
+        host_is_amd(),
+        false,
+        host_intel_windows(),
+        host_intel_xe_hpg(),
+        host_min_wave(),
+        intel_forms(),
+        super::shader_opt(),
+    )
+}
+
 /// Hard outer gate for restricted Xe-HPG (`0x56xx` & `min_wave == 8`) compute unpinning
 /// (`ASTRA_BATCH_2_SHADERS.md` Item 7): checked BEFORE any analysis or resource adjustment.
 /// B580 (`!xe_hpg`), unknown `min_wave` (`0`), Wine, AMD, NVIDIA, Wave64, non-CS, and
@@ -7957,6 +7996,15 @@ impl<'a> Lower<'a> {
     /// The high dword of a 32 × 32-bit product.
     fn mul_hi(&mut self, a: V, b: V, signed: bool) -> V {
         let c = self.cur;
+        if intel_xe2_idiom_gate() {
+            let i32t = self.s.t.i32;
+            let pair = self.s.m.named_struct("dx.types.twoi32", vec![i32t, i32t]);
+            let op = if signed { 41 } else { 42 };
+            let r = self
+                .s
+                .op(c, "binaryWithTwoOuts.i32", Attr::ReadNone, pair, op, &[a, b]);
+            return self.s.m.extract(c, r, 0);
+        }
         let i64t = self.s.m.int(64);
         let ext = if signed { Cast::SExt } else { Cast::ZExt };
         let a = self.s.m.cast(c, ext, a, i64t);
@@ -19975,7 +20023,7 @@ mod int_image_load_tests {
     /// Calls `record` with the enclosing block's id, the code and the operands of
     /// every record of a DXIL bitcode stream produced by `emit::bitcode::Module`
     /// (unabbreviated LLVM 3.7 records).
-    fn dxil_records(dxil: &[u8], mut record: impl FnMut(Option<u64>, u64, &[u64])) {
+    pub(super) fn dxil_records(dxil: &[u8], mut record: impl FnMut(Option<u64>, u64, &[u64])) {
         // Bitcode begins at the `BC\xc0\xde` magic inside the DXIL part.
         let start = dxil
             .windows(4)
@@ -20098,7 +20146,7 @@ mod int_image_load_tests {
 
     /// Extract symbol and named-struct strings from a DXIL bitcode stream
     /// ([`dxil_records`]).
-    fn dxil_names(dxil: &[u8]) -> Vec<String> {
+    pub(super) fn dxil_names(dxil: &[u8]) -> Vec<String> {
         let mut names = Vec::new();
         dxil_records(dxil, |blk, code, ops| {
             if blk == Some(14) && code == 1 && ops.len() > 1 {
@@ -23351,5 +23399,820 @@ mod w3a_lower_tests {
         TEST_HOST_INTEL_WINDOWS.set(Some(false));
         TEST_INTEL_FORMS.set(Some(0));
         assert_eq!(lower_wave_size(&quad_swiz, [32, 1, 1], 141), Some(32));
+    }
+}
+
+#[cfg(test)]
+mod gate6_xe2_idiom_tests {
+    use super::int_image_load_tests::{dxil_names, dxil_records};
+    use super::{
+        INTEL_WAVE16_AGNOSTIC, TEST_HOST_AMD, TEST_HOST_AMD_WINDOWS, TEST_HOST_INTEL_WINDOWS,
+        TEST_HOST_INTEL_XE_HPG, TEST_HOST_MIN_WAVE, TEST_HOST_WAVE32, TEST_INTEL_FORMS,
+        intel_xe2_idiom_gate_for, lower, Parts,
+    };
+    use crate::emit::bitcode::opt;
+    use crate::native::{
+        ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo,
+        UsedResource,
+    };
+    use crate::{io, ir, resource, structure};
+
+    const S_ENDPGM: u32 = 0xBF81_0000;
+
+    const fn sop2(op: u32, sdst: u8, ssrc1: u8, ssrc0: u8) -> u32 {
+        (0x2 << 30) | (op << 23) | ((sdst as u32) << 16) | ((ssrc1 as u32) << 8) | (ssrc0 as u32)
+    }
+
+    const fn vop1(op: u32, vdst: u8, src0: u16) -> u32 {
+        (0x3F << 25) | ((vdst as u32) << 17) | (op << 9) | (src0 as u32 & 0x1FF)
+    }
+
+    const fn vop3(op: u32, vdst: u8, src0: u16, src1: u16, src2: u16) -> [u32; 2] {
+        [
+            (0x35 << 26) | (op << 16) | (vdst as u32),
+            ((src2 as u32) << 18) | ((src1 as u32) << 9) | (src0 as u32),
+        ]
+    }
+
+    struct HostGuard {
+        amd: Option<bool>,
+        amd_win: Option<bool>,
+        intel_win: Option<bool>,
+        xe_hpg: Option<bool>,
+        min_wave: Option<u32>,
+        wave32: Option<bool>,
+        forms: Option<u32>,
+        opt_bits: Option<u32>,
+    }
+
+    impl HostGuard {
+        fn set(
+            amd: bool,
+            amd_win: bool,
+            intel_win: bool,
+            xe_hpg: bool,
+            min_wave: u32,
+            wave32: bool,
+            forms: u32,
+            opt_bits: Option<u32>,
+        ) -> Self {
+            Self {
+                amd: TEST_HOST_AMD.replace(Some(amd)),
+                amd_win: TEST_HOST_AMD_WINDOWS.replace(Some(amd_win)),
+                intel_win: TEST_HOST_INTEL_WINDOWS.replace(Some(intel_win)),
+                xe_hpg: TEST_HOST_INTEL_XE_HPG.replace(Some(xe_hpg)),
+                min_wave: TEST_HOST_MIN_WAVE.replace(Some(min_wave)),
+                wave32: TEST_HOST_WAVE32.replace(Some(wave32)),
+                forms: TEST_INTEL_FORMS.replace(Some(forms)),
+                opt_bits: super::super::TEST_SHADER_OPT.replace(opt_bits),
+            }
+        }
+    }
+
+    impl Drop for HostGuard {
+        fn drop(&mut self) {
+            TEST_HOST_AMD.set(self.amd);
+            TEST_HOST_AMD_WINDOWS.set(self.amd_win);
+            TEST_HOST_INTEL_WINDOWS.set(self.intel_win);
+            TEST_HOST_INTEL_XE_HPG.set(self.xe_hpg);
+            TEST_HOST_MIN_WAVE.set(self.min_wave);
+            TEST_HOST_WAVE32.set(self.wave32);
+            TEST_INTEL_FORMS.set(self.forms);
+            super::super::TEST_SHADER_OPT.set(self.opt_bits);
+        }
+    }
+
+    /// Reads the 64-bit DXBC `SFI0` feature flags from a DXIL container.
+    fn sfi0_flags(dxil: &[u8]) -> u64 {
+        let count = u32::from_le_bytes(dxil[28..32].try_into().unwrap()) as usize;
+        for i in 0..count {
+            let off = u32::from_le_bytes(dxil[32 + 4 * i..36 + 4 * i].try_into().unwrap()) as usize;
+            if &dxil[off..off + 4] == b"SFI0" {
+                return u64::from_le_bytes(dxil[off + 8..off + 16].try_into().unwrap());
+            }
+        }
+        panic!("missing SFI0 chunk");
+    }
+
+    /// Builds a minimal Wave32 CS with user-data constants `s[0..=3]` (`case[0..=3]`) and
+    /// one root-table UAV at `s[4]` loaded into `s[8..11]`; `body` writes `v0`, stored to dword 0.
+    fn lower_cs(body: &[u32]) -> Vec<u8> {
+        let mut words = vec![
+            // s_mov_b32 s5, 0; s_load_dwordx4 s[8:11], s[4:5], 0
+            0xBE80_0380u32 | (5 << 16),
+            (0x3Du32 << 26) | (0x02 << 18) | (8 << 6) | (4 >> 1),
+            125u32 << 25,
+        ];
+        words.extend_from_slice(body);
+        words.extend_from_slice(&[
+            // buffer_store_dword v0, off, s[8:11], 0
+            (0x38u32 << 26) | (0x1Cu32 << 18),
+            (128u32 << 24) | ((8u32 >> 2) << 16),
+            S_ENDPGM,
+        ]);
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![
+                RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 4,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 0,
+                },
+            ],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 0,
+            }],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 5 << 1,
+                threads: [32, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir");
+        let st = structure::structure(&p).expect("st");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("res");
+        let io = io::raise(&p, &native).expect("io");
+        lower(&Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("lower")
+        .dxil
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum EvalVal {
+        I1(bool),
+        I32(u32),
+        I64(u64),
+        F32(u32),
+        Pair(u32, u32),
+        Quad([u32; 4]),
+        Opaque,
+    }
+
+    impl EvalVal {
+        fn as_u32(self) -> u32 {
+            match self {
+                Self::I32(v) | Self::F32(v) => v,
+                Self::I1(b) => u32::from(b),
+                other => panic!("expected 32-bit value, got {other:?}"),
+            }
+        }
+        fn as_u64(self) -> u64 {
+            match self {
+                Self::I64(v) => v,
+                Self::I32(v) => u64::from(v),
+                other => panic!("expected 64-bit value, got {other:?}"),
+            }
+        }
+        fn as_bool(self) -> bool {
+            match self {
+                Self::I1(b) => b,
+                other => panic!("expected i1, got {other:?}"),
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum BcTy {
+        Void,
+        I1,
+        I8,
+        I32,
+        I64,
+        F32,
+        Func(usize),
+        Other,
+    }
+
+    fn decode_svbr(x: u64) -> i64 {
+        let mag = (x >> 1) as i64;
+        if x & 1 != 0 { -mag } else { mag }
+    }
+
+    /// Evaluates a straight-line single-block CS DXIL module on `user_data` constants
+    /// (4 dwords at `b0` row 0) and returns the first `rawBufferStore.i32` dword written.
+    fn eval_dxil_single_block(dxil: &[u8], user_data: [u32; 4], ftz: bool) -> u32 {
+        let mut types: Vec<BcTy> = Vec::new();
+        let mut globals_and_funcs: usize = 0;
+        let mut const_ty = BcTy::Other;
+        let mut consts: Vec<EvalVal> = Vec::new();
+        let mut symtab: std::collections::HashMap<usize, String> = std::collections::HashMap::new();
+        let mut values: Vec<EvalVal> = Vec::new();
+        let mut fn_started = false;
+        let mut stored: Option<u32> = None;
+
+        let flush = |bits: u32| -> f32 {
+            if ftz && (bits & 0x7F80_0000 == 0) && (bits & 0x007F_FFFF != 0) {
+                f32::from_bits(bits & 0x8000_0000)
+            } else {
+                f32::from_bits(bits)
+            }
+        };
+
+        dxil_records(dxil, |blk, code, ops| match blk {
+            Some(17) => {
+                if code == 1 || code == 19 {
+                    return;
+                }
+                let ty = match code {
+                    2 => BcTy::Void,
+                    3 => BcTy::F32,
+                    7 => match ops[0] {
+                        1 => BcTy::I1,
+                        8 => BcTy::I8,
+                        32 => BcTy::I32,
+                        64 => BcTy::I64,
+                        _ => BcTy::Other,
+                    },
+                    21 => BcTy::Func(ops[1] as usize),
+                    _ => BcTy::Other,
+                };
+                types.push(ty);
+            }
+            Some(8) => {
+                if code == 7 || code == 8 {
+                    globals_and_funcs += 1;
+                }
+            }
+            Some(11) => match code {
+                1 => const_ty = types[ops[0] as usize],
+                3 | 7 => consts.push(EvalVal::Opaque),
+                4 => {
+                    let v = decode_svbr(ops[0]);
+                    consts.push(match const_ty {
+                        BcTy::I1 => EvalVal::I1(v != 0),
+                        BcTy::I64 => EvalVal::I64(v as u64),
+                        _ => EvalVal::I32(v as u32),
+                    });
+                }
+                6 => consts.push(EvalVal::F32(ops[0] as u32)),
+                _ => {}
+            },
+            Some(14) => {
+                if code == 1 && ops.len() > 1 {
+                    let s: String = ops[1..].iter().map(|&c| c as u8 as char).collect();
+                    symtab.insert(ops[0] as usize, s);
+                }
+            }
+            Some(12) => {
+                if !fn_started {
+                    values.resize(globals_and_funcs, EvalVal::Opaque);
+                    values.extend_from_slice(&consts);
+                    fn_started = true;
+                }
+                if code == 1 || matches!(code, 10 | 11 | 12 | 15) {
+                    return;
+                }
+                let id = values.len();
+                let arg = |rel: u64| values[id - rel as usize];
+                match code {
+                    2 => {
+                        let (a, b, op) = (arg(ops[0]), arg(ops[1]), ops[2]);
+                        let r = match (a, b) {
+                            (EvalVal::I1(x), EvalVal::I1(y)) => EvalVal::I1(match op {
+                                10 => x & y,
+                                11 => x | y,
+                                12 => x ^ y,
+                                _ => panic!("unsupported i1 binop {op}"),
+                            }),
+                            (EvalVal::I32(x), EvalVal::I32(y)) => EvalVal::I32(match op {
+                                0 => x.wrapping_add(y),
+                                1 => x.wrapping_sub(y),
+                                2 => x.wrapping_mul(y),
+                                7 => x.wrapping_shl(y & 31),
+                                8 => x.wrapping_shr(y & 31),
+                                9 => ((x as i32).wrapping_shr(y & 31)) as u32,
+                                10 => x & y,
+                                11 => x | y,
+                                12 => x ^ y,
+                                _ => panic!("unsupported i32 binop {op}"),
+                            }),
+                            (EvalVal::I64(x), EvalVal::I64(y)) => EvalVal::I64(match op {
+                                0 => x.wrapping_add(y),
+                                1 => x.wrapping_sub(y),
+                                2 => x.wrapping_mul(y),
+                                7 => x.wrapping_shl(y as u32 & 63),
+                                8 => x.wrapping_shr(y as u32 & 63),
+                                9 => ((x as i64).wrapping_shr(y as u32 & 63)) as u64,
+                                10 => x & y,
+                                11 => x | y,
+                                12 => x ^ y,
+                                _ => panic!("unsupported i64 binop {op}"),
+                            }),
+                            (EvalVal::F32(x), EvalVal::F32(y)) => {
+                                let (fx, fy) = (flush(x), flush(y));
+                                let rf = match op {
+                                    0 => fx + fy,
+                                    1 => fx - fy,
+                                    2 => fx * fy,
+                                    _ => panic!("unsupported f32 binop {op}"),
+                                };
+                                EvalVal::F32(rf.to_bits())
+                            }
+                            other => panic!("mismatched binop {op}: {other:?}"),
+                        };
+                        values.push(r);
+                    }
+                    3 => {
+                        let (v, to, op) = (arg(ops[0]), types[ops[1] as usize], ops[2]);
+                        let r = match (op, to) {
+                            (0, BcTy::I32) => EvalVal::I32(v.as_u64() as u32), // Trunc
+                            (1, BcTy::I64) => EvalVal::I64(u64::from(v.as_u32())), // ZExt
+                            (1, BcTy::I32) => EvalVal::I32(v.as_u32()),
+                            (2, BcTy::I64) => EvalVal::I64(v.as_u32() as i32 as i64 as u64), // SExt
+                            (2, BcTy::I32) => EvalVal::I32(if v.as_bool() { u32::MAX } else { 0 }),
+                            (11, BcTy::F32) => EvalVal::F32(v.as_u32()), // Bitcast
+                            (11, BcTy::I32) => EvalVal::I32(v.as_u32()),
+                            _ => panic!("unsupported cast op={op} to={to:?} from={v:?}"),
+                        };
+                        values.push(r);
+                    }
+                    28 => {
+                        let (a, b, p) = (arg(ops[0]), arg(ops[1]), ops[2]);
+                        let r = match (a, b) {
+                            (EvalVal::I32(x), EvalVal::I32(y)) => match p {
+                                32 => x == y,
+                                33 => x != y,
+                                34 => x > y,
+                                35 => x >= y,
+                                36 => x < y,
+                                37 => x <= y,
+                                38 => (x as i32) > (y as i32),
+                                39 => (x as i32) >= (y as i32),
+                                40 => (x as i32) < (y as i32),
+                                41 => (x as i32) <= (y as i32),
+                                _ => panic!("unsupported icmp pred {p}"),
+                            },
+                            (EvalVal::I1(x), EvalVal::I1(y)) => match p {
+                                32 => x == y,
+                                33 => x != y,
+                                _ => panic!("unsupported i1 cmp pred {p}"),
+                            },
+                            other => panic!("unsupported cmp {p}: {other:?}"),
+                        };
+                        values.push(EvalVal::I1(r));
+                    }
+                    29 => {
+                        let (t, f, c) = (arg(ops[0]), arg(ops[1]), arg(ops[2]).as_bool());
+                        values.push(if c { t } else { f });
+                    }
+                    26 => {
+                        let (agg, idx) = (arg(ops[0]), ops[1] as usize);
+                        let r = match agg {
+                            EvalVal::Pair(hi, lo) => EvalVal::I32([hi, lo][idx]),
+                            EvalVal::Quad(q) => EvalVal::I32(if idx < 4 { q[idx] } else { 0 }),
+                            other => panic!("extract {idx} from {other:?}"),
+                        };
+                        values.push(r);
+                    }
+                    34 => {
+                        let fty = types[ops[2] as usize];
+                        let is_void = matches!(fty, BcTy::Func(ret) if types[ret] == BcTy::Void);
+                        let callee_id = id - ops[3] as usize;
+                        let name = symtab.get(&callee_id).map(String::as_str).unwrap_or("");
+                        let args: Vec<EvalVal> = ops[4..].iter().map(|&r| arg(r)).collect();
+                        let res = match name {
+                            "dx.op.createHandleFromBinding" | "dx.op.annotateHandle"
+                            | "dx.op.createHandleFromHeap" => EvalVal::Opaque,
+                            "dx.op.rawBufferLoad.f32" | "dx.op.rawBufferLoad.i32" => {
+                                EvalVal::Quad([0; 4])
+                            }
+                            "dx.op.cbufferLoadLegacy.i32" => {
+                                let row = args[2].as_u32();
+                                if row == 0 {
+                                    EvalVal::Quad(user_data)
+                                } else {
+                                    EvalVal::Quad([0; 4])
+                                }
+                            }
+                            "dx.op.rawBufferStore.i32" => {
+                                stored = Some(args[4].as_u32());
+                                EvalVal::Opaque
+                            }
+                            "dx.op.binary.i32" => {
+                                let (op, x, y) =
+                                    (args[0].as_u32(), args[1].as_u32(), args[2].as_u32());
+                                EvalVal::I32(match op {
+                                    39 => x.max(y),
+                                    40 => x.min(y),
+                                    _ => panic!("unsupported binary.i32 op {op}"),
+                                })
+                            }
+                            "dx.op.binaryWithTwoOuts.i32" => {
+                                let (op, x, y) =
+                                    (args[0].as_u32(), args[1].as_u32(), args[2].as_u32());
+                                match op {
+                                    41 => {
+                                        let prod = i64::from(x as i32) * i64::from(y as i32);
+                                        EvalVal::Pair((prod >> 32) as u32, prod as u32)
+                                    }
+                                    42 => {
+                                        let prod = u64::from(x) * u64::from(y);
+                                        EvalVal::Pair((prod >> 32) as u32, prod as u32)
+                                    }
+                                    _ => panic!("unsupported binaryWithTwoOuts op {op}"),
+                                }
+                            }
+                            "dx.op.tertiary.i32" => {
+                                let (op, a0, a1, a2) = (
+                                    args[0].as_u32(),
+                                    args[1].as_u32(),
+                                    args[2].as_u32(),
+                                    args[3].as_u32(),
+                                );
+                                EvalVal::I32(match op {
+                                    48 | 49 => a0.wrapping_mul(a1).wrapping_add(a2),
+                                    51 => {
+                                        let w = a0 & 31;
+                                        let o = a1 & 31;
+                                        if w == 0 {
+                                            0
+                                        } else if w + o < 32 {
+                                            (((a2 << (32 - (w + o))) as i32) >> (32 - w)) as u32
+                                        } else {
+                                            ((a2 as i32) >> o) as u32
+                                        }
+                                    }
+                                    52 => {
+                                        let w = a0 & 31;
+                                        let o = a1 & 31;
+                                        if w == 0 {
+                                            0
+                                        } else if w + o < 32 {
+                                            (a2 << (32 - (w + o))) >> (32 - w)
+                                        } else {
+                                            a2 >> o
+                                        }
+                                    }
+                                    _ => panic!("unsupported tertiary.i32 op {op}"),
+                                })
+                            }
+                            "dx.op.isSpecialFloat.f32" => {
+                                let (op, bits) = (args[0].as_u32(), args[1].as_u32());
+                                let f = flush(bits);
+                                let b = match op {
+                                    8 => f.is_nan(),
+                                    9 => f.is_infinite(),
+                                    10 => f.is_finite(),
+                                    11 => f.is_normal(),
+                                    _ => panic!("unsupported isSpecialFloat op {op}"),
+                                };
+                                EvalVal::I1(b)
+                            }
+                            "dx.op.unary.f32" => {
+                                let (op, bits) = (args[0].as_u32(), args[1].as_u32());
+                                match op {
+                                    6 => EvalVal::F32(flush(bits).abs().to_bits()),
+                                    _ => panic!("unsupported unary.f32 op {op}"),
+                                }
+                            }
+                            other => panic!("unsupported dxil call {other}"),
+                        };
+                        if !is_void {
+                            values.push(res);
+                        }
+                    }
+                    other => panic!("unsupported bitcode record {other}"),
+                }
+            }
+            _ => {}
+        });
+        stored.expect("shader must execute rawBufferStore.i32")
+    }
+
+    /// Collects `(callee_name, opcode)` for every `dx.op.*` call in `FUNCTION_BLOCK`
+    /// plus every `extractvalue` index emitted directly on a call to `target_callee`.
+    fn inspect_dxil_calls_and_extracts(
+        dxil: &[u8],
+        target_callee: &str,
+    ) -> (Vec<(String, u32)>, Vec<u64>) {
+        let mut void_ty: Option<u64> = None;
+        let mut type_idx: u64 = 0;
+        let mut func_ty_is_void: Vec<bool> = Vec::new();
+        let mut globals_and_funcs: usize = 0;
+        let mut consts: Vec<Option<u32>> = Vec::new();
+        let mut symtab: std::collections::HashMap<usize, String> = std::collections::HashMap::new();
+        let mut target_call_ids: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        let mut fn_started = false;
+        let mut inst_id: usize = 0;
+        let mut calls = Vec::new();
+        let mut extracts = Vec::new();
+        dxil_records(dxil, |blk, code, ops| match blk {
+            Some(17) => {
+                if code == 1 || code == 19 {
+                    return;
+                }
+                let idx = type_idx;
+                type_idx += 1;
+                if code == 2 {
+                    void_ty = Some(idx);
+                }
+                let is_void = code == 21 && ops.get(1).copied() == void_ty && void_ty.is_some();
+                func_ty_is_void.push(is_void);
+            }
+            Some(8) => {
+                if code == 7 || code == 8 {
+                    globals_and_funcs += 1;
+                }
+            }
+            Some(11) => match code {
+                4 if !ops.is_empty() => consts.push(Some(decode_svbr(ops[0]) as u32)),
+                3 | 6 | 7 => consts.push(None),
+                _ => {}
+            },
+            Some(14) => {
+                if code == 1 && ops.len() > 1 {
+                    let s: String = ops[1..].iter().map(|&c| c as u8 as char).collect();
+                    symtab.insert(ops[0] as usize, s);
+                }
+            }
+            Some(12) => {
+                if !fn_started {
+                    inst_id = globals_and_funcs + consts.len();
+                    fn_started = true;
+                }
+                if code == 1 || matches!(code, 10 | 11 | 12 | 15) {
+                    return;
+                }
+                let is_void = match code {
+                    44 => true,
+                    34 => ops
+                        .get(2)
+                        .and_then(|&ty| func_ty_is_void.get(ty as usize))
+                        .copied()
+                        .unwrap_or(false),
+                    _ => false,
+                };
+                if code == 34 && ops.len() >= 5 {
+                    let callee = inst_id - ops[3] as usize;
+                    let op_id = inst_id - ops[4] as usize;
+                    let opcode = op_id
+                        .checked_sub(globals_and_funcs)
+                        .and_then(|ci| consts.get(ci).copied().flatten());
+                    if let (Some(name), Some(op)) = (symtab.get(&callee), opcode) {
+                        calls.push((name.clone(), op));
+                        if name == target_callee && !is_void {
+                            target_call_ids.insert(inst_id);
+                        }
+                    }
+                } else if code == 26 && ops.len() >= 2 {
+                    let src_id = inst_id - ops[0] as usize;
+                    if target_call_ids.contains(&src_id) {
+                        extracts.push(ops[1]);
+                    }
+                }
+                if !is_void {
+                    inst_id += 1;
+                }
+            }
+            _ => {}
+        });
+        (calls, extracts)
+    }
+
+    #[test]
+    fn mul_hi_pair_order_and_flags() {
+        // 1. Shared T₁ gate predicate matrix.
+        assert!(intel_xe2_idiom_gate_for(
+            false, false, true, false, 16, INTEL_WAVE16_AGNOSTIC, opt::ALL
+        ));
+        // Vetoed on AMD Windows, contradictory AMD+Intel, Wine/non-Intel, Alchemist xe_hpg,
+        // unknown min_wave (0), min_wave=32, missing INTEL_WAVE16_AGNOSTIC, or FOLD off.
+        assert!(!intel_xe2_idiom_gate_for(
+            false, true, true, false, 16, INTEL_WAVE16_AGNOSTIC, opt::ALL
+        ));
+        assert!(!intel_xe2_idiom_gate_for(
+            true, false, true, false, 16, INTEL_WAVE16_AGNOSTIC, opt::ALL
+        ));
+        assert!(!intel_xe2_idiom_gate_for(
+            false, false, false, false, 16, INTEL_WAVE16_AGNOSTIC, opt::ALL
+        ));
+        assert!(!intel_xe2_idiom_gate_for(
+            false, false, true, true, 8, INTEL_WAVE16_AGNOSTIC, opt::ALL
+        ));
+        assert!(!intel_xe2_idiom_gate_for(
+            false, false, true, false, 0, INTEL_WAVE16_AGNOSTIC, opt::ALL
+        ));
+        assert!(!intel_xe2_idiom_gate_for(
+            false, false, true, false, 32, INTEL_WAVE16_AGNOSTIC, opt::ALL
+        ));
+        assert!(!intel_xe2_idiom_gate_for(
+            false, false, true, false, 16, 0, opt::ALL
+        ));
+        assert!(!intel_xe2_idiom_gate_for(
+            false, false, true, false, 16, INTEL_WAVE16_AGNOSTIC, opt::ALL & !opt::FOLD
+        ));
+
+        let edge_vals: [u32; 7] = [
+            0,
+            1,
+            2,
+            0x7FFF_FFFF,
+            0x8000_0000,
+            0xFFFF_FFFE,
+            0xFFFF_FFFF,
+        ];
+
+        // Scalar & vector, unsigned & signed forms:
+        // s0 = a, s1 = b; v1 = a, v2 = b; result -> v0.
+        let s_u32 = vec![sop2(0x35, 6, 1, 0), vop1(0x01, 0, 6)];
+        let s_i32 = vec![sop2(0x36, 6, 1, 0), vop1(0x01, 0, 6)];
+        let mut v_u32 = vec![vop1(0x01, 1, 0), vop1(0x01, 2, 1)];
+        v_u32.extend_from_slice(&vop3(0x16A, 0, 256 + 1, 256 + 2, 0));
+        let mut v_i32 = vec![vop1(0x01, 1, 0), vop1(0x01, 2, 1)];
+        v_i32.extend_from_slice(&vop3(0x16C, 0, 256 + 1, 256 + 2, 0));
+
+        let forms: [(&str, &[u32], bool, u32); 4] = [
+            ("s_mul_hi_u32", &s_u32, false, 42),
+            ("s_mul_hi_i32", &s_i32, true, 41),
+            ("v_mul_hi_u32", &v_u32, false, 42),
+            ("v_mul_hi_i32", &v_i32, true, 41),
+        ];
+
+        for (label, body, signed, want_op) in forms {
+            // Admitted Xe2 (T₁ on, FOLD on).
+            let xe2_dxil = {
+                let _g = HostGuard::set(
+                    false, false, true, false, 16, true, INTEL_WAVE16_AGNOSTIC, Some(opt::ALL),
+                );
+                lower_cs(body)
+            };
+            // Excluded hosts: NVIDIA, AMD Windows (Wave64), Alchemist xe_hpg, Wine, unknown.
+            let nv_dxil = {
+                let _g = HostGuard::set(false, false, false, false, 32, true, 0, Some(opt::ALL));
+                lower_cs(body)
+            };
+            let amd_dxil = {
+                let _g = HostGuard::set(true, true, false, false, 32, false, 0, Some(opt::ALL));
+                lower_cs(body)
+            };
+            let alch_dxil = {
+                let _g = HostGuard::set(false, false, true, true, 8, true, 0, Some(opt::ALL));
+                lower_cs(body)
+            };
+            let wine_dxil = {
+                let _g = HostGuard::set(false, false, false, false, 16, true, 0, Some(opt::ALL));
+                lower_cs(body)
+            };
+            let unk_dxil = {
+                let _g = HostGuard::set(false, false, true, false, 0, true, 0, Some(opt::ALL));
+                lower_cs(body)
+            };
+
+            // Exact 0-byte DXIL identity across every excluded host.
+            assert_eq!(amd_dxil, nv_dxil, "{label}: AMD Windows vs NVIDIA must be 0-byte delta");
+            assert_eq!(alch_dxil, nv_dxil, "{label}: Alchemist xe_hpg vs NVIDIA must be 0-byte delta");
+            assert_eq!(wine_dxil, nv_dxil, "{label}: Wine vs NVIDIA must be 0-byte delta");
+            assert_eq!(unk_dxil, nv_dxil, "{label}: unknown min_wave vs NVIDIA must be 0-byte delta");
+            assert_ne!(xe2_dxil, nv_dxil, "{label}: admitted Xe2 must lower via binaryWithTwoOuts");
+
+            // FOLD=0 fallback must use the original i64 path (no twoi32/binaryWithTwoOuts,
+            // SFI0 INT64 set) and match like-for-like AMD-vetoed FOLD=0 byte-for-byte.
+            let xe2_no_fold = {
+                let _g = HostGuard::set(
+                    false, false, true, false, 16, true, INTEL_WAVE16_AGNOSTIC, Some(0),
+                );
+                lower_cs(body)
+            };
+            let veto_no_fold = {
+                let _g = HostGuard::set(
+                    true, true, true, false, 16, true, INTEL_WAVE16_AGNOSTIC, Some(0),
+                );
+                lower_cs(body)
+            };
+            assert_eq!(
+                xe2_no_fold, veto_no_fold,
+                "{label}: Xe2 with FOLD=0 must match like-for-like denied FOLD=0 byte-for-byte"
+            );
+            assert!(
+                !dxil_names(&xe2_no_fold)
+                    .iter()
+                    .any(|n| n == "dx.op.binaryWithTwoOuts.i32" || n == "dx.types.twoi32"),
+                "{label}: FOLD=0 must not emit twoi32/binaryWithTwoOuts"
+            );
+            assert_ne!(
+                sfi0_flags(&xe2_no_fold) & 0x8000,
+                0,
+                "{label}: FOLD=0 must fall back to i64 and set SFI0 INT64"
+            );
+
+            // Admitted Xe2 structural checks: twoi32, binaryWithTwoOuts opcode 41/42, extract 0 only,
+            // and SFI0 INT64 == 0 (excluded baseline keeps SFI0 INT64 != 0).
+            let xe2_names = dxil_names(&xe2_dxil);
+            assert!(xe2_names.iter().any(|n| n == "dx.types.twoi32"), "{label}: {xe2_names:?}");
+            assert!(
+                xe2_names.iter().any(|n| n == "dx.op.binaryWithTwoOuts.i32"),
+                "{label}: {xe2_names:?}"
+            );
+            let nv_names = dxil_names(&nv_dxil);
+            assert!(!nv_names.iter().any(|n| n == "dx.types.twoi32"), "{label}: {nv_names:?}");
+            assert!(
+                !nv_names.iter().any(|n| n == "dx.op.binaryWithTwoOuts.i32"),
+                "{label}: {nv_names:?}"
+            );
+            let (calls, extracts) =
+                inspect_dxil_calls_and_extracts(&xe2_dxil, "dx.op.binaryWithTwoOuts.i32");
+            let mul_ops: Vec<u32> = calls
+                .iter()
+                .filter(|(n, _)| n == "dx.op.binaryWithTwoOuts.i32")
+                .map(|(_, op)| *op)
+                .collect();
+            assert_eq!(mul_ops, vec![want_op], "{label}: unexpected binaryWithTwoOuts ops");
+            assert_eq!(extracts, vec![0], "{label}: must extract high word at index 0 only");
+            assert_eq!(
+                sfi0_flags(&xe2_dxil) & 0x8000,
+                0,
+                "{label}: pair-only mul_hi must clear SFI0 INT64"
+            );
+            assert_ne!(
+                sfi0_flags(&nv_dxil) & 0x8000,
+                0,
+                "{label}: excluded i64 fallback must set SFI0 INT64"
+            );
+
+            // Exact semantic sweep across all 7×7 edge pairs.
+            for &a in &edge_vals {
+                for &b in &edge_vals {
+                    let want = if signed {
+                        ((i64::from(a as i32) * i64::from(b as i32)) >> 32) as u32
+                    } else {
+                        ((u64::from(a) * u64::from(b)) >> 32) as u32
+                    };
+                    let got_xe2 = eval_dxil_single_block(&xe2_dxil, [a, b, 0, 0], false);
+                    let got_nv = eval_dxil_single_block(&nv_dxil, [a, b, 0, 0], false);
+                    assert_eq!(got_xe2, want, "{label}({a:#x}, {b:#x}) xe2");
+                    assert_eq!(got_nv, want, "{label}({a:#x}, {b:#x}) baseline");
+                }
+            }
+        }
+
+        // Unrelated live INT64 producer (`s_lshl_b64 s[6:7], s[0:1], s2`) MUST keep SFI0 INT64 set
+        // even when `s_mul_hi_u32` uses the native two-output pair in the same shader.
+        let mixed_body = [
+            sop2(0x1F, 6, 2, 0), // s_lshl_b64 s[6:7], s[0:1], s2 (sets INT64)
+            sop2(0x35, 12, 1, 0), // s_mul_hi_u32 s12, s0, s1 (pair)
+            sop2(0x00, 12, 6, 12), // s_add_u32 s12, s12, s6
+            vop1(0x01, 0, 12),
+        ];
+        let mixed_dxil = {
+            let _g = HostGuard::set(
+                false, false, true, false, 16, true, INTEL_WAVE16_AGNOSTIC, Some(opt::ALL),
+            );
+            lower_cs(&mixed_body)
+        };
+        assert_ne!(
+            sfi0_flags(&mixed_dxil) & 0x8000,
+            0,
+            "unrelated live INT64 producer must preserve SFI0 INT64"
+        );
+        assert!(dxil_names(&mixed_dxil).iter().any(|n| n == "dx.op.binaryWithTwoOuts.i32"));
+
+        // Dead `mul_hi` result is eliminated cleanly by DEAD pass without leaving binaryWithTwoOuts.
+        let dead_body = [
+            sop2(0x35, 6, 1, 0), // s_mul_hi_u32 s6, s0, s1 (unused)
+            vop1(0x01, 0, 2),    // v0 = s2
+        ];
+        let dead_dxil = {
+            let _g = HostGuard::set(
+                false, false, true, false, 16, true, INTEL_WAVE16_AGNOSTIC, Some(opt::ALL),
+            );
+            lower_cs(&dead_body)
+        };
+        let (dead_calls, _) =
+            inspect_dxil_calls_and_extracts(&dead_dxil, "dx.op.binaryWithTwoOuts.i32");
+        assert!(
+            dead_calls.iter().all(|(n, _)| n != "dx.op.binaryWithTwoOuts.i32"),
+            "dead mul_hi must be DCE'd: {dead_calls:?}"
+        );
+        assert_eq!(sfi0_flags(&dead_dxil) & 0x8000, 0);
     }
 }
