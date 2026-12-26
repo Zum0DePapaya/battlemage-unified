@@ -13467,6 +13467,7 @@ impl Host {
         fn find(
             seen: &mut Vec<Seen>,
             index: &mut FastMap<usize, usize>,
+            raw_to_seen: &mut FastMap<usize, usize>,
             hosted: &std::sync::Arc<Hosted>,
         ) -> Option<usize> {
             let key = std::sync::Arc::as_ptr(hosted) as usize;
@@ -13474,6 +13475,7 @@ impl Host {
                 return Some(i);
             }
             let texture = hosted.texture(crate::texevents::Maker::Drain)?.clone();
+            let raw = texture.as_raw() as usize;
             let state = if hosted.ready() {
                 hosted.rest()
             } else if hosted.initial_common() {
@@ -13484,6 +13486,7 @@ impl Host {
             let i = seen.len();
             seen.push(Seen { hosted: hosted.clone(), texture, state });
             index.insert(key, i);
+            let _ = record_raw_alias(raw_to_seen, raw, i);
             Some(i)
         }
         fn move_to(seen: &mut [Seen], i: usize, state: D3D12_RESOURCE_STATES, barriers: &mut Vec<D3D12_RESOURCE_BARRIER>) {
@@ -13491,6 +13494,33 @@ impl Host {
                 barriers.push(transition(&seen[i].texture, seen[i].state, state));
                 seen[i].state = state;
             }
+        }
+        unsafe fn flush_gfx<'a>(
+            batch: &mut MipsGfxBatch<
+                D3D12_RESOURCE_BARRIER,
+                (usize, &'a ID3D12Resource, &'a [(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)]),
+            >,
+            seen: &[Seen],
+            list: &ID3D12GraphicsCommandList,
+        ) {
+            batch.flush(
+                |barriers| unsafe { list.ResourceBarrier(barriers) },
+                |(idx, buffer, copies)| {
+                    for &(subresource, footprint) in copies {
+                        let to = D3D12_TEXTURE_COPY_LOCATION {
+                            pResource: unsafe { std::mem::transmute_copy(&seen[idx].texture) },
+                            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
+                        };
+                        let from = D3D12_TEXTURE_COPY_LOCATION {
+                            pResource: unsafe { std::mem::transmute_copy(buffer) },
+                            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+                        };
+                        unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+                    }
+                },
+            );
         }
         let needs_wait = ops.iter().any(|op| match op {
             Op::Upload { into, .. } => into.ready(),
@@ -13507,7 +13537,15 @@ impl Host {
         crate::cardzones::layer(&list, true, "layer: mip handles' copies");
         let early_mode = crate::perf_flags::copy_engine_early();
         let engine = crate::perf_flags::copy_engine_mips() && !early_mode;
-        let copied: std::collections::HashSet<usize> = if engine {
+        let early_late = early_late_copy_allowed(
+            early_mode,
+            on_wine(),
+            is_intel(),
+            is_intel_xe_hpg(),
+            uma_known(),
+            crate::mips::ahead_allowed_under(crate::commit_pressure::current()),
+        );
+        let copied: std::collections::HashSet<usize> = if engine || early_late {
             ops.iter()
                 .filter_map(|op| match op {
                     Op::Copy { from, into, .. } => Some([
@@ -13518,6 +13556,18 @@ impl Host {
                 })
                 .flatten()
                 .collect()
+        } else {
+            Default::default()
+        };
+        let early_late_excluded: std::collections::HashSet<usize> = if early_late {
+            build_early_late_excluded(ops.iter().map(|op| match op {
+                Op::Upload { into, .. } => MipOpKey::Upload(std::sync::Arc::as_ptr(into) as usize),
+                Op::Copy { from, into, .. } => MipOpKey::Copy {
+                    from: std::sync::Arc::as_ptr(from) as usize,
+                    into: std::sync::Arc::as_ptr(into) as usize,
+                },
+                Op::Shows { hosted, .. } => MipOpKey::Shows(std::sync::Arc::as_ptr(hosted) as usize),
+            }))
         } else {
             Default::default()
         };
@@ -13532,6 +13582,7 @@ impl Host {
         let mut late_uploads = 0usize;
         let mut seen: Vec<Seen> = Vec::new();
         let mut seen_index: FastMap<usize, usize> = FastMap::default();
+        let mut raw_to_seen: FastMap<usize, usize> = FastMap::default();
         let mut shows = Vec::new();
         let mut buffers = Vec::new();
         // SAFETY: the list's last submission finished; live textures and
@@ -13539,13 +13590,20 @@ impl Host {
         // subresources inside them.
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
-                let mut barriers = Vec::new();
+                let mut gfx_batch: MipsGfxBatch<
+                    D3D12_RESOURCE_BARRIER,
+                    (usize, &ID3D12Resource, &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)]),
+                > = MipsGfxBatch::new();
                 for op in &ops {
                     match op {
                         Op::Upload { into, buffer, copies, early } => {
                             buffers.push(buffer.clone());
-                            let Some(i) = find(&mut seen, &mut seen_index, into) else { continue };
+                            let Some(i) = find(&mut seen, &mut seen_index, &mut raw_to_seen, into) else {
+                                continue;
+                            };
                             let key = std::sync::Arc::as_ptr(into) as usize;
+                            let raw = seen[i].texture.as_raw() as usize;
+                            let raw_alias = record_raw_alias(&mut raw_to_seen, raw, i);
                             let ahead = early.load(Ordering::Acquire);
                             if ahead != 0 {
                                 early_at = early_at.max(ahead);
@@ -13562,17 +13620,40 @@ impl Host {
                             } else if early_mode {
                                 late_uploads += 1;
                             }
-                            let would = engine
-                                && !seen[i].hosted.ready()
-                                && seen[i].hosted.initial_common()
-                                && seen[i].state == D3D12_RESOURCE_STATE_COMMON
-                                && seen[i].hosted.desc().SampleDesc.Count == 1
-                                && !crate::copyback::is_depth_format(seen[i].hosted.desc().Format.0)
-                                && !copied.contains(&key)
-                                && !engine_textures.contains(&key)
-                                && crate::copyback::copy_queue_flags(seen[i].hosted.flags())
-                                && !crate::poolheap::pooled(&seen[i].texture);
-                            if engine && !would {
+                            let would = if engine {
+                                !seen[i].hosted.ready()
+                                    && seen[i].hosted.initial_common()
+                                    && seen[i].state == D3D12_RESOURCE_STATE_COMMON
+                                    && seen[i].hosted.desc().SampleDesc.Count == 1
+                                    && !crate::copyback::is_depth_format(seen[i].hosted.desc().Format.0)
+                                    && !copied.contains(&key)
+                                    && !engine_textures.contains(&key)
+                                    && crate::copyback::copy_queue_flags(seen[i].hosted.flags())
+                                    && !crate::poolheap::pooled(&seen[i].texture)
+                            } else if early_late {
+                                early_late_upload_eligible(EarlyLateUploadCheck {
+                                    ahead,
+                                    copy_count: copies.len(),
+                                    has_duplicate_subresource: has_duplicate_subresources(
+                                        copies.iter().map(|&(sub, _)| sub),
+                                    ),
+                                    excluded: early_late_excluded.contains(&key) || copied.contains(&key),
+                                    ready: seen[i].hosted.ready(),
+                                    initial_common: seen[i].hosted.initial_common(),
+                                    state_is_common: seen[i].state == D3D12_RESOURCE_STATE_COMMON,
+                                    sample_count: seen[i].hosted.desc().SampleDesc.Count,
+                                    is_depth: crate::copyback::is_depth_format(
+                                        seen[i].hosted.desc().Format.0,
+                                    ),
+                                    flags: seen[i].hosted.flags(),
+                                    pooled: crate::poolheap::pooled(&seen[i].texture),
+                                    raw_alias,
+                                    already_on_engine: engine_textures.contains(&key),
+                                })
+                            } else {
+                                false
+                            };
+                            if (engine || (early_late && ahead == 0)) && !would {
                                 engine_kept += 1;
                             }
                             if would && on_copy.is_none() && !no_copy_list {
@@ -13583,43 +13664,42 @@ impl Host {
                                 }
                             }
                             let to_copy = would && on_copy.is_some();
-                            let rec = if to_copy {
+                            if to_copy {
                                 engine_textures.insert(key);
                                 engine_copies += copies.len();
-                                &on_copy.as_ref().unwrap().1
-                            } else {
-                                move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
-                                if !barriers.is_empty() {
-                                    list.ResourceBarrier(&std::mem::take(&mut barriers));
+                                let rec = &on_copy.as_ref().unwrap().1;
+                                for &(subresource, footprint) in copies {
+                                    let to = D3D12_TEXTURE_COPY_LOCATION {
+                                        pResource: std::mem::transmute_copy(&seen[i].texture),
+                                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
+                                    };
+                                    let from = D3D12_TEXTURE_COPY_LOCATION {
+                                        pResource: std::mem::transmute_copy(buffer),
+                                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+                                    };
+                                    rec.CopyTextureRegion(&to, 0, 0, 0, &from, None);
                                 }
-                                &list
-                            };
-                            for &(subresource, footprint) in copies {
-                                let to = D3D12_TEXTURE_COPY_LOCATION {
-                                    pResource: std::mem::transmute_copy(&seen[i].texture),
-                                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
-                                };
-                                let from = D3D12_TEXTURE_COPY_LOCATION {
-                                    pResource: std::mem::transmute_copy(buffer),
-                                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
-                                };
-                                rec.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                            } else {
+                                if gfx_batch.needs_flush_for(i, raw, raw_alias) {
+                                    flush_gfx(&mut gfx_batch, &seen, &list);
+                                }
+                                move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut gfx_batch.barriers);
+                                gfx_batch.queue_upload(i, raw, (i, buffer, copies.as_slice()));
                             }
                         }
                         Op::Copy { from, into, subresources } => {
+                            flush_gfx(&mut gfx_batch, &seen, &list);
                             let (Some(f), Some(i)) = (
-                                find(&mut seen, &mut seen_index, from),
-                                find(&mut seen, &mut seen_index, into),
+                                find(&mut seen, &mut seen_index, &mut raw_to_seen, from),
+                                find(&mut seen, &mut seen_index, &mut raw_to_seen, into),
                             ) else {
                                 continue;
                             };
-                            move_to(&mut seen, f, D3D12_RESOURCE_STATE_COPY_SOURCE, &mut barriers);
-                            move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
-                            if !barriers.is_empty() {
-                                list.ResourceBarrier(&std::mem::take(&mut barriers));
-                            }
+                            move_to(&mut seen, f, D3D12_RESOURCE_STATE_COPY_SOURCE, &mut gfx_batch.barriers);
+                            move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut gfx_batch.barriers);
+                            gfx_batch.flush_barriers(|barriers| list.ResourceBarrier(barriers));
                             for &(source, destination) in subresources {
                                 let to = D3D12_TEXTURE_COPY_LOCATION {
                                     pResource: std::mem::transmute_copy(&seen[i].texture),
@@ -13635,11 +13715,13 @@ impl Host {
                             }
                         }
                         Op::Shows { handle, hosted } => {
-                            let _ = find(&mut seen, &mut seen_index, hosted);
+                            flush_gfx(&mut gfx_batch, &seen, &list);
+                            let _ = find(&mut seen, &mut seen_index, &mut raw_to_seen, hosted);
                             shows.push((*handle, hosted.clone()));
                         }
                     }
                 }
+                flush_gfx(&mut gfx_batch, &seen, &list);
                 if let Some((copy_lease, copy, copy_list7)) = on_copy.take() {
                     let hop = std::time::Instant::now();
                     copy.Close()?;
@@ -13685,11 +13767,9 @@ impl Host {
                 }
                 for i in 0..seen.len() {
                     let rest = seen[i].hosted.rest();
-                    move_to(&mut seen, i, rest, &mut barriers);
+                    move_to(&mut seen, i, rest, &mut gfx_batch.barriers);
                 }
-                if !barriers.is_empty() {
-                    list.ResourceBarrier(&barriers);
-                }
+                gfx_batch.flush_barriers(|barriers| list.ResourceBarrier(barriers));
                 crate::cardzones::layer_close(&list);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     list.Close()?;
@@ -26699,6 +26779,183 @@ mod removal_report_tests {
     }
 }
 
+/// Whether `mips_send` may route eligible `ahead == 0` late uploads onto `copy_queue`
+/// under `early_mode`: strictly native discrete Battlemage (Xe2-HPG) when ahead work
+/// is permitted under current commit pressure.
+fn early_late_copy_allowed(
+    early_mode: bool,
+    on_wine: bool,
+    is_intel: bool,
+    is_xe_hpg: bool,
+    uma: Option<bool>,
+    ahead_allowed: bool,
+) -> bool {
+    early_mode && !on_wine && is_intel && !is_xe_hpg && matches!(uma, Some(false)) && ahead_allowed
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MipOpKey {
+    Upload(usize),
+    Copy { from: usize, into: usize },
+    Shows(usize),
+}
+
+/// Precomputes the full-batch exclusion set for `early_late` COPY routing:
+/// every `Op::Copy` endpoint (`from` and `into`), every `Op::Shows` target,
+/// and every `Op::Upload` target appearing more than once in `ops`.
+fn build_early_late_excluded(ops: impl IntoIterator<Item = MipOpKey>) -> std::collections::HashSet<usize> {
+    let mut excluded = std::collections::HashSet::new();
+    let mut seen_uploads = std::collections::HashSet::new();
+    for op in ops {
+        match op {
+            MipOpKey::Upload(key) => {
+                if !seen_uploads.insert(key) {
+                    excluded.insert(key);
+                }
+            }
+            MipOpKey::Copy { from, into } => {
+                excluded.insert(from);
+                excluded.insert(into);
+            }
+            MipOpKey::Shows(key) => {
+                excluded.insert(key);
+            }
+        }
+    }
+    excluded
+}
+
+fn has_duplicate_subresources(subresources: impl IntoIterator<Item = u32>) -> bool {
+    let mut seen_small = [0u32; 16];
+    let mut count = 0usize;
+    let mut overflow: Option<std::collections::HashSet<u32>> = None;
+    for sub in subresources {
+        if let Some(set) = &mut overflow {
+            if !set.insert(sub) {
+                return true;
+            }
+        } else if seen_small[..count].contains(&sub) {
+            return true;
+        } else if count < seen_small.len() {
+            seen_small[count] = sub;
+            count += 1;
+        } else {
+            let mut set: std::collections::HashSet<u32> = seen_small.into_iter().collect();
+            if !set.insert(sub) {
+                return true;
+            }
+            overflow = Some(set);
+        }
+    }
+    false
+}
+
+#[derive(Clone, Copy, Debug)]
+struct EarlyLateUploadCheck {
+    ahead: u64,
+    copy_count: usize,
+    has_duplicate_subresource: bool,
+    excluded: bool,
+    ready: bool,
+    initial_common: bool,
+    state_is_common: bool,
+    sample_count: u32,
+    is_depth: bool,
+    flags: u32,
+    pooled: bool,
+    raw_alias: bool,
+    already_on_engine: bool,
+}
+
+/// Per-upload eligibility predicate for `early_late` COPY routing in `mips_send`.
+fn early_late_upload_eligible(c: EarlyLateUploadCheck) -> bool {
+    c.ahead == 0
+        && c.copy_count > 0
+        && !c.has_duplicate_subresource
+        && !c.excluded
+        && !c.ready
+        && c.initial_common
+        && c.state_is_common
+        && c.sample_count == 1
+        && !c.is_depth
+        && (c.flags & 0x3) == 0
+        && !c.pooled
+        && !c.raw_alias
+        && !c.already_on_engine
+}
+
+/// Registers `(raw_ptr -> seen_idx)` and reports whether `raw_ptr` collides with
+/// a different `seen` index (symmetrically marking the slot as collided).
+fn record_raw_alias(
+    raw_to_seen: &mut FastMap<usize, usize>,
+    raw_ptr: usize,
+    seen_idx: usize,
+) -> bool {
+    let slot = raw_to_seen.entry(raw_ptr).or_insert(seen_idx);
+    if *slot != seen_idx {
+        *slot = usize::MAX;
+        true
+    } else {
+        false
+    }
+}
+
+/// Accumulates consecutive `mips_send` `GRAPHICS` `COPY_DEST` transitions and ordered
+/// upload copies, flushing transitions before copies and preserving vector capacity.
+struct MipsGfxBatch<B, U> {
+    barriers: Vec<B>,
+    pending_gfx: Vec<U>,
+    batch_seen: std::collections::HashSet<usize>,
+    batch_raw: std::collections::HashSet<usize>,
+}
+
+impl<B, U> MipsGfxBatch<B, U> {
+    fn new() -> Self {
+        Self {
+            barriers: Vec::new(),
+            pending_gfx: Vec::new(),
+            batch_seen: std::collections::HashSet::new(),
+            batch_raw: std::collections::HashSet::new(),
+        }
+    }
+
+    fn needs_flush_for(&self, seen_idx: usize, raw_ptr: usize, raw_alias: bool) -> bool {
+        !self.pending_gfx.is_empty()
+            && (raw_alias
+                || self.batch_seen.contains(&seen_idx)
+                || self.batch_raw.contains(&raw_ptr))
+    }
+
+    fn queue_upload(&mut self, seen_idx: usize, raw_ptr: usize, upload: U) {
+        self.batch_seen.insert(seen_idx);
+        self.batch_raw.insert(raw_ptr);
+        self.pending_gfx.push(upload);
+    }
+
+    fn flush(
+        &mut self,
+        mut emit_barriers: impl FnMut(&[B]),
+        mut emit_upload: impl FnMut(U),
+    ) {
+        if !self.barriers.is_empty() {
+            emit_barriers(&self.barriers);
+            self.barriers.clear();
+        }
+        for upload in self.pending_gfx.drain(..) {
+            emit_upload(upload);
+        }
+        self.batch_seen.clear();
+        self.batch_raw.clear();
+    }
+
+    fn flush_barriers(&mut self, mut emit_barriers: impl FnMut(&[B])) {
+        if !self.barriers.is_empty() {
+            emit_barriers(&self.barriers);
+            self.barriers.clear();
+        }
+    }
+}
+
 pub(crate) fn transition(
     resource: &ID3D12Resource,
     before: D3D12_RESOURCE_STATES,
@@ -29930,5 +30187,335 @@ mod small_and_heap_send_order_tests {
         assert_eq!(eager, Some((30, crate::queues::WHY_UNTOLD)));
         assert_eq!(deferred, None);
         assert_eq!(found, [1, 2]);
+    }
+}
+
+#[cfg(test)]
+mod mips_send_batch_and_copy_tests {
+    use super::*;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum State {
+        Common,
+        CopyDest,
+        CopySource,
+        ShaderRead,
+        LoadedRest,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum Event {
+        Barriers(Vec<(usize, State, State)>),
+        Upload { seen: usize, tag: &'static str },
+        Copy { from: usize, into: usize },
+        Shows(usize),
+    }
+
+    struct SimTex {
+        raw: usize,
+        state: State,
+        rest: State,
+    }
+
+    fn sim_move_to(
+        seen: &mut [SimTex],
+        i: usize,
+        target: State,
+        barriers: &mut Vec<(usize, State, State)>,
+    ) {
+        if seen[i].state != target {
+            barriers.push((i, seen[i].state, target));
+            seen[i].state = target;
+        }
+    }
+
+    fn sim_flush(
+        batch: &mut MipsGfxBatch<(usize, State, State), (usize, &'static str)>,
+        log: &mut Vec<Event>,
+    ) {
+        let log = std::cell::RefCell::new(log);
+        batch.flush(
+            |barriers| log.borrow_mut().push(Event::Barriers(barriers.to_vec())),
+            |(seen, tag)| log.borrow_mut().push(Event::Upload { seen, tag }),
+        );
+    }
+
+    #[test]
+    fn gfx_batch_combines_distinct_uploads_into_single_barrier_and_preserves_order() {
+        let mut seen = vec![
+            SimTex { raw: 0x1000, state: State::Common, rest: State::ShaderRead },
+            SimTex { raw: 0x2000, state: State::Common, rest: State::LoadedRest },
+        ];
+        let mut raw_to_seen: FastMap<usize, usize> = FastMap::default();
+        let mut batch = MipsGfxBatch::new();
+        let mut log = Vec::new();
+
+        for (i, tag) in [(0, "A"), (1, "B")] {
+            let raw = seen[i].raw;
+            let alias = record_raw_alias(&mut raw_to_seen, raw, i);
+            assert!(!alias);
+            if batch.needs_flush_for(i, raw, alias) {
+                sim_flush(&mut batch, &mut log);
+            }
+            sim_move_to(&mut seen, i, State::CopyDest, &mut batch.barriers);
+            batch.queue_upload(i, raw, (i, tag));
+        }
+        sim_flush(&mut batch, &mut log);
+        assert!(batch.barriers.capacity() >= 2, "flush must preserve barrier capacity");
+
+        for i in 0..seen.len() {
+            let rest = seen[i].rest;
+            sim_move_to(&mut seen, i, rest, &mut batch.barriers);
+        }
+        batch.flush_barriers(|b| log.push(Event::Barriers(b.to_vec())));
+
+        assert_eq!(
+            log,
+            vec![
+                Event::Barriers(vec![
+                    (0, State::Common, State::CopyDest),
+                    (1, State::Common, State::CopyDest),
+                ]),
+                Event::Upload { seen: 0, tag: "A" },
+                Event::Upload { seen: 1, tag: "B" },
+                Event::Barriers(vec![
+                    (0, State::CopyDest, State::ShaderRead),
+                    (1, State::CopyDest, State::LoadedRest),
+                ]),
+            ]
+        );
+    }
+
+    #[test]
+    fn gfx_batch_flushes_upload_before_copy_and_handles_copy_then_upload() {
+        let mut seen = vec![
+            SimTex { raw: 0x1000, state: State::Common, rest: State::ShaderRead },
+            SimTex { raw: 0x2000, state: State::Common, rest: State::ShaderRead },
+        ];
+        let mut raw_to_seen: FastMap<usize, usize> = FastMap::default();
+        let mut batch = MipsGfxBatch::new();
+        let mut log = Vec::new();
+
+        // Upload A
+        let alias = record_raw_alias(&mut raw_to_seen, seen[0].raw, 0);
+        if batch.needs_flush_for(0, seen[0].raw, alias) {
+            sim_flush(&mut batch, &mut log);
+        }
+        sim_move_to(&mut seen, 0, State::CopyDest, &mut batch.barriers);
+        batch.queue_upload(0, seen[0].raw, (0, "A1"));
+
+        // Copy A -> B MUST flush Upload A in COPY_DEST before A transitions COPY_DEST -> COPY_SOURCE
+        sim_flush(&mut batch, &mut log);
+        let _ = record_raw_alias(&mut raw_to_seen, seen[1].raw, 1);
+        sim_move_to(&mut seen, 0, State::CopySource, &mut batch.barriers);
+        sim_move_to(&mut seen, 1, State::CopyDest, &mut batch.barriers);
+        batch.flush_barriers(|b| log.push(Event::Barriers(b.to_vec())));
+        log.push(Event::Copy { from: 0, into: 1 });
+
+        // Upload A after Copy A -> B transitions COPY_SOURCE -> COPY_DEST
+        let alias = record_raw_alias(&mut raw_to_seen, seen[0].raw, 0);
+        if batch.needs_flush_for(0, seen[0].raw, alias) {
+            sim_flush(&mut batch, &mut log);
+        }
+        sim_move_to(&mut seen, 0, State::CopyDest, &mut batch.barriers);
+        batch.queue_upload(0, seen[0].raw, (0, "A2"));
+
+        // Upload B after Copy A -> B needs no barrier (already COPY_DEST) and batches with A2
+        let alias = record_raw_alias(&mut raw_to_seen, seen[1].raw, 1);
+        if batch.needs_flush_for(1, seen[1].raw, alias) {
+            sim_flush(&mut batch, &mut log);
+        }
+        sim_move_to(&mut seen, 1, State::CopyDest, &mut batch.barriers);
+        batch.queue_upload(1, seen[1].raw, (1, "B1"));
+
+        sim_flush(&mut batch, &mut log);
+
+        assert_eq!(
+            log,
+            vec![
+                Event::Barriers(vec![(0, State::Common, State::CopyDest)]),
+                Event::Upload { seen: 0, tag: "A1" },
+                Event::Barriers(vec![
+                    (0, State::CopyDest, State::CopySource),
+                    (1, State::Common, State::CopyDest),
+                ]),
+                Event::Copy { from: 0, into: 1 },
+                Event::Barriers(vec![(0, State::CopySource, State::CopyDest)]),
+                Event::Upload { seen: 0, tag: "A2" },
+                Event::Upload { seen: 1, tag: "B1" },
+            ]
+        );
+    }
+
+    #[test]
+    fn gfx_batch_flushes_on_repeated_destination_raw_alias_and_shows() {
+        let mut seen = vec![
+            SimTex { raw: 0x1000, state: State::Common, rest: State::ShaderRead },
+            SimTex { raw: 0x1000, state: State::Common, rest: State::ShaderRead }, // distinct key, same raw ptr
+        ];
+        let mut raw_to_seen: FastMap<usize, usize> = FastMap::default();
+        let mut batch = MipsGfxBatch::new();
+        let mut log = Vec::new();
+
+        // Upload A (#1)
+        let alias = record_raw_alias(&mut raw_to_seen, seen[0].raw, 0);
+        assert!(!alias);
+        sim_move_to(&mut seen, 0, State::CopyDest, &mut batch.barriers);
+        batch.queue_upload(0, seen[0].raw, (0, "A1"));
+
+        // Upload A (#2): repeated destination flushes A1 first, then queues A2 with zero barriers
+        let alias = record_raw_alias(&mut raw_to_seen, seen[0].raw, 0);
+        assert!(!alias);
+        assert!(batch.needs_flush_for(0, seen[0].raw, alias));
+        sim_flush(&mut batch, &mut log);
+        sim_move_to(&mut seen, 0, State::CopyDest, &mut batch.barriers);
+        batch.queue_upload(0, seen[0].raw, (0, "A2"));
+
+        // Upload B (distinct seen=1, SAME raw=0x1000): alias collision forces flush of A2 first
+        let alias = record_raw_alias(&mut raw_to_seen, seen[1].raw, 1);
+        assert!(alias);
+        assert!(batch.needs_flush_for(1, seen[1].raw, alias));
+        sim_flush(&mut batch, &mut log);
+        sim_move_to(&mut seen, 1, State::CopyDest, &mut batch.barriers);
+        batch.queue_upload(1, seen[1].raw, (1, "B_alias"));
+
+        // Shows flushes pending B_alias before Shows
+        sim_flush(&mut batch, &mut log);
+        log.push(Event::Shows(1));
+
+        assert_eq!(
+            log,
+            vec![
+                Event::Barriers(vec![(0, State::Common, State::CopyDest)]),
+                Event::Upload { seen: 0, tag: "A1" },
+                Event::Upload { seen: 0, tag: "A2" },
+                Event::Barriers(vec![(1, State::Common, State::CopyDest)]),
+                Event::Upload { seen: 1, tag: "B_alias" },
+                Event::Shows(1),
+            ]
+        );
+    }
+
+    #[test]
+    fn gfx_batch_zero_barrier_run_still_emits_all_pending_copies_in_order() {
+        let mut seen = vec![
+            SimTex { raw: 0x3000, state: State::CopyDest, rest: State::ShaderRead },
+            SimTex { raw: 0x4000, state: State::CopyDest, rest: State::ShaderRead },
+        ];
+        let mut batch = MipsGfxBatch::new();
+        let mut log = Vec::new();
+
+        for (i, tag) in [(0, "C"), (1, "D")] {
+            sim_move_to(&mut seen, i, State::CopyDest, &mut batch.barriers);
+            batch.queue_upload(i, seen[i].raw, (i, tag));
+        }
+        assert!(batch.barriers.is_empty());
+        sim_flush(&mut batch, &mut log);
+
+        assert_eq!(
+            log,
+            vec![
+                Event::Upload { seen: 0, tag: "C" },
+                Event::Upload { seen: 1, tag: "D" },
+            ]
+        );
+    }
+
+    #[test]
+    fn early_late_copy_allowed_gates_strictly_to_native_discrete_battlemage() {
+        // Native discrete Battlemage (Xe2-HPG) in early_mode with ahead allowed -> true.
+        assert!(early_late_copy_allowed(true, false, true, false, Some(false), true));
+
+        // Rejects NVIDIA / AMD (!is_intel).
+        assert!(!early_late_copy_allowed(true, false, false, false, Some(false), true));
+        // Rejects Alchemist (is_xe_hpg).
+        assert!(!early_late_copy_allowed(true, false, true, true, Some(false), true));
+        // Rejects Intel UMA (Some(true)).
+        assert!(!early_late_copy_allowed(true, false, true, false, Some(true), true));
+        // Rejects unknown UMA (None).
+        assert!(!early_late_copy_allowed(true, false, true, false, None, true));
+        // Rejects Wine/Proton (on_wine).
+        assert!(!early_late_copy_allowed(true, true, true, false, Some(false), true));
+        // Rejects non-early modes (!early_mode).
+        assert!(!early_late_copy_allowed(false, false, true, false, Some(false), true));
+        // Rejects critical commit pressure / shutdown (!ahead_allowed).
+        assert!(!early_late_copy_allowed(true, false, true, false, Some(false), false));
+    }
+
+    #[test]
+    fn early_late_upload_eligibility_and_exclusion_matrix() {
+        let base = EarlyLateUploadCheck {
+            ahead: 0,
+            copy_count: 2,
+            has_duplicate_subresource: false,
+            excluded: false,
+            ready: false,
+            initial_common: true,
+            state_is_common: true,
+            sample_count: 1,
+            is_depth: false,
+            flags: 0,
+            pooled: false,
+            raw_alias: false,
+            already_on_engine: false,
+        };
+        assert!(early_late_upload_eligible(base));
+
+        // Divergent ahead != 0 replay MUST stay on GRAPHICS.
+        assert!(!early_late_upload_eligible(EarlyLateUploadCheck { ahead: 7, ..base }));
+        // Empty copies.
+        assert!(!early_late_upload_eligible(EarlyLateUploadCheck { copy_count: 0, ..base }));
+        // Duplicate destination subresources (small inline array and overflow >16).
+        assert!(!has_duplicate_subresources([0, 1, 2, 3]));
+        assert!(has_duplicate_subresources([0, 2, 1, 2]));
+        assert!(!has_duplicate_subresources(0..20));
+        assert!(has_duplicate_subresources((0..20).chain(std::iter::once(19))));
+        assert!(!early_late_upload_eligible(EarlyLateUploadCheck {
+            has_duplicate_subresource: true,
+            ..base
+        }));
+        // Precomputed exclusions: Op::Copy endpoints, Op::Shows target, repeated uploads (even mixed ahead).
+        let excluded = build_early_late_excluded([
+            MipOpKey::Upload(10),
+            MipOpKey::Upload(11),
+            MipOpKey::Upload(11), // repeated upload target
+            MipOpKey::Copy { from: 20, into: 21 },
+            MipOpKey::Shows(30),
+        ]);
+        assert!(!excluded.contains(&10));
+        assert!(excluded.contains(&11));
+        assert!(excluded.contains(&20));
+        assert!(excluded.contains(&21));
+        assert!(excluded.contains(&30));
+        assert!(!early_late_upload_eligible(EarlyLateUploadCheck { excluded: true, ..base }));
+
+        // Texture state, format, MSAA, flags, pool, alias, engine dedup.
+        assert!(!early_late_upload_eligible(EarlyLateUploadCheck { ready: true, ..base }));
+        assert!(!early_late_upload_eligible(EarlyLateUploadCheck { initial_common: false, ..base }));
+        assert!(!early_late_upload_eligible(EarlyLateUploadCheck { state_is_common: false, ..base }));
+        assert!(!early_late_upload_eligible(EarlyLateUploadCheck { sample_count: 4, ..base }));
+        assert!(crate::copyback::is_depth_format(
+            windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_D32_FLOAT.0
+        ));
+        assert!(!early_late_upload_eligible(EarlyLateUploadCheck { is_depth: true, ..base }));
+        // RT flag 0x1 rejected even with SIMULTANEOUS_ACCESS 0x20 (stricter than copy_queue_flags).
+        assert!(!early_late_upload_eligible(EarlyLateUploadCheck { flags: 0x1, ..base }));
+        assert!(!early_late_upload_eligible(EarlyLateUploadCheck { flags: 0x21, ..base }));
+        // DS flag 0x2 rejected.
+        assert!(!early_late_upload_eligible(EarlyLateUploadCheck { flags: 0x2, ..base }));
+        // Pooled texture rejected.
+        assert!(!early_late_upload_eligible(EarlyLateUploadCheck { pooled: true, ..base }));
+        // Raw resource collision across distinct seen indices rejected symmetrically.
+        let mut raw_to_seen: FastMap<usize, usize> = FastMap::default();
+        assert!(!record_raw_alias(&mut raw_to_seen, 0x9000, 0));
+        assert!(!record_raw_alias(&mut raw_to_seen, 0x9000, 0));
+        assert!(record_raw_alias(&mut raw_to_seen, 0x9000, 1));
+        assert!(record_raw_alias(&mut raw_to_seen, 0x9000, 0));
+        assert!(!early_late_upload_eligible(EarlyLateUploadCheck { raw_alias: true, ..base }));
+        // Already scheduled on engine rejected.
+        assert!(!early_late_upload_eligible(EarlyLateUploadCheck {
+            already_on_engine: true,
+            ..base
+        }));
     }
 }
