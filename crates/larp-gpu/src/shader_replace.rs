@@ -2964,4 +2964,58 @@ mod shadow_ray_tile_sync_tests {
             assert!(src.contains("[numthreads(64, 1, 1)]"), "{file} missing [numthreads(64, 1, 1)]");
         }
     }
+
+    #[test]
+    fn range_scale_endpoints() {
+        let range_scale_255 = |d: f32| -> f32 {
+            let bits = d.to_bits();
+            if bits == 0x437f_0000 {
+                return 1.0f32;
+            }
+            if bits == 0xc37f_0000 {
+                return -1.0f32;
+            }
+            f32::from_bits(0x437e_ffff) * (1.0f32 / d)
+        };
+        let raw_scale = |d: f32| -> f32 { f32::from_bits(0x437e_ffff) * (1.0f32 / d) };
+
+        // Full signed integer range -255..=255.
+        for di in -255i32..=255i32 {
+            let d = di as f32;
+            let got = range_scale_255(d);
+            match di {
+                255 => assert_eq!(got.to_bits(), 0x3f80_0000),
+                -255 => assert_eq!(got.to_bits(), 0xbf80_0000),
+                0 => assert_eq!(got.to_bits(), 0x7f80_0000),
+                _ => assert_eq!(got.to_bits(), raw_scale(d).to_bits(), "d={di}"),
+            }
+        }
+        // Synthetic -0.0 must preserve IEEE -Inf (no epsilon or clamp).
+        assert_eq!(range_scale_255(-0.0f32).to_bits(), 0xff80_0000);
+
+        // Exhaustive 256 x 256 byte pairs.
+        for a in 0u32..=255 {
+            for b in 0u32..=255 {
+                let d = (a as f32) - (b as f32);
+                let got = range_scale_255(d);
+                if a == 255 && b == 0 {
+                    assert_eq!(got.to_bits(), 0x3f80_0000);
+                } else if a == 0 && b == 255 {
+                    assert_eq!(got.to_bits(), 0xbf80_0000);
+                } else if a == b {
+                    assert_eq!(got.to_bits(), 0x7f80_0000);
+                } else {
+                    assert_eq!(got.to_bits(), raw_scale(d).to_bits(), "({a}, {b})");
+                }
+            }
+        }
+
+        // Source contract on shaders/replace/19acd330dacc8f32.pixel.hlsl.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../shaders/replace/19acd330dacc8f32.pixel.hlsl");
+        let src = std::fs::read_to_string(&path).expect("19acd330dacc8f32.pixel.hlsl");
+        assert_eq!(src.matches("range_scale_255(").count(), 17);
+        assert_eq!(src.matches("0x437effffu").count(), 1);
+        assert_eq!(src.matches("0x3b808081u").count(), 101);
+    }
 }

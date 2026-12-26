@@ -83,6 +83,14 @@ float lmul(float a, float b)
     return ((a == 0.0f) || (b == 0.0f)) ? 0.0f : (a * b);
 }
 
+float range_scale_255(float d)
+{
+    uint bits = asuint(d);
+    if (bits == 0x437f0000u) return 1.0f;
+    if (bits == 0xc37f0000u) return -1.0f;
+    return asfloat(0x437effffu) * (1.0f / d);
+}
+
 float rdn_frac(float x)
 {
     float r = frac(x);
@@ -729,24 +737,24 @@ PSOutput main(PSInput inp)
             float v1816 = (float)((v1685_v.z >> 8u) & 255u);
             float v1826 = (float)((v1685_v.z >> 16u) & 255u);
             float v1852 = (float)(v1685_v.z >> 24u);
-            float v1872 = saturate((asfloat(0x437effffu) * (1.0f / v1832)) * mad(asfloat(0xbb808081u), v1805, v1846));
-            float v1875 = saturate((asfloat(0x437effffu) * (1.0f / v1761)) * mad(asfloat(0xbb808081u), v1802, v1840));
-            float v1884 = saturate(mad(asfloat(0xbb808081u), v1820, v1854) * (asfloat(0x437effffu) * (1.0f / v1790)));
+            float v1872 = saturate((range_scale_255(v1832)) * mad(asfloat(0xbb808081u), v1805, v1846));
+            float v1875 = saturate((range_scale_255(v1761)) * mad(asfloat(0xbb808081u), v1802, v1840));
+            float v1884 = saturate(mad(asfloat(0xbb808081u), v1820, v1854) * (range_scale_255(v1790)));
             float v1887 = saturate((v1840 + v1846) + v1854);
             float v1879 = f16tof32(v1661_r);
-            float v1894 = saturate(mad(v1879, v423, -(asfloat(0x3b808081u) * v1835)) * (asfloat(0x437effffu) * (1.0f / v1799)));
+            float v1894 = saturate(mad(v1879, v423, -(asfloat(0x3b808081u) * v1835)) * (range_scale_255(v1799)));
             float v1909 = saturate(v1894 + saturate((v1875 + v1872) + v1884));
             float v1878 = mad(asfloat(0xbb808081u), v1867, v1846);
-            float v1900 = (v1878 == 0.0f) ? 0.0f : ((asfloat(0x437effffu) * (1.0f / v1797)) * v1878);
+            float v1900 = (v1878 == 0.0f) ? 0.0f : ((range_scale_255(v1797)) * v1878);
             float v1877 = mad(asfloat(0xbb808081u), v1838, v1840);
-            float v1904 = (v1877 == 0.0f) ? 0.0f : ((asfloat(0x437effffu) * (1.0f / v1793)) * v1877);
+            float v1904 = (v1877 == 0.0f) ? 0.0f : ((range_scale_255(v1793)) * v1877);
             float v1890 = mad(asfloat(0xbb808081u), v1858, v1854);
-            float v1914 = (v1890 == 0.0f) ? 0.0f : (v1890 * (asfloat(0x437effffu) * (1.0f / v1822)));
-            float v1916 = saturate(v1904 * (asfloat(0x437effffu) * (1.0f / v1816)));
-            float v1918 = saturate(v1900 * (asfloat(0x437effffu) * (1.0f / v1813)));
-            float v1935 = saturate(v1914 * (asfloat(0x437effffu) * (1.0f / v1826)));
-            float v1931 = lmul(mad(v1879, v423, -(asfloat(0x3b808081u) * v1870)), asfloat(0x437effffu) * (1.0f / v1848));
-            float v1943 = saturate(v1931 * (asfloat(0x437effffu) * (1.0f / v1852)));
+            float v1914 = (v1890 == 0.0f) ? 0.0f : (v1890 * (range_scale_255(v1822)));
+            float v1916 = saturate(v1904 * (range_scale_255(v1816)));
+            float v1918 = saturate(v1900 * (range_scale_255(v1813)));
+            float v1935 = saturate(v1914 * (range_scale_255(v1826)));
+            float v1931 = lmul(mad(v1879, v423, -(asfloat(0x3b808081u) * v1870)), range_scale_255(v1848));
+            float v1943 = saturate(v1931 * (range_scale_255(v1852)));
             float v1954 = max(saturate((v1916 + v1918) + v1935), v1943);
             float v1940 = v1712 * max(asfloat(v1466), v1909);
             float v1959 = saturate(v1940);
@@ -766,7 +774,7 @@ PSOutput main(PSInput inp)
                     float v2027 = 1.0f / (asfloat(0x38d1b717u) + v2008);
                     float v2049 = (float)((v2024_r >> 16u) & 255u);
                     float v2057 = (float)(v2024_r >> 24u);
-                    float v2083 = asfloat(0x437effffu) * (1.0f / (v2057 - v2049));
+                    float v2083 = range_scale_255(v2057 - v2049);
                     float v2065 = saturate(exp2(log2(saturate(v1751 * mad(v1715, v2010_s.y, v1719))) * v1811));
                     float v2069 = saturate(exp2(log2(saturate(v1740 * mad(v1738, v2010_s.x, v1733))) * v1810));
                     float v2071 = saturate(exp2(log2(saturate(v1779 * mad(v1747, v2010_s.z, v1731))) * v1828));
@@ -789,7 +797,7 @@ PSOutput main(PSInput inp)
                     uint v2139_r = v1525.Load(raw_off(v1520, v1965));
                     float v2144 = (float)((v2139_r >> 16u) & 255u);
                     float v2146 = (float)(v2139_r >> 24u);
-                    float v2152 = saturate(mad(asfloat(0xbb808081u), v2144, v1887) * (asfloat(0x437effffu) * (1.0f / (v2146 - v2144))));
+                    float v2152 = saturate(mad(asfloat(0xbb808081u), v2144, v1887) * (range_scale_255(v2146 - v2144)));
                     v2180 = asuint(mad(v2152, -f16tof32(v2139_r), 0.0f));
                 }
             }
@@ -837,7 +845,7 @@ PSOutput main(PSInput inp)
             float v2374 = max(asfloat(v1465), saturate((v2357 + v2354) + v2359));
             float v2378 = (float)(v2243_r & 255u);
             float v2366 = (float)((v2243_r >> 8u) & 255u);
-            float v2382 = saturate(mad(asfloat(0xbb808081u), v2378, v2374) * (asfloat(0x437effffu) * (1.0f / v2366)));
+            float v2382 = saturate(mad(asfloat(0xbb808081u), v2378, v2374) * (range_scale_255(v2366)));
             v2406 = asuint(v2374);
             v2413 = asuint(v2252 * (v2382 * v2194));
         }
@@ -1117,7 +1125,7 @@ PSOutput main(PSInput inp)
         float v3892 = (float)((v3854_v.y >> 8u) & 255u);
         float v3895 = (float)((v3854_v.y >> 16u) & 255u);
         float v3882 = (float)(v3854_v.y >> 24u);
-        float v3889 = saturate(mad(asfloat(0xbb808081u), v3871, asfloat(v2406)) * (asfloat(0x437effffu) * (1.0f / v3869)));
+        float v3889 = saturate(mad(asfloat(0xbb808081u), v3871, asfloat(v2406)) * (range_scale_255(v3869)));
         float4 v3896_s = v3677.SampleLevel(v470, float3(v3889, 0.00390625f * (0.5f + v3877), v3880), 0.0f);
         v3918 = mad(v3836, mad(v3892 - v3885, v428, v3885), v3805);
         v3917 = mad(v3836, mad(v3882 - v3895, v429, v3895), v3804);
