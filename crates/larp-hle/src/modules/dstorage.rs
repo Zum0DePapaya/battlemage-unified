@@ -28,7 +28,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
 use larp_formats::bcpack::{self, Tables};
@@ -715,6 +715,13 @@ fn depth_now() -> (usize, usize) {
 
 /// Queue depth threshold that triggers worker priority boost during area loads.
 const BURST_BOOST_PENDING: usize = 4;
+/// Maximum number of DirectStorage workers simultaneously boosted to
+/// `THREAD_PRIORITY_NORMAL` so bursts do not oversubscribe CPU cores alongside
+/// title and subrender recording threads.
+const MAX_BOOSTED_WORKERS: usize = 2;
+/// Number of singleton scheduler workers currently boosted to
+/// `THREAD_PRIORITY_NORMAL` (capped at `MAX_BOOSTED_WORKERS`).
+static BOOSTED_WORKERS: AtomicUsize = AtomicUsize::new(0);
 
 /// Decides whether a worker should stay boosted (`THREAD_PRIORITY_NORMAL`) or
 /// run at steady-state (`THREAD_PRIORITY_BELOW_NORMAL`) with hysteresis:
@@ -731,17 +738,37 @@ fn next_worker_boost(boosted: bool, pending: usize) -> bool {
     }
 }
 
+/// Acquires, retains, or releases a worker's boost token against `counter`,
+/// capping concurrently boosted workers at `max_boosted`.
+fn acquire_or_keep_boost(
+    counter: &AtomicUsize,
+    currently_boosted: bool,
+    want_boost: bool,
+    max_boosted: usize,
+) -> bool {
+    if !want_boost {
+        if currently_boosted {
+            counter.fetch_sub(1, Ordering::AcqRel);
+        }
+        return false;
+    }
+    if currently_boosted {
+        return true;
+    }
+    counter
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            (n < max_boosted).then_some(n + 1)
+        })
+        .is_ok()
+}
+
 /// Applies worker thread priority changes. Must be called without holding
 /// `scheduler.lock()`.
-fn set_worker_boost(boosted: &mut bool, want: bool) {
-    if *boosted == want {
-        return;
-    }
-    *boosted = want;
+fn apply_worker_thread_priority(boosted: bool) {
     #[cfg(windows)]
     // SAFETY: pseudo-handle is valid for the current thread.
     unsafe {
-        let prio = if want {
+        let prio = if boosted {
             windows_sys::Win32::System::Threading::THREAD_PRIORITY_NORMAL
         } else {
             windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL
@@ -750,6 +777,52 @@ fn set_worker_boost(boosted: &mut bool, want: bool) {
             windows_sys::Win32::System::Threading::GetCurrentThread(),
             prio,
         );
+    }
+    #[cfg(not(windows))]
+    let _ = boosted;
+}
+
+/// RAII guard for one worker's boost token, ensuring a held token is always
+/// returned to `counter` on drop (including panics and thread exit).
+struct WorkerBoostGuard<'a> {
+    counter: &'a AtomicUsize,
+    boosted: bool,
+}
+
+impl<'a> WorkerBoostGuard<'a> {
+    fn new(counter: &'a AtomicUsize) -> Self {
+        Self {
+            counter,
+            boosted: false,
+        }
+    }
+
+    fn is_boosted(&self) -> bool {
+        self.boosted
+    }
+
+    fn update_token(&mut self, want: bool, max_boosted: usize) -> bool {
+        self.boosted = acquire_or_keep_boost(self.counter, self.boosted, want, max_boosted);
+        self.boosted
+    }
+
+    /// Updates this worker's boost token and OS thread priority. Must be
+    /// called without holding `scheduler.lock()`.
+    fn apply(&mut self, want: bool, max_boosted: usize) {
+        let prev = self.boosted;
+        let next = self.update_token(want, max_boosted);
+        if prev != next {
+            apply_worker_thread_priority(next);
+        }
+    }
+}
+
+impl Drop for WorkerBoostGuard<'_> {
+    fn drop(&mut self) {
+        if self.boosted {
+            self.counter.fetch_sub(1, Ordering::AcqRel);
+            self.boosted = false;
+        }
     }
 }
 
@@ -765,15 +838,16 @@ fn work(scheduler: &'static Scheduler) {
             windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
         );
     }
-    let mut boosted = false;
+    let mut boost = WorkerBoostGuard::new(&BOOSTED_WORKERS);
     let mut lanes = scheduler.lock();
     loop {
         let Some(mut job) = lanes.start() else {
-            if boosted {
-                // Drop the scheduler lock before invoking Win32 priority
-                // syscalls, then re-lock and re-check so no wakeup is missed.
+            if boost.is_boosted() {
+                // Drop the scheduler lock before releasing the boost token and
+                // invoking Win32 priority syscalls, then re-lock and re-check
+                // so no wakeup is missed.
                 drop(lanes);
-                set_worker_boost(&mut boosted, false);
+                boost.apply(false, MAX_BOOSTED_WORKERS);
                 lanes = scheduler.lock();
                 continue;
             }
@@ -782,8 +856,8 @@ fn work(scheduler: &'static Scheduler) {
         };
         let pending: usize = lanes.lanes.values().map(|l| l.reads.len()).sum();
         drop(lanes);
-        let want_boost = next_worker_boost(boosted, pending);
-        set_worker_boost(&mut boosted, want_boost);
+        let want_boost = next_worker_boost(boost.is_boosted(), pending);
+        boost.apply(want_boost, MAX_BOOSTED_WORKERS);
         stats::started(job.queued);
         let result = execute(&job.request, job.into.as_ref());
         // Release source staging budget before synchronous mip landing so another
@@ -2055,6 +2129,57 @@ mod queue_tests {
         assert!(next_worker_boost(true, 1));
         // Queue drained: drops boost.
         assert!(!next_worker_boost(true, 0));
+    }
+
+    #[test]
+    fn boost_budget_caps_workers_preserves_hysteresis_and_releases_on_drop() {
+        let counter = AtomicUsize::new(0);
+        let mut w0 = WorkerBoostGuard::new(&counter);
+        let mut w1 = WorkerBoostGuard::new(&counter);
+        let mut w2 = WorkerBoostGuard::new(&counter);
+        let mut w3 = WorkerBoostGuard::new(&counter);
+
+        // Four workers see a burst (>= BURST_BOOST_PENDING): only MAX_BOOSTED_WORKERS (2) acquire boost.
+        let want0 = next_worker_boost(w0.is_boosted(), BURST_BOOST_PENDING);
+        let want1 = next_worker_boost(w1.is_boosted(), BURST_BOOST_PENDING);
+        let want2 = next_worker_boost(w2.is_boosted(), BURST_BOOST_PENDING);
+        let want3 = next_worker_boost(w3.is_boosted(), BURST_BOOST_PENDING);
+        assert!(w0.update_token(want0, MAX_BOOSTED_WORKERS));
+        assert!(w1.update_token(want1, MAX_BOOSTED_WORKERS));
+        assert!(!w2.update_token(want2, MAX_BOOSTED_WORKERS));
+        assert!(!w3.update_token(want3, MAX_BOOSTED_WORKERS));
+        assert_eq!(counter.load(Ordering::Acquire), MAX_BOOSTED_WORKERS);
+
+        // Hysteresis keeps a boosted worker boosted while pending > 0 without changing the counter.
+        let keep0 = next_worker_boost(w0.is_boosted(), 1);
+        assert!(keep0);
+        assert!(w0.update_token(keep0, MAX_BOOSTED_WORKERS));
+        assert_eq!(counter.load(Ordering::Acquire), MAX_BOOSTED_WORKERS);
+
+        // Draining to pending == 0 releases w0's token, letting w2 acquire boost on the next burst.
+        let drop0 = next_worker_boost(w0.is_boosted(), 0);
+        assert!(!drop0);
+        assert!(!w0.update_token(drop0, MAX_BOOSTED_WORKERS));
+        assert_eq!(counter.load(Ordering::Acquire), MAX_BOOSTED_WORKERS - 1);
+        assert!(w2.update_token(
+            next_worker_boost(w2.is_boosted(), BURST_BOOST_PENDING),
+            MAX_BOOSTED_WORKERS
+        ));
+        assert_eq!(counter.load(Ordering::Acquire), MAX_BOOSTED_WORKERS);
+
+        // Dropping a boosted guard (e.g. panic or thread exit) always returns its token.
+        drop(w1);
+        assert_eq!(counter.load(Ordering::Acquire), MAX_BOOSTED_WORKERS - 1);
+        assert!(w3.update_token(
+            next_worker_boost(w3.is_boosted(), BURST_BOOST_PENDING),
+            MAX_BOOSTED_WORKERS
+        ));
+        assert_eq!(counter.load(Ordering::Acquire), MAX_BOOSTED_WORKERS);
+
+        drop(w2);
+        drop(w3);
+        drop(w0);
+        assert_eq!(counter.load(Ordering::Acquire), 0);
     }
 
     fn test_lanes(staging: u64) -> Lanes {

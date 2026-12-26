@@ -18662,23 +18662,31 @@ impl HostList {
     /// Carries all barrier layout entries recorded earlier in this title
     /// command list (`self.prior_entries`, then `self.entries`) into
     /// `next.prior_entries` when a title list is cut onto a fresh host list.
-    /// Locks each mutex sequentially (never holding two list locks at once) and
-    /// leaves `next.entries` strictly for `next`'s own barriers.
+    /// Moves `self.prior_entries` in `O(1)` (closed parts only query
+    /// `self.entries`, never `self.prior_entries`) and clones only
+    /// `self.entries`, avoiding `O(k^2)` `Arc<HostTexture>` cloning across
+    /// multi-cut chains. Locks each mutex sequentially (never holding two list
+    /// locks at once) and leaves `self.entries` intact and `next.entries`
+    /// strictly for `next`'s own barriers.
     pub(crate) fn carry_entries_to(&self, next: &HostList) {
-        let mut carried = Vec::new();
-        {
-            let prior = self.prior_entries.lock().unwrap_or_else(|e| e.into_inner());
-            carried.extend(prior.iter().cloned());
-        }
+        let mut carried = {
+            let mut prior = self.prior_entries.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *prior)
+        };
         {
             let own = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-            carried.extend(own.iter().cloned());
+            if !own.is_empty() {
+                carried.reserve(own.len());
+                carried.extend(own.iter().cloned());
+            }
         }
         if !carried.is_empty() {
-            next.prior_entries
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .extend(carried);
+            let mut dst = next.prior_entries.lock().unwrap_or_else(|e| e.into_inner());
+            if dst.is_empty() {
+                *dst = carried;
+            } else {
+                dst.extend(carried);
+            }
         }
     }
 
@@ -28320,6 +28328,69 @@ mod amd_adapter_tests {
             part2.layouts_for_read_copy(&copy, LAYOUT_SHADER_RESOURCE),
             vec![(WHOLE, LAYOUT_SHADER_RESOURCE)]
         );
+    }
+
+    #[test]
+    fn carry_entries_to_moves_prior_entries_without_recloning_and_keeps_own_entries_intact() {
+        use super::pix_test_support::mock_host_list;
+        use crate::barriers::{
+            ACCESS_COPY_SOURCE, LAYOUT_COMMON, LAYOUT_SHADER_RESOURCE, LAYOUT_UNORDERED_ACCESS,
+            Texture,
+        };
+        use crate::resource::HostTexture;
+        const LAYOUT_RENDER_TARGET: u32 = 2;
+
+        fn barrier_to(copy: &HostTexture, sub: [u32; 6], before: u32, after: u32) -> Texture {
+            let [mut b, _] = crate::barriers::around(&copy.texture, sub, before, ACCESS_COPY_SOURCE);
+            b.layout = [before, after];
+            b
+        }
+
+        let copy = HostTexture::mock_for_test([2, 1, 1], LAYOUT_RENDER_TARGET);
+        let (seed, _log_seed) = mock_host_list();
+        seed.stated(
+            &copy,
+            &barrier_to(&copy, [0, 0, 0, 0, 0, 0], LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE),
+            false,
+            false,
+        );
+
+        let (part0, _log0) = mock_host_list();
+        seed.carry_entries_to(&part0);
+        part0.stated(
+            &copy,
+            &barrier_to(&copy, [1, 0, 0, 0, 0, 0], LAYOUT_RENDER_TARGET, LAYOUT_UNORDERED_ACCESS),
+            false,
+            false,
+        );
+        let refs_before_cut = std::sync::Arc::strong_count(&copy);
+
+        // Cutting part0 -> part1 moves part0.prior_entries (0 Arc::clone) and
+        // clones only part0.entries (+1 strong_count), keeping part0.entries
+        // intact for closed-part queries (`layout_after`, `collect_entries_for`).
+        let (part1, _log1) = mock_host_list();
+        part0.carry_entries_to(&part1);
+        assert_eq!(std::sync::Arc::strong_count(&copy), refs_before_cut + 1);
+        assert!(part0.prior_entries.lock().unwrap().is_empty());
+        assert_eq!(
+            part0.layout_after(&copy, 1, LAYOUT_COMMON),
+            Some(LAYOUT_UNORDERED_ACCESS)
+        );
+        let mut own_entries = Vec::new();
+        part0.collect_entries_for(&copy, &mut own_entries);
+        assert_eq!(own_entries, vec![([1, 0, 0, 0, 0, 0], LAYOUT_UNORDERED_ACCESS)]);
+
+        // Cutting part1 (no own entries) -> part2 moves the Vec buffer in O(1)
+        // with zero reallocations and zero Arc::clone calls.
+        let ptr_before = part1.prior_entries.lock().unwrap().as_ptr();
+        let refs_before_empty_cut = std::sync::Arc::strong_count(&copy);
+        let (part2, _log2) = mock_host_list();
+        part1.carry_entries_to(&part2);
+        assert_eq!(std::sync::Arc::strong_count(&copy), refs_before_empty_cut);
+        assert!(part1.prior_entries.lock().unwrap().is_empty());
+        assert_eq!(part2.prior_entries.lock().unwrap().as_ptr(), ptr_before);
+        assert_eq!(part2.layout_of_now(&copy, 0), Some(LAYOUT_SHADER_RESOURCE));
+        assert_eq!(part2.layout_of_now(&copy, 1), Some(LAYOUT_UNORDERED_ACCESS));
     }
 }
 

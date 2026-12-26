@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, UI/input/overlay/present
 /// menu settings, and this switch itself.
-const RUNTIME_ONLY: [&str; 71] = [
+const RUNTIME_ONLY: [&str; 72] = [
     "LARP_D3D12_DRED",
     "LARP_RT",
     "LARP_SHADOW_RADIX",
@@ -94,6 +94,7 @@ const RUNTIME_ONLY: [&str; 71] = [
     "LARP_PIPELINE_HOLD_PRIORITY",
     "LARP_PIPELINE_BLOBS_MEMORY_MB",
     "LARP_WORKER_STACK_MB",
+    "LARP_SUBRENDER_WORKERS",
     "LARP_LOG",
     "LARP_CARD_TIMES",
     "LARP_TRACY_FINE",
@@ -1454,6 +1455,22 @@ mod tests {
             ));
             let entries = decode(&bytes, &cut_env.identity())
                 .expect("LARP_LIST_CUT invalidated the manifest");
+            assert_eq!(entries.get(&name(1)), Some(&name(2)));
+        }
+    }
+
+    #[test]
+    fn subrender_workers_preserves_the_warm_manifest() {
+        assert!(!affects_blobs(OsStr::new("LARP_SUBRENDER_WORKERS")));
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        for value in ["2", "4", "8"] {
+            let mut tuned = base.clone();
+            tuned.env.extend(blob_env(
+                [(OsString::from("LARP_SUBRENDER_WORKERS"), OsString::from(value))].into_iter(),
+            ));
+            let entries = decode(&bytes, &tuned.identity())
+                .expect("LARP_SUBRENDER_WORKERS invalidated the manifest");
             assert_eq!(entries.get(&name(1)), Some(&name(2)));
         }
     }
