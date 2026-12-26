@@ -330,6 +330,7 @@ impl Shader {
                 // A program that does not translate, with a replacement whose interface is made
                 // from the console layout (`shader_replace::without_translation`).
                 let mut without = false;
+                let mut orig_err: Option<String> = None;
                 if let Err(e) = &done
                     && let Some(t) = untranslated(&self.container, &self.hash, self.stage)
                 {
@@ -339,6 +340,7 @@ impl Shader {
                         error = %e,
                         "shader: does not translate, its replacement is used without a translation"
                     );
+                    orig_err = Some(e.clone());
                     done = Ok(t);
                     without = true;
                 }
@@ -367,7 +369,7 @@ impl Shader {
                             t.code = Code::take(&mut t.host, true);
                         }
                         if without && applied.is_none() {
-                            done = Err("it does not translate, and its replacement was refused".to_owned());
+                            done = Err(preserved_translation_error(orig_err));
                         }
                     }
                     Err(_) => crate::shader_replace::untranslated(&self.hash, self.stage),
@@ -649,6 +651,12 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> QuadMaskStage {
         translated,
         quad: OnceLock::new(),
     }))
+}
+
+/// Restores the original translation error when a `without_translation`
+/// replacement is later refused during `shader_replace::apply`.
+pub(crate) fn preserved_translation_error(orig_err: Option<String>) -> String {
+    orig_err.unwrap_or_else(|| "it does not translate, and its replacement was refused".to_owned())
 }
 
 /// For a program that does not translate, what its replacement binds when

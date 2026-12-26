@@ -1404,10 +1404,81 @@ fn wave_range_refusal(stage: &str, declared: Option<(u32, u32)>, host: Option<(u
     })
 }
 
+/// Exact parsed compute-only policy hashes for Gather_Classified_7 (`GC_7`)
+/// and loose Gather_Classified_3 (`GC_3`, see `indirect.rs`).
+const GC7_COMPUTE_HASH: ReplacementHash = ReplacementHash(0x90f6_6a7c_e8cd_6085);
+const GC3_COMPUTE_HASH: ReplacementHash = ReplacementHash(0x915e_d81e_a580_a276);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ComputePolicy {
+    Allow,
+    RefuseLooseGc3,
+    QuarantineGc7,
+}
+
+fn compute_policy(hash: &str, stage: &str) -> ComputePolicy {
+    if stage != "compute" {
+        return ComputePolicy::Allow;
+    }
+    match ReplacementHash::parse(hash) {
+        Some(GC3_COMPUTE_HASH) => ComputePolicy::RefuseLooseGc3,
+        Some(GC7_COMPUTE_HASH) => ComputePolicy::QuarantineGc7,
+        _ => ComputePolicy::Allow,
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn is_gc7_compute(hash: &str, stage: &str) -> bool {
+    compute_policy(hash, stage) == ComputePolicy::QuarantineGc7
+}
+
+fn refuse_without_translation_policy(hash: &str, stage: &str) -> Option<&'static str> {
+    match compute_policy(hash, stage) {
+        ComputePolicy::RefuseLooseGc3 => {
+            Some("loose GC_3 (915ed81ea580a276) compute replacement is refused")
+        }
+        ComputePolicy::QuarantineGc7 => {
+            Some("GC_7 (90f66a7ce8cd6085) compute replacement is refused without translation")
+        }
+        ComputePolicy::Allow => None,
+    }
+}
+
+fn raw_entry_if_open(hash: &str, stage: &str) -> Option<&'static File> {
+    let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
+    let key = ReplacementHash::parse(hash)?;
+    FOLDER.get()?.as_ref().ok()?.get(&(key, stage))
+}
+
 /// Puts the replacement for program `hash` of `stage`, if the folder has a
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
+    match compute_policy(hash, stage) {
+        ComputePolicy::RefuseLooseGc3 => {
+            if raw_entry_if_open(hash, stage).is_some() {
+                REFUSED.fetch_add(1, Relaxed);
+                tracing::warn!(
+                    hash,
+                    stage,
+                    "shader replacement refused: loose GC_3 compute replacement is denied; the translation is used"
+                );
+            }
+            return None;
+        }
+        ComputePolicy::QuarantineGc7 => {
+            if raw_entry_if_open(hash, stage).is_some() {
+                REFUSED.fetch_add(1, Relaxed);
+                tracing::warn!(
+                    hash,
+                    stage,
+                    "shader replacement quarantined: unverified GC_7 compute replacement is refused; the translation is used"
+                );
+            }
+            return None;
+        }
+        ComputePolicy::Allow => {}
+    }
     let raw = raw_entry(hash, stage)?;
     let guard = committed_guard();
     let native_intel = crate::host::is_intel();
@@ -1570,6 +1641,9 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
 /// Program `hash` of `stage` does not translate: said if the folder has a
 /// replacement for it, which then is not used.
 pub fn untranslated(hash: &str, stage: &str) {
+    if refuse_without_translation_policy(hash, stage).is_some() {
+        return;
+    }
     let Some(file) = file(hash, stage) else {
         return;
     };
@@ -1603,6 +1677,13 @@ pub fn untranslated(hash: &str, stage: &str) {
 /// dwords are not where the layout says), as is a layout parameter of another
 /// kind.
 pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> Option<HostShader> {
+    if let Some(why) = refuse_without_translation_policy(hash, stage) {
+        if raw_entry_if_open(hash, stage).is_some() {
+            REFUSED.fetch_add(1, Relaxed);
+            tracing::warn!(hash, stage, "shader replacement refused: {why}");
+        }
+        return None;
+    }
     // An interface cannot authenticate the translator's half-view plan.
     if MATMUL.iter().any(|(guest, _)| *guest == hash) {
         return None;
@@ -3017,5 +3098,91 @@ mod shadow_ray_tile_sync_tests {
         assert_eq!(src.matches("range_scale_255(").count(), 17);
         assert_eq!(src.matches("0x437effffu").count(), 1);
         assert_eq!(src.matches("0x3b808081u").count(), 101);
+    }
+
+    #[test]
+    fn gc7_quarantine() {
+        use super::{
+            ComputePolicy, apply, compute_policy, is_gc7_compute, refuse_without_translation_policy,
+            without_translation,
+        };
+        let gc7 = "90f66a7ce8cd6085";
+        let gc3 = "915ed81ea580a276";
+
+        // Exact compute-only policy matching.
+        assert_eq!(compute_policy(gc7, "compute"), ComputePolicy::QuarantineGc7);
+        assert_eq!(compute_policy(gc3, "compute"), ComputePolicy::RefuseLooseGc3);
+        assert!(is_gc7_compute(gc7, "compute"));
+        assert!(!is_gc7_compute(gc3, "compute"));
+        assert!(refuse_without_translation_policy(gc7, "compute").is_some());
+        assert!(refuse_without_translation_policy(gc3, "compute").is_some());
+
+        // Wrong stage must not match compute-only policy.
+        for stage in ["pixel", "vertex", "mesh", ""] {
+            assert_eq!(compute_policy(gc7, stage), ComputePolicy::Allow, "gc7 stage {stage}");
+            assert_eq!(compute_policy(gc3, stage), ComputePolicy::Allow, "gc3 stage {stage}");
+            assert!(refuse_without_translation_policy(gc7, stage).is_none());
+            assert!(refuse_without_translation_policy(gc3, stage).is_none());
+        }
+
+        // Wrong hashes (including GC_2, GC_6, neighbors) and malformed keys must not match.
+        for bad in [
+            "8bbcbda6008eaa37",
+            "df3aef23e6df0b24",
+            "90f66a7ce8cd6084",
+            "915ed81ea580a277",
+            "90F66A7CE8CD6085",
+            "915ED81EA580A276",
+            "90f66a7ce8cd608",
+            "90f66a7ce8cd60850",
+            "90f66a7ce8cd608g",
+            "",
+        ] {
+            assert_eq!(compute_policy(bad, "compute"), ComputePolicy::Allow, "key {bad}");
+            assert!(!is_gc7_compute(bad, "compute"));
+        }
+
+        // Normal route leaves HostShader unmutated for both GC_7 and loose GC_3.
+        let orig_dxil = vec![0xDE, 0xAD, 0xBE, 0xEF];
+        let mut host = super::HostShader {
+            stage: larp_shader::HwStage::Cs,
+            dxil: orig_dxil.clone(),
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: vec![252, 253],
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [3, 1],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+        };
+        assert!(apply(gc7, "compute", &mut host).is_none());
+        assert_eq!(host.dxil, orig_dxil);
+        assert_eq!(host.lds_meetings, [3, 1]);
+        assert!(apply(gc3, "compute", &mut host).is_none());
+        assert_eq!(host.dxil, orig_dxil);
+        assert_eq!(host.lds_meetings, [3, 1]);
+
+        // Translation-failure route refuses both GC_7 and loose GC_3 independently,
+        // preserving the original translation error in `pipeline::resolve_untranslated_error`.
+        let native = larp_shader::NativeProgram {
+            stage: larp_shader::HwStage::Cs,
+            wave64: false,
+            vgprs: 0,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: Default::default(),
+            code: Vec::new(),
+        };
+        assert!(without_translation(gc7, "compute", &native).is_none());
+        assert!(without_translation(gc3, "compute", &native).is_none());
+        assert_eq!(
+            crate::pipeline::preserved_translation_error(Some("original translator fault".to_owned())),
+            "original translator fault"
+        );
     }
 }
