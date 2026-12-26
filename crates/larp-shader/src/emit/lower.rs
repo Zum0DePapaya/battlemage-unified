@@ -18146,6 +18146,61 @@ impl<'a> Lower<'a> {
                 Some((h, _)) => h,
                 None => self.handle(site, src, false, (13, 0x1_0000))?,
             };
+            // S1.1: share proven same-row `cbufferLoadLegacy.i32` (op 59) reads for indexed
+            // ordinary vector CBV `dwordx2/3/4` loads when the final offset's low nibble is
+            // statically known. Group consecutive `k` by `(c + k) / 4` and compute each run's
+            // first byte address `(byte + 4 * first) mod 2^32` BEFORE shifting right by 4 so
+            // `0xfffffffc -> 0` wraps identically to per-component `cbuffer_dword`.
+            let known_cbv_off = (!*offen
+                && matches!(
+                    soffset,
+                    Operand::Scalar { code: NULL, .. } | Operand::Const(128)
+                )
+                && extra.is_none())
+            .then(|| u32::from(*offset).wrapping_add(base));
+            if placed.is_none()
+                && index.is_some()
+                && count >= 2
+                && !store
+                && atomic.is_none()
+                && narrow.is_none()
+                && let Some(final_off) = known_cbv_off
+                && intel_xe2_idiom_gate()
+            {
+                let comp0 = (final_off & 15) >> 2;
+                let four = self.s.m.i32(4);
+                let mut k = 0u32;
+                while k < count {
+                    let row_group = (comp0 + k) / 4;
+                    let first = k;
+                    let mut end = k + 1;
+                    while end < count && (comp0 + end) / 4 == row_group {
+                        end += 1;
+                    }
+                    let a = if first == 0 {
+                        byte
+                    } else {
+                        let delta = self.s.m.i32(4 * first);
+                        self.s.m.bin(c, Bin::Add, byte, delta)
+                    };
+                    let ri = self.s.m.bin(c, Bin::LShr, a, four);
+                    let row = self.s.op(
+                        c,
+                        "cbufferLoadLegacy.i32",
+                        Attr::ReadOnly,
+                        self.s.t.cbuf_ret,
+                        59,
+                        &[h, ri],
+                    );
+                    for j in first..end {
+                        let comp = (comp0 + j) & 3;
+                        let x = self.s.m.extract(c, row, comp);
+                        self.write(inst, Reg::V(reg + j as u8), x, guard);
+                    }
+                    k = end;
+                }
+                return Ok(());
+            }
             for k in 0..count {
                 let four = self.s.m.i32(4 * k);
                 let a = self.s.m.bin(c, Bin::Add, byte, four);
@@ -25438,5 +25493,601 @@ mod gate6_xe2_idiom_tests {
             assert_eq!(xe2_no_fold, veto_no_fold, "class_f32 FOLD=0 0-byte identity");
             assert!(!dxil_names(&xe2_no_fold).iter().any(|n| n == "dx.op.isSpecialFloat.f32"));
         }
+    }
+
+    #[test]
+    fn cbv_rows_mod32() {
+        // Evaluates a single-block CBV-load DXIL shader for one lane (given user-data `s[0..=3]`,
+        // lane `tid_x`, and a deterministic CBV row function), returning all `(byte_off, val)`
+        // UAV stores plus the set of queried CBV row indices (for non-root handles).
+        fn eval_cbv_dxil(
+            dxil: &[u8],
+            user_data: [u32; 4],
+            tid_x: u32,
+            cbv_row: &dyn Fn(u32) -> [u32; 4],
+        ) -> (Vec<(u32, u32)>, Vec<u32>) {
+            #[derive(Clone, Copy, Debug)]
+            enum Val {
+                I1(bool),
+                I32(u32),
+                Quad([u32; 4]),
+                Handle(u32), // 0 = root constants cb0, 1 = root CBV cb1, 2 = UAV
+            }
+            impl Val {
+                fn as_u32(self) -> u32 {
+                    match self {
+                        Self::I32(v) => v,
+                        other => panic!("expected i32, got {other:?}"),
+                    }
+                }
+                fn as_bool(self) -> bool {
+                    match self {
+                        Self::I1(v) => v,
+                        other => panic!("expected i1, got {other:?}"),
+                    }
+                }
+            }
+            #[derive(Clone, Copy, PartialEq, Eq)]
+            enum Ty {
+                Void,
+                I1,
+                I32,
+                Func(usize),
+                Other,
+            }
+
+            let mut types: Vec<Ty> = Vec::new();
+            let mut globals_and_funcs = 0usize;
+            let mut symtab: std::collections::HashMap<usize, String> =
+                std::collections::HashMap::new();
+            let mut consts: Vec<Val> = Vec::new();
+            let mut cur_cty = 0usize;
+            let mut instrs: Vec<(u64, Vec<u64>)> = Vec::new();
+            let mut in_func = false;
+            dxil_records(dxil, |blk, code, ops| match blk {
+                Some(17) => {
+                    if code == 1 || code == 19 {
+                        return;
+                    }
+                    let ty = match code {
+                        2 => Ty::Void,
+                        7 => match ops[0] {
+                            1 => Ty::I1,
+                            32 => Ty::I32,
+                            _ => Ty::Other,
+                        },
+                        21 => Ty::Func(ops[1] as usize),
+                        _ => Ty::Other,
+                    };
+                    types.push(ty);
+                }
+                Some(8) => {
+                    if code == 7 || code == 8 {
+                        globals_and_funcs += 1;
+                    }
+                }
+                Some(14) => {
+                    if code == 1 && ops.len() > 1 {
+                        let s: String = ops[1..].iter().map(|&c| c as u8 as char).collect();
+                        symtab.insert(ops[0] as usize, s);
+                    }
+                }
+                Some(11) => match code {
+                    1 => cur_cty = ops[0] as usize,
+                    2 => consts.push(match types[cur_cty] {
+                        Ty::I1 => Val::I1(false),
+                        Ty::I32 => Val::I32(0),
+                        _ => Val::Handle(99),
+                    }),
+                    3 | 7 => consts.push(Val::Handle(99)),
+                    4 => {
+                        let raw = ops[0];
+                        let v = if raw & 1 != 0 {
+                            (!(raw >> 1)).wrapping_add(1)
+                        } else {
+                            raw >> 1
+                        };
+                        consts.push(match types[cur_cty] {
+                            Ty::I1 => Val::I1((v & 1) != 0),
+                            Ty::I32 => Val::I32(v as u32),
+                            _ => Val::I32(v as u32),
+                        });
+                    }
+                    6 => consts.push(Val::I32(ops[0] as u32)),
+                    _ => {}
+                },
+                Some(12) => {
+                    if code == 1 {
+                        in_func = true;
+                    } else if in_func {
+                        instrs.push((code, ops.to_vec()));
+                    }
+                }
+                _ => {}
+            });
+
+            let mut values: Vec<Val> = vec![Val::Handle(99); globals_and_funcs];
+            values.extend(consts);
+
+            let mut stores = Vec::new();
+            let mut queried_rows = Vec::new();
+            for &(code, ref ops) in &instrs {
+                let id = values.len();
+                let arg = |rel: u64| values[id - rel as usize];
+                match code {
+                    2 => {
+                        let (a, b, op) = (arg(ops[0]), arg(ops[1]), ops[2]);
+                        let r = match (a, b) {
+                            (Val::I1(x), Val::I1(y)) => Val::I1(match op {
+                                10 => x & y,
+                                11 => x | y,
+                                12 => x ^ y,
+                                _ => panic!("cbv eval unsupported i1 binop {op}"),
+                            }),
+                            (Val::I32(x), Val::I32(y)) => Val::I32(match op {
+                                0 => x.wrapping_add(y),
+                                1 => x.wrapping_sub(y),
+                                2 => x.wrapping_mul(y),
+                                7 => x.wrapping_shl(y & 31),
+                                8 => x.wrapping_shr(y & 31),
+                                9 => ((x as i32).wrapping_shr(y & 31)) as u32,
+                                10 => x & y,
+                                11 => x | y,
+                                12 => x ^ y,
+                                _ => panic!("cbv eval unsupported binop {op}"),
+                            }),
+                            other => panic!("cbv eval unsupported binop operands {other:?}"),
+                        };
+                        values.push(r);
+                    }
+                    3 => {
+                        values.push(arg(ops[0]));
+                    }
+                    10 | 11 | 12 => {}
+                    28 => {
+                        let p = ops[2];
+                        let r = match (arg(ops[0]), arg(ops[1])) {
+                            (Val::I32(x), Val::I32(y)) => match p {
+                                32 => x == y,
+                                33 => x != y,
+                                34 => x > y,
+                                35 => x >= y,
+                                36 => x < y,
+                                37 => x <= y,
+                                _ => panic!("cbv eval icmp {p}"),
+                            },
+                            (Val::I1(x), Val::I1(y)) => match p {
+                                32 => x == y,
+                                33 => x != y,
+                                _ => panic!("cbv eval i1 cmp {p}"),
+                            },
+                            other => panic!("cbv eval cmp {p}: {other:?}"),
+                        };
+                        values.push(Val::I1(r));
+                    }
+                    29 => {
+                        let (t, f, c) = (arg(ops[0]), arg(ops[1]), arg(ops[2]).as_bool());
+                        values.push(if c { t } else { f });
+                    }
+                    26 => {
+                        let (agg, idx) = (arg(ops[0]), ops[1] as usize);
+                        let Val::Quad(q) = agg else {
+                            panic!("expected quad, got {agg:?}");
+                        };
+                        values.push(Val::I32(q[idx]));
+                    }
+                    34 => {
+                        let fty = types[ops[2] as usize];
+                        let is_void = matches!(fty, Ty::Func(ret) if types[ret] == Ty::Void);
+                        let callee_id = id - ops[3] as usize;
+                        let name = symtab.get(&callee_id).map(String::as_str).unwrap_or("");
+                        let args: Vec<Val> = ops[4..].iter().map(|&r| arg(r)).collect();
+                        let res = match name {
+                            "dx.op.createHandleFromBinding" => {
+                                // args[2] = index/register: 0 for cb0 (user data), else cb1.
+                                Val::Handle(args[2].as_u32())
+                            }
+                            "dx.op.createHandleFromHeap" => Val::Handle(2),
+                            "dx.op.annotateHandle" => args[1],
+                            "dx.op.threadIdInGroup.i32" => Val::I32(if args[1].as_u32() == 0 {
+                                tid_x
+                            } else {
+                                0
+                            }),
+                            "dx.op.cbufferLoadLegacy.i32" => {
+                                let h = match args[1] {
+                                    Val::Handle(h) => h,
+                                    other => panic!("expected handle, got {other:?}"),
+                                };
+                                let row = args[2].as_u32();
+                                if h == 0 {
+                                    Val::Quad(if row == 0 { user_data } else { [0; 4] })
+                                } else {
+                                    queried_rows.push(row);
+                                    Val::Quad(cbv_row(row))
+                                }
+                            }
+                            "dx.op.rawBufferLoad.f32" | "dx.op.rawBufferLoad.i32" => {
+                                Val::Quad([0; 4])
+                            }
+                            "dx.op.rawBufferStore.i32" => {
+                                stores.push((args[2].as_u32(), args[4].as_u32()));
+                                Val::Handle(99)
+                            }
+                            "dx.op.binary.i32" => {
+                                let (op, x, y) =
+                                    (args[0].as_u32(), args[1].as_u32(), args[2].as_u32());
+                                Val::I32(match op {
+                                    39 => x.max(y),
+                                    40 => x.min(y),
+                                    _ => panic!("cbv eval unsupported binary.i32 op {op}"),
+                                })
+                            }
+                            other => panic!("cbv eval unsupported call {other}"),
+                        };
+                        if !is_void {
+                            values.push(res);
+                        }
+                    }
+                    other => panic!("cbv eval unsupported opcode {other}"),
+                }
+            }
+            (stores, queried_rows)
+        }
+
+        // Helper: count `cbufferLoadLegacy.i32` (op 59) calls and `select` instructions (code 29).
+        fn count_cbv_and_selects(dxil: &[u8]) -> (usize, usize) {
+            let (calls, _) = inspect_dxil_calls_and_extracts(dxil, "dx.op.cbufferLoadLegacy.i32");
+            let cbv_calls = calls
+                .iter()
+                .filter(|(n, op)| n == "dx.op.cbufferLoadLegacy.i32" && *op == 59)
+                .count();
+            let mut selects = 0usize;
+            let mut in_func = false;
+            dxil_records(dxil, |blk, code, _| match (blk, code) {
+                (Some(12), 1) => in_func = true,
+                (Some(12), 29) if in_func => selects += 1,
+                _ => {}
+            });
+            (cbv_calls, selects)
+        }
+
+        // Build a CS that loads `width` (2, 3, or 4) dwords from a root CBV descriptor in `s[6:7]`
+        // via `buffer_load_dwordx{2,3,4}` with `idxen=1`, `offen`, immediate `offset`, `soffset`,
+        // optional partial-EXEC guard, and stores only the components selected by `live_mask`.
+        // Index `v1 = tid_x + s0` (so different lanes can hold divergent indices!).
+        fn lower_cbv_case(
+            width: u32,
+            offset: u16,
+            offen: bool,
+            dyn_soffset: bool,
+            live_mask: u8,
+            partial_exec: bool,
+        ) -> Vec<u8> {
+            let load_op: u32 = match width {
+                2 => 0x0Du32,
+                3 => 0x0Fu32,
+                4 => 0x0Eu32,
+                _ => panic!("width {width}"),
+            };
+            let mut words = vec![
+                // s_mov_b32 s5, 0
+                0xBE80_0380u32 | (5 << 16),
+                // s_load_dwordx4 s[8:11], s[4:5], 0 (output UAV)
+                (0x3Du32 << 26) | (0x02 << 18) | (8 << 6) | (4 >> 1),
+                125u32 << 25,
+                // Build root CBV descriptor in s[12:15] from s[6:7]
+                0xBE80_0300u32 | (12 << 16) | 6,
+                0xBE80_0300u32 | (13 << 16) | 7,
+                0xBE80_0300u32 | (14 << 16) | (128 + 64),
+                0xBE80_0300u32 | (15 << 16) | 128,
+                // v1 = v0 (tid_x) + s0 (v_add_nc_u32 v1, s0, v0 -> VOP2 op 0x25)
+                (0x25u32 << 25) | (1 << 17) | (0 << 9) | 0,
+            ];
+            if offen {
+                // v2 = s1 (dynamic offen byte offset)
+                words.push(vop1(0x01, 2, 1));
+            }
+            // Pre-initialize destination VGPRs v[4..8] with sentinel constants so partial EXEC
+            // lanes preserve distinct known values.
+            for k in 0..width {
+                words.push(vop1(0x01, 4 + k as u8, (128 + 10 + k) as u16));
+            }
+            if partial_exec {
+                // v_cmp_ne_u32 vcc_lo, s2, v0 (only lanes with tid_x != s2 execute load)
+                words.extend_from_slice(&vop3(0x0C5, 106, 2, 256 + 0, 0));
+                // s_and_saveexec_b32 s16, vcc_lo (SOP1 op 0x3C)
+                words.push(0xBE80_0000u32 | (16 << 16) | (0x3C << 8) | 106);
+            }
+            let soff_code: u32 = if dyn_soffset { 1 } else { 128 };
+            let mubuf_w0 = (0x38u32 << 26)
+                | (load_op << 18)
+                | (1u32 << 13) // idxen = 1
+                | (u32::from(offen) << 12)
+                | u32::from(offset & 0xFFF);
+            let mubuf_w1 = (soff_code << 24) | ((12u32 >> 2) << 16) | (4u32 << 8) | 1u32;
+            words.extend_from_slice(&[mubuf_w0, mubuf_w1]);
+            if partial_exec {
+                // s_mov_b32 exec_lo (126), s16
+                words.push(0xBE80_0300u32 | (126 << 16) | 16);
+            }
+            // Store live components to UAV at byte offsets 0, 4, 8, 12.
+            for k in 0..width {
+                if (live_mask & (1 << k)) != 0 {
+                    words.extend_from_slice(&[
+                        (0x38u32 << 26) | (0x1Cu32 << 18) | (4 * k),
+                        (128u32 << 24) | ((8u32 >> 2) << 16) | ((4 + k) << 8),
+                    ]);
+                }
+            }
+            words.push(S_ENDPGM);
+
+            let native = NativeProgram {
+                stage: HwStage::Cs,
+                wave64: false,
+                vgprs: 12,
+                layout: vec![
+                    RootParam {
+                        root: RootType::Constants,
+                        table_offset_dwords: 0,
+                        sgprs: 4,
+                        base_register: 0,
+                        user_data: 0,
+                        slot: 0,
+                    },
+                    RootParam {
+                        root: RootType::Table,
+                        table_offset_dwords: 0,
+                        sgprs: 1,
+                        base_register: 0,
+                        user_data: 4,
+                        slot: 1,
+                    },
+                    RootParam {
+                        root: RootType::Descriptor,
+                        table_offset_dwords: 0,
+                        sgprs: 2,
+                        base_register: 0,
+                        user_data: 6,
+                        slot: 2,
+                    },
+                ],
+                used: vec![
+                    UsedResource {
+                        kind: ResourceType::Uav,
+                        root: RootType::Table,
+                        table_offset_dwords: 0,
+                        lower_bound: 0,
+                        stride: 0,
+                        dwords: 4,
+                        user_data: 4,
+                        slot: 1,
+                    },
+                    UsedResource {
+                        kind: ResourceType::Cbv,
+                        root: RootType::Descriptor,
+                        table_offset_dwords: 0,
+                        lower_bound: 0,
+                        stride: 0,
+                        dwords: 4,
+                        user_data: 6,
+                        slot: 2,
+                    },
+                ],
+                io: StageIo::Cs(ComputeIo {
+                    rsrc2: 8 << 1,
+                    threads: [32, 1, 1],
+                }),
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir");
+            let st = structure::structure(&p).expect("st");
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("res");
+            let io = io::raise(&p, &native).expect("io");
+            lower(&Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            })
+            .expect("lower")
+            .dxil
+        }
+
+        let cbv_row = |ri: u32| -> [u32; 4] {
+            let base = ri.wrapping_mul(0x9E37_79B9);
+            [
+                base ^ 0x1111_0000,
+                base ^ 0x2222_0001,
+                base ^ 0x3333_0002,
+                base ^ 0x4444_0003,
+            ]
+        };
+
+        // 1. Exhaustive sweep: all 16 residues (0..=15) × widths (2, 3, 4) × all non-empty live masks.
+        // Test divergent lane indices including row 0, middle row, last row (0x0fff_fffe),
+        // and the critical `0xfffffffc -> 0` wrap (`i = 0x0fff_ffff`).
+        let lane_tests: &[(u32, u32)] = &[
+            (0, 0),            // i = 0
+            (3, 5),            // i = 8 (divergent lane)
+            (0x0FFF_FFFE, 0),  // i = 0x0fff_fffe (second-to-last row)
+            (0x0FFF_FFFD, 2),  // i = 0x0fff_ffff -> byte = 0xfffffff0 + off (wraps 0xfffffffc -> 0!)
+        ];
+        for width in [2u32, 3, 4] {
+            for residue in 0u16..16 {
+                for live_mask in 1u8..(1u8 << width) {
+                    let xe2 = {
+                        let _g = HostGuard::set(
+                            false, false, true, false, 16, true, INTEL_WAVE16_AGNOSTIC,
+                            Some(opt::ALL),
+                        );
+                        lower_cbv_case(width, residue, false, false, live_mask, false)
+                    };
+                    let nv = {
+                        let _g = HostGuard::set(
+                            false, false, false, false, 32, true, 0, Some(opt::ALL),
+                        );
+                        lower_cbv_case(width, residue, false, false, live_mask, false)
+                    };
+                    // Compare exact outputs AND exact queried row sets against excluded host
+                    // AND against direct mod-2^32 oracle.
+                    for &(s0, tid_x) in lane_tests {
+                        let (got_xe2, rows_xe2) =
+                            eval_cbv_dxil(&xe2, [s0, 0, 0, 0], tid_x, &cbv_row);
+                        let (got_nv, rows_nv) =
+                            eval_cbv_dxil(&nv, [s0, 0, 0, 0], tid_x, &cbv_row);
+                        assert_eq!(
+                            got_xe2, got_nv,
+                            "cbv_rows_mod32 mismatch w={width} r={residue} mask={live_mask:#x} s0={s0:#x} tid={tid_x}"
+                        );
+                        // Verify against independent mod-2^32 byte-address oracle.
+                        let idx = tid_x.wrapping_add(s0);
+                        let byte0 = idx.wrapping_mul(16).wrapping_add(u32::from(residue));
+                        let mut expected = Vec::new();
+                        for k in 0..width {
+                            if (live_mask & (1 << k)) != 0 {
+                                let a = byte0.wrapping_add(4 * k);
+                                let ri = a >> 4;
+                                let comp = ((a >> 2) & 3) as usize;
+                                expected.push((4 * k, cbv_row(ri)[comp]));
+                            }
+                        }
+                        assert_eq!(got_xe2, expected);
+                        // No speculative/extra row reads: every row queried by Xe2 must be in NV's set.
+                        for r in &rows_xe2 {
+                            assert!(
+                                rows_nv.contains(r),
+                                "speculative CBV row {r:#x} not in baseline {rows_nv:?}"
+                            );
+                        }
+                    }
+
+                    // Structural check: Xe2 must never have MORE op 59 calls or selects than NV,
+                    // and for full live masks must strictly reduce op 59 calls or selects.
+                    let (xe2_59, xe2_sel) = count_cbv_and_selects(&xe2);
+                    let (nv_59, nv_sel) = count_cbv_and_selects(&nv);
+                    assert!(
+                        xe2_59 <= nv_59 && xe2_sel <= nv_sel,
+                        "w={width} r={residue} mask={live_mask:#x}: xe2=({xe2_59},{xe2_sel}) > nv=({nv_59},{nv_sel})"
+                    );
+                    if live_mask == ((1u8 << width) - 1) {
+                        assert!(
+                            xe2_59 < nv_59 || xe2_sel < nv_sel,
+                            "w={width} r={residue}: expected fewer op 59 or selects, got xe2=({xe2_59},{xe2_sel}) vs nv=({nv_59},{nv_sel})"
+                        );
+                        // Aligned x4 (residue < 4): 1 CBV row load vs 4 on baseline (-3 op 59 calls)
+                        // and 0 CBV data selects vs 12 on baseline (-12 selects; remaining 4 selects
+                        // are the 4 output UAV store address-shift fallbacks).
+                        if width == 4 && residue < 4 {
+                            assert_eq!(nv_59 - xe2_59, 3, "aligned x4 must drop 3 CBV row loads");
+                            assert_eq!(nv_sel - xe2_sel, 12, "aligned x4 must drop 12 CBV data selects");
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Partial EXEC guard: active lanes get exact wrapped CBV data, inactive lanes keep old VGPRs.
+        {
+            let xe2 = {
+                let _g = HostGuard::set(
+                    false, false, true, false, 16, true, INTEL_WAVE16_AGNOSTIC, Some(opt::ALL),
+                );
+                lower_cbv_case(4, 12, false, false, 0xF, true)
+            };
+            let nv = {
+                let _g = HostGuard::set(false, false, false, false, 32, true, 0, Some(opt::ALL));
+                lower_cbv_case(4, 12, false, false, 0xF, true)
+            };
+            // Lane 0 inactive (tid_x == s2 == 0), lane 1 active (wrapping 0xfffffffc -> 0).
+            for &(s0, tid_x) in &[(0x0FFF_FFFEu32, 0u32), (0x0FFF_FFFEu32, 1u32)] {
+                let (got_xe2, _) = eval_cbv_dxil(&xe2, [s0, 0, 0, 0], tid_x, &cbv_row);
+                let (got_nv, _) = eval_cbv_dxil(&nv, [s0, 0, 0, 0], tid_x, &cbv_row);
+                assert_eq!(got_xe2, got_nv, "partial EXEC tid={tid_x}");
+                if tid_x == 0 {
+                    assert_eq!(got_xe2, vec![(0, 10), (4, 11), (8, 12), (12, 13)]);
+                }
+            }
+        }
+
+        // 3. Unknown offset refusal (`offen=1` and dynamic `soffset`) -> exact 0-byte identity
+        // vs like-for-like gated-off host (`veto`, same `INTEL_WAVE16_AGNOSTIC` wave metadata).
+        for (offen, dyn_soff) in [(true, false), (false, true), (true, true)] {
+            let xe2 = {
+                let _g = HostGuard::set(
+                    false, false, true, false, 16, true, INTEL_WAVE16_AGNOSTIC, Some(opt::ALL),
+                );
+                lower_cbv_case(4, 0, offen, dyn_soff, 0xF, false)
+            };
+            let veto = {
+                let _g = HostGuard::set(
+                    true, true, true, false, 16, true, INTEL_WAVE16_AGNOSTIC, Some(opt::ALL),
+                );
+                lower_cbv_case(4, 0, offen, dyn_soff, 0xF, false)
+            };
+            assert_eq!(
+                xe2, veto,
+                "unknown offset (offen={offen}, dyn_soff={dyn_soff}) must refuse and match excluded host byte-for-byte"
+            );
+        }
+
+        // 4. Excluded-host 0-byte DXIL identity across Alchemist, NVIDIA, AMD Wave64, Wine,
+        // unknown capabilities, and FOLD=0 (comparing like-for-like `forms` settings).
+        let nv_base = {
+            let _g = HostGuard::set(false, false, false, false, 32, true, 0, Some(opt::ALL));
+            lower_cbv_case(4, 12, false, false, 0xF, false)
+        };
+        let excluded_default_forms: &[(&str, bool, bool, bool, bool, u32, bool)] = &[
+            ("Alchemist xe_hpg", false, false, true, true, 8, true),
+            ("AMD Wave64", true, true, false, false, 32, false),
+            ("Wine", false, false, false, false, 16, true),
+            ("Unknown min_wave=0", false, false, true, false, 0, true),
+        ];
+        for &(label, amd, amd_w, intel_w, xe_hpg, min_w, w32) in excluded_default_forms {
+            let got = {
+                let _g = HostGuard::set(amd, amd_w, intel_w, xe_hpg, min_w, w32, 0, Some(opt::ALL));
+                lower_cbv_case(4, 12, false, false, 0xF, false)
+            };
+            assert_eq!(got, nv_base, "cbv_rows_mod32 excluded-host 0-byte identity failed for {label}");
+        }
+        // Also verify with `INTEL_WAVE16_AGNOSTIC` set that Alchemist/Wine/unknown/AMD-veto
+        // all produce byte-identical output (proving `intel_xe2_idiom_gate()` rejects them).
+        let veto_agn = {
+            let _g = HostGuard::set(
+                true, true, true, false, 16, true, INTEL_WAVE16_AGNOSTIC, Some(opt::ALL),
+            );
+            lower_cbv_case(4, 12, false, false, 0xF, false)
+        };
+        for &(label, amd, amd_w, intel_w, xe_hpg, min_w, w32) in excluded_default_forms {
+            let got = {
+                let _g = HostGuard::set(
+                    amd, amd_w, intel_w, xe_hpg, min_w, w32, INTEL_WAVE16_AGNOSTIC, Some(opt::ALL),
+                );
+                lower_cbv_case(4, 12, false, false, 0xF, false)
+            };
+            assert_eq!(
+                got, veto_agn,
+                "cbv_rows_mod32 excluded-host (agnostic forms) 0-byte identity failed for {label}"
+            );
+        }
+        // FOLD=0 on Xe2 must match FOLD=0 on excluded host byte-for-byte.
+        let xe2_no_fold = {
+            let _g = HostGuard::set(
+                false, false, true, false, 16, true, INTEL_WAVE16_AGNOSTIC, Some(0),
+            );
+            lower_cbv_case(4, 12, false, false, 0xF, false)
+        };
+        let veto_no_fold = {
+            let _g = HostGuard::set(
+                true, true, true, false, 16, true, INTEL_WAVE16_AGNOSTIC, Some(0),
+            );
+            lower_cbv_case(4, 12, false, false, 0xF, false)
+        };
+        assert_eq!(xe2_no_fold, veto_no_fold, "cbv_rows_mod32 FOLD=0 0-byte identity");
     }
 }
