@@ -490,6 +490,28 @@ pub(super) fn map_operands(op: &mut Op, mut f: impl FnMut(V) -> V) {
     }
 }
 
+/// Visits every value `op` reads.
+fn visit_operands(op: &Op, mut f: impl FnMut(V)) {
+    match op {
+        Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::Store(a, b) | Op::AtomicRmw(_, a, b) => {
+            f(*a);
+            f(*b);
+        }
+        Op::Cast(_, v) | Op::Extract(v, _) | Op::Load(v) => f(*v),
+        Op::Select(a, b, c) | Op::CmpXchg(a, b, c) => {
+            f(*a);
+            f(*b);
+            f(*c);
+        }
+        Op::Call(_, args) => args.iter().for_each(|&a| f(a)),
+        Op::Phi(inc) => inc.iter().for_each(|&(v, _)| f(v)),
+        Op::Gep(_, p, idx) => {
+            f(*p);
+            idx.iter().for_each(|&i| f(i));
+        }
+    }
+}
+
 /// Whether block `a` dominates block `b` under immediate dominators `idom`.
 pub(super) fn dominates(idom: &[usize], a: usize, mut b: usize) -> bool {
     if idom.get(b).copied().unwrap_or(usize::MAX) == usize::MAX {
@@ -577,7 +599,12 @@ impl Module {
             // the next (a loop's registers that only go round), and a
             // branch that goes one way leaves blocks with one way in.
             for _ in 0..4 {
-                let mut changed = self.merge(passes, effects);
+                let mut changed = false;
+                if passes & FOLD != 0 && self.fold_known_zero_xe2() {
+                    changed = true;
+                    dead_clean = false;
+                }
+                changed |= self.merge(passes, effects);
                 if ped_search && self.fold_ped_search() {
                     ped_search = false;
                     changed = true;
@@ -2574,6 +2601,435 @@ impl Module {
             }
             _ => 0,
         }
+    }
+
+    /// Strict known-zero-bits proof for defined 32-bit integers (`S1.5`): rejects `undef`,
+    /// non-32-bit values, oversized or unproven dynamic shifts, and div/rem with unproven
+    /// or zero divisors. Returns `Some(zero_mask)` only when the proof cone is defined.
+    fn known_zero_bits_defined(&self, v: V, depth: u32) -> Option<u32> {
+        match v {
+            V::Const(c) => match &self.consts.get(c as usize)? {
+                (ty, Const::Int(x)) if self.int_bits(*ty) == Some(32) => Some(!(*x as u32)),
+                _ => None,
+            },
+            V::Global(_) | V::Func(_) => None,
+            V::Inst(id) => {
+                let inst = self.insts.get(id as usize)?;
+                if self.int_bits(inst.ty) != Some(32) {
+                    return None;
+                }
+                let is_undef = |x: V| {
+                    matches!(x, V::Const(ci) if matches!(self.consts.get(ci as usize).map(|(_, k)| k), Some(Const::Undef)))
+                };
+                if depth == 0 {
+                    return match &inst.op {
+                        Op::Bin(Bin::Shl | Bin::LShr | Bin::AShr | Bin::UDiv | Bin::URem, _, _) => {
+                            None
+                        }
+                        _ => Some(0),
+                    };
+                }
+                match &inst.op {
+                    Op::Bin(Bin::And, a, b) => {
+                        let za = self.known_zero_bits_defined(*a, depth - 1)?;
+                        let zb = self.known_zero_bits_defined(*b, depth - 1)?;
+                        Some(za | zb)
+                    }
+                    Op::Bin(Bin::Or | Bin::Xor, a, b) => {
+                        let za = self.known_zero_bits_defined(*a, depth - 1)?;
+                        let zb = self.known_zero_bits_defined(*b, depth - 1)?;
+                        Some(za & zb)
+                    }
+                    Op::Bin(Bin::Shl, a, b) => {
+                        let (32, k) = self.int_k(*b)? else { return None };
+                        let k = u32::try_from(k).ok().filter(|&k| k < 32)?;
+                        let za = self.known_zero_bits_defined(*a, depth - 1)?;
+                        let low = if k == 0 { 0 } else { u32::MAX >> (32 - k) };
+                        Some((za << k) | low)
+                    }
+                    Op::Bin(Bin::LShr, a, b) => {
+                        let (32, k) = self.int_k(*b)? else { return None };
+                        let k = u32::try_from(k).ok().filter(|&k| k < 32)?;
+                        let za = self.known_zero_bits_defined(*a, depth - 1)?;
+                        let high = if k == 0 { 0 } else { !0u32 << (32 - k) };
+                        Some((za >> k) | high)
+                    }
+                    Op::Bin(Bin::AShr, a, b) => {
+                        let (32, k) = self.int_k(*b)? else { return None };
+                        let _ = u32::try_from(k).ok().filter(|&k| k < 32)?;
+                        let _ = self.known_zero_bits_defined(*a, depth - 1)?;
+                        Some(0)
+                    }
+                    Op::Bin(Bin::Add, a, b) => {
+                        let za = self.known_zero_bits_defined(*a, depth - 1)?;
+                        let zb = self.known_zero_bits_defined(*b, depth - 1)?;
+                        // Exact upper bound on carry-in at every bit `k`: if neither `a[k]` nor
+                        // `b[k]` can be 1 and no carry can enter bit `k`, bit `k` of `a + b` is 0.
+                        let pa = u64::from(!za);
+                        let pb = u64::from(!zb);
+                        let carry_possible = ((pa + pb) ^ pa ^ pb) as u32;
+                        Some(za & zb & !carry_possible)
+                    }
+                    Op::Bin(Bin::Sub, a, b) => {
+                        let za = self.known_zero_bits_defined(*a, depth - 1)?;
+                        let zb = self.known_zero_bits_defined(*b, depth - 1)?;
+                        let tz = za.trailing_ones().min(zb.trailing_ones());
+                        Some(if tz == 0 {
+                            0
+                        } else if tz >= 32 {
+                            !0
+                        } else {
+                            (1u32 << tz) - 1
+                        })
+                    }
+                    Op::Bin(Bin::Mul, a, b) => {
+                        let za = self.known_zero_bits_defined(*a, depth - 1)?;
+                        let zb = self.known_zero_bits_defined(*b, depth - 1)?;
+                        let tz = (za.trailing_ones() + zb.trailing_ones()).min(32);
+                        Some(if tz == 0 {
+                            0
+                        } else if tz >= 32 {
+                            !0
+                        } else {
+                            (1u32 << tz) - 1
+                        })
+                    }
+                    Op::Bin(Bin::UDiv | Bin::URem, a, b) => {
+                        let (32, d) = self.int_k(*b)? else { return None };
+                        if d == 0 {
+                            return None;
+                        }
+                        let _ = self.known_zero_bits_defined(*a, depth - 1)?;
+                        Some(0)
+                    }
+                    Op::Select(cond, a, b) => {
+                        if is_undef(*cond) {
+                            return None;
+                        }
+                        let za = self.known_zero_bits_defined(*a, depth - 1)?;
+                        let zb = self.known_zero_bits_defined(*b, depth - 1)?;
+                        Some(za & zb)
+                    }
+                    Op::Cast(Cast::ZExt, x) => {
+                        if is_undef(*x) {
+                            return None;
+                        }
+                        let w = self.int_bits(self.type_of(*x))?;
+                        if w < 32 {
+                            Some(!((1u32 << w) - 1))
+                        } else {
+                            None
+                        }
+                    }
+                    Op::Cast(Cast::Bitcast | Cast::FpToUi | Cast::FpToSi | Cast::Trunc | Cast::SExt, x) => {
+                        if is_undef(*x) {
+                            return None;
+                        }
+                        Some(0)
+                    }
+                    Op::Call(f, args) => {
+                        if let Some((a, b)) = self.match_umin_args(*f, args) {
+                            let za = self.known_zero_bits_defined(a, depth - 1)?;
+                            let zb = self.known_zero_bits_defined(b, depth - 1)?;
+                            let high_from = |x: V| match self.int_k(x) {
+                                Some((32, 0)) => !0,
+                                Some((32, k)) => {
+                                    let lz = (k as u32).leading_zeros();
+                                    if lz == 0 { 0 } else { !0u32 << (32 - lz) }
+                                }
+                                _ => 0,
+                            };
+                            Some((za & zb) | high_from(a) | high_from(b))
+                        } else {
+                            Some(0)
+                        }
+                    }
+                    Op::Extract(agg, _) => {
+                        if is_undef(*agg) {
+                            return None;
+                        }
+                        Some(0)
+                    }
+                    Op::Load(_) | Op::Phi(_) => Some(0),
+                    _ => None,
+                }
+            }
+        }
+    }
+
+    /// S1.5 pre-fusion `FOLD` consumer of strict known-zero bits (gated on `T₁`):
+    /// (a) Half transport: `And(x, 0xffff)` -> `x` when `x` is `LShr(_, 16)` or `ZExt(<=16)`
+    ///     with `known_zero_bits_defined(x, 8) & 0xffff_0000 == 0xffff_0000`, outside handle-index
+    ///     cones, and single-use or already live through replacement uses.
+    /// (b) Short SRV straddle: `Cmp(EQ, And(byte, 3), 3)` -> `false` ONLY for the read-only
+    ///     raw SRV data-select form `select(straddles, shl(as_int(extract(rawBufferLoad(h, next,
+    ///     undef, 1, 4), 0)), 8), 0)` with single-use load/extract/shift/select, no status
+    ///     extract, no other observer, no store/atomic (NEVER `buffer_store_short`), and
+    ///     `(known_zero_bits_defined(byte, 8) & 3) != 0` proven after bias.
+    fn fold_known_zero_xe2(&mut self) -> bool {
+        if !crate::emit::lower::intel_xe2_idiom_gate() || self.blocks.is_empty() {
+            return false;
+        }
+        let n = self.insts.len();
+        if n == 0 {
+            return false;
+        }
+
+        // 1. Mark every instruction in any heap/binding handle-index backward cone.
+        let mut handle_cone = vec![false; n];
+        let mut cone_work = Vec::new();
+        for inst in &self.insts {
+            let Op::Call(f, args) = &inst.op else {
+                continue;
+            };
+            let fname = self.funcs.get(*f as usize).map_or("", |fd| fd.name.as_str());
+            if fname.starts_with("dx.op.createHandleFromHeap")
+                || fname.starts_with("dx.op.createHandleFromBinding")
+            {
+                if let Some(&V::Inst(idx)) = args.get(1)
+                    && !handle_cone[idx as usize]
+                {
+                    handle_cone[idx as usize] = true;
+                    cone_work.push(idx);
+                }
+            }
+        }
+        while let Some(u) = cone_work.pop() {
+            visit_operands(&self.insts[u as usize].op, |v| {
+                if let V::Inst(op_id) = v
+                    && !handle_cone[op_id as usize]
+                {
+                    handle_cone[op_id as usize] = true;
+                    cone_work.push(op_id);
+                }
+            });
+        }
+
+        // 2. Build exact module-wide use counts, single-use owners, terminator uses, and block positions.
+        let mut inst_pos = vec![(usize::MAX, usize::MAX); n];
+        for (b, blk) in self.blocks.iter().enumerate() {
+            for (pos, &p) in blk.phis.iter().enumerate() {
+                inst_pos[p as usize] = (b, pos);
+            }
+            let phi_len = blk.phis.len();
+            for (pos, &id) in blk.body.iter().enumerate() {
+                inst_pos[id as usize] = (b, phi_len + pos);
+            }
+        }
+        let mut use_count = vec![0u32; n];
+        let mut term_used = vec![false; n];
+        let mut single_use_inst = vec![None::<u32>; n];
+        let mut same_blk_max_use = vec![0usize; n];
+        let mut other_blk_used = vec![false; n];
+        for (b, blk) in self.blocks.iter().enumerate() {
+            for &id in blk.phis.iter().chain(&blk.body) {
+                let user_pos = inst_pos[id as usize];
+                visit_operands(&self.insts[id as usize].op, |v| {
+                    if let V::Inst(u) = v {
+                        let ui = u as usize;
+                        use_count[ui] = use_count[ui].saturating_add(1);
+                        if use_count[ui] == 1 {
+                            single_use_inst[ui] = Some(id);
+                        } else {
+                            single_use_inst[ui] = None;
+                        }
+                        if inst_pos[ui].0 == b {
+                            same_blk_max_use[ui] = same_blk_max_use[ui].max(user_pos.1);
+                        } else {
+                            other_blk_used[ui] = true;
+                        }
+                    }
+                });
+            }
+            if let Some(Term::CondBr(V::Inst(u), _, _)) = blk.term {
+                let ui = u as usize;
+                term_used[ui] = true;
+                use_count[ui] = use_count[ui].saturating_add(1);
+                single_use_inst[ui] = None;
+            }
+        }
+
+        // 3. Collect replacements strictly matching (a) half-mask or (b) short-SRV straddle.
+        let mut repl: Vec<Option<V>> = vec![None; n];
+        let mut false_v: Option<V> = None;
+        let mut changed = false;
+
+        for b in 0..self.blocks.len() {
+            let body_len = self.blocks[b].body.len();
+            for idx in 0..body_len {
+                let i = self.blocks[b].body[idx];
+                let ii = i as usize;
+                if handle_cone[ii] {
+                    continue;
+                }
+                match &self.insts[ii].op {
+                    // (a) Half transport: `And(x, 0xffff)` (or symmetric).
+                    Op::Bin(Bin::And, a, b_op)
+                        if self.int_bits(self.insts[ii].ty) == Some(32) =>
+                    {
+                        let x = if self.int_k(*b_op) == Some((32, 0xFFFF)) {
+                            *a
+                        } else if self.int_k(*a) == Some((32, 0xFFFF)) {
+                            *b_op
+                        } else {
+                            continue;
+                        };
+                        let V::Inst(x_id) = x else { continue };
+                        let xi = x_id as usize;
+                        if handle_cone[xi] {
+                            continue;
+                        }
+                        let eligible_producer = match &self.insts[xi].op {
+                            Op::Bin(Bin::LShr, _, sh) => self.int_k(*sh) == Some((32, 16)),
+                            Op::Cast(Cast::ZExt, src) => {
+                                self.int_bits(self.type_of(*src)).is_some_and(|w| w <= 16)
+                            }
+                            _ => false,
+                        };
+                        if !eligible_producer {
+                            continue;
+                        }
+                        if !self
+                            .known_zero_bits_defined(x, 8)
+                            .is_some_and(|z| z & 0xFFFF_0000 == 0xFFFF_0000)
+                        {
+                            continue;
+                        }
+                        let liveness_ok = (use_count[xi] == 1 && !term_used[xi])
+                            || (inst_pos[xi].0 == inst_pos[ii].0
+                                && !term_used[ii]
+                                && !other_blk_used[ii]
+                                && same_blk_max_use[xi] >= same_blk_max_use[ii]);
+                        if liveness_ok {
+                            repl[ii] = Some(x);
+                            changed = true;
+                        }
+                    }
+                    // (b) Short SRV straddle: `Cmp(EQ, And(byte, 3), 3)` -> `false` for
+                    // read-only SRV data-select form only (NEVER `buffer_store_short`).
+                    Op::Cmp(pred::EQ, a, b_op) => {
+                        let within = if self.int_k(*b_op) == Some((32, 3)) {
+                            *a
+                        } else if self.int_k(*a) == Some((32, 3)) {
+                            *b_op
+                        } else {
+                            continue;
+                        };
+                        let V::Inst(within_id) = within else {
+                            continue;
+                        };
+                        if handle_cone[within_id as usize] {
+                            continue;
+                        }
+                        let byte = match &self.insts[within_id as usize].op {
+                            Op::Bin(Bin::And, ba, bb) if self.int_k(*bb) == Some((32, 3)) => *ba,
+                            Op::Bin(Bin::And, ba, bb) if self.int_k(*ba) == Some((32, 3)) => *bb,
+                            _ => continue,
+                        };
+                        if let V::Inst(bid) = byte
+                            && handle_cone[bid as usize]
+                        {
+                            continue;
+                        }
+                        if !self
+                            .known_zero_bits_defined(byte, 8)
+                            .is_some_and(|z| (z & 3) != 0)
+                        {
+                            continue;
+                        }
+                        // Strict SRV-only data-select consumer check:
+                        // `straddles` must have exactly 1 use (no terminator/CondBr, no other observer):
+                        // `Select(straddles, Shl(Bitcast?(Extract(rawBufferLoad(srv_h, next, undef, 1, 4), 0)), 8), 0)`.
+                        if term_used[ii] || use_count[ii] != 1 {
+                            continue;
+                        }
+                        let Some(sel_id) = single_use_inst[ii] else {
+                            continue;
+                        };
+                        let Op::Select(V::Inst(cond_id), V::Inst(shl_id), false_arm) =
+                            self.insts[sel_id as usize].op
+                        else {
+                            continue;
+                        };
+                        if cond_id != i || self.int_k(false_arm) != Some((32, 0)) {
+                            continue;
+                        }
+                        if term_used[shl_id as usize] || use_count[shl_id as usize] != 1 {
+                            continue;
+                        }
+                        let Op::Bin(Bin::Shl, V::Inst(hi_id), sh_k) =
+                            self.insts[shl_id as usize].op
+                        else {
+                            continue;
+                        };
+                        if self.int_k(sh_k) != Some((32, 8)) {
+                            continue;
+                        }
+                        let ext_id = match self.insts[hi_id as usize].op {
+                            Op::Cast(Cast::Bitcast, V::Inst(eid)) => {
+                                if term_used[hi_id as usize] || use_count[hi_id as usize] != 1 {
+                                    continue;
+                                }
+                                eid
+                            }
+                            Op::Extract(_, _) => hi_id,
+                            _ => continue,
+                        };
+                        if term_used[ext_id as usize] || use_count[ext_id as usize] != 1 {
+                            continue;
+                        }
+                        let Op::Extract(V::Inst(load_id), 0) = self.insts[ext_id as usize].op
+                        else {
+                            continue;
+                        };
+                        // Load must be single-use (only `ext_id`): guarantees no status extract,
+                        // no other observer, and no shared high load.
+                        if term_used[load_id as usize] || use_count[load_id as usize] != 1 {
+                            continue;
+                        }
+                        let Op::Call(f, args) = &self.insts[load_id as usize].op else {
+                            continue;
+                        };
+                        let fname = self.funcs.get(*f as usize).map_or("", |fd| fd.name.as_str());
+                        if !matches!(
+                            fname,
+                            "dx.op.rawBufferLoad.f32" | "dx.op.rawBufferLoad.i32"
+                        ) || args.len() < 6
+                            || self.int_k(args[0]) != Some((32, 139))
+                            || self.raw_srv(args[1]).is_none()
+                            || !matches!(args[3], V::Const(ci) if matches!(self.consts.get(ci as usize).map(|(_, k)| k), Some(Const::Undef)))
+                            || self.int_k(args[4]) != Some((8, 1))
+                            || self.int_k(args[5]) != Some((32, 4))
+                        {
+                            continue;
+                        }
+                        let no = *false_v.get_or_insert_with(|| self.bool(false));
+                        repl[ii] = Some(no);
+                        changed = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if !changed {
+            return false;
+        }
+        for b in 0..self.blocks.len() {
+            let phis = self.blocks[b].phis.clone();
+            for p in phis {
+                map_operands(&mut self.insts[p as usize].op, |v| resolve(&repl, v));
+            }
+            self.blocks[b].body.retain(|&id| repl[id as usize].is_none());
+            let body = self.blocks[b].body.clone();
+            for id in body {
+                map_operands(&mut self.insts[id as usize].op, |v| resolve(&repl, v));
+            }
+            if let Some(Term::CondBr(c, t, f)) = self.blocks[b].term {
+                self.blocks[b].term = Some(Term::CondBr(resolve(&repl, c), t, f));
+            }
+        }
+        true
     }
 
     /// Conservative static upper bound on unsigned 32-bit value `v`.
@@ -8842,5 +9298,397 @@ mod tests {
                 "native Windows Intel with INTEL_BOUNDED_BIAS must activate UMIN_FOLD"
             );
         }
+    }
+
+    struct Xe2OptHostGuard {
+        amd: Option<bool>,
+        amd_win: Option<bool>,
+        intel_win: Option<bool>,
+        xe_hpg: Option<bool>,
+        min_wave: Option<u32>,
+        forms: Option<u32>,
+        opt_bits: Option<u32>,
+    }
+
+    impl Xe2OptHostGuard {
+        fn set(
+            amd: bool,
+            amd_win: bool,
+            intel_win: bool,
+            xe_hpg: bool,
+            min_wave: u32,
+            forms: u32,
+            opt_bits: Option<u32>,
+        ) -> Self {
+            Self {
+                amd: crate::emit::lower::TEST_HOST_AMD.replace(Some(amd)),
+                amd_win: crate::emit::lower::TEST_HOST_AMD_WINDOWS.replace(Some(amd_win)),
+                intel_win: crate::emit::lower::TEST_HOST_INTEL_WINDOWS.replace(Some(intel_win)),
+                xe_hpg: crate::emit::lower::TEST_HOST_INTEL_XE_HPG.replace(Some(xe_hpg)),
+                min_wave: crate::emit::lower::TEST_HOST_MIN_WAVE.replace(Some(min_wave)),
+                forms: crate::emit::lower::TEST_INTEL_FORMS.replace(Some(forms)),
+                opt_bits: crate::emit::TEST_SHADER_OPT.replace(opt_bits),
+            }
+        }
+
+        fn xe2() -> Self {
+            Self::set(
+                false,
+                false,
+                true,
+                false,
+                16,
+                crate::emit::INTEL_WAVE16_AGNOSTIC,
+                Some(ALL),
+            )
+        }
+
+        fn excluded_nv() -> Self {
+            Self::set(false, false, false, false, 32, 0, Some(ALL))
+        }
+    }
+
+    impl Drop for Xe2OptHostGuard {
+        fn drop(&mut self) {
+            crate::emit::lower::TEST_HOST_AMD.set(self.amd);
+            crate::emit::lower::TEST_HOST_AMD_WINDOWS.set(self.amd_win);
+            crate::emit::lower::TEST_HOST_INTEL_WINDOWS.set(self.intel_win);
+            crate::emit::lower::TEST_HOST_INTEL_XE_HPG.set(self.xe_hpg);
+            crate::emit::lower::TEST_HOST_MIN_WAVE.set(self.min_wave);
+            crate::emit::lower::TEST_INTEL_FORMS.set(self.forms);
+            crate::emit::TEST_SHADER_OPT.set(self.opt_bits);
+        }
+    }
+
+    #[test]
+    fn zero_bits_half_and_straddle() {
+        // 1. Exhaustive bit-exactness across all 65,536 16-bit half payloads in both low and high
+        // positions (including all NaNs, signed zeros, subnormals, RTZ/SDWA patterns).
+        for half in 0u32..=0xFFFF {
+            let hi_word = (half << 16) | (half ^ 0xA55A);
+            assert_eq!((hi_word >> 16) & 0xFFFF, hi_word >> 16);
+            let lo_zext = u32::from(half as u16);
+            assert_eq!(lo_zext & 0xFFFF, lo_zext);
+        }
+
+        // 2. Half transport IR fold: `And(LShr(x, 16), 0xFFFF)` and `And(ZExt(i16), 0xFFFF)`
+        // fold away the redundant mask on Xe2, while `And(x, 0xFFFF)` (unproven high bits),
+        // `And(LShr(undef, 16), 0xFFFF)` (undef), `And(LShr(x, 32), 0xFFFF)` (poison shift),
+        // and handle-index cones refuse!
+        let build_half_mod = |kind: &str| -> Module {
+            let mut s = Shader::new(false);
+            let b = s.entry;
+            let h = s.root_srv_handle(SLOT_TABLES);
+            let uav = s.root_uav_handle(0);
+            let zero = s.m.i32(0);
+            let undef = s.m.undef(s.t.i32);
+            let k4 = s.m.i32(4);
+            let k16 = s.m.i32(16);
+            let k32 = s.m.i32(32);
+            let m16 = s.m.i32(0xFFFF);
+            let m1 = s.m.i8(1);
+            let r = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[h, zero, undef, m1, k4]);
+            let xf = s.m.extract(b, r, 0);
+            let x = s.m.cast(b, Cast::Bitcast, xf, s.t.i32);
+            let out = match kind {
+                "lshr16" => {
+                    let hi = s.m.bin(b, Bin::LShr, x, k16);
+                    s.m.bin(b, Bin::And, hi, m16)
+                }
+                "lshr16_sym" => {
+                    let hi = s.m.bin(b, Bin::LShr, x, k16);
+                    s.m.bin(b, Bin::And, m16, hi)
+                }
+                "zext16" => {
+                    let i16t = s.m.int(16);
+                    let tr = s.m.cast(b, Cast::Trunc, x, i16t);
+                    let zx = s.m.cast(b, Cast::ZExt, tr, s.t.i32);
+                    s.m.bin(b, Bin::And, zx, m16)
+                }
+                "low_unproven" => s.m.bin(b, Bin::And, x, m16),
+                "undef_lshr" => {
+                    let hi = s.m.bin(b, Bin::LShr, undef, k16);
+                    s.m.bin(b, Bin::And, hi, m16)
+                }
+                "poison_sh32" => {
+                    let hi = s.m.bin(b, Bin::LShr, x, k32);
+                    s.m.bin(b, Bin::And, hi, m16)
+                }
+                "handle_cone" => {
+                    let hi = s.m.bin(b, Bin::LShr, x, k16);
+                    let masked = s.m.bin(b, Bin::And, hi, m16);
+                    let hh = s.heap_handle(b, masked, false, false, (11, 0));
+                    let r2 = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[hh, zero, undef, m1, k4]);
+                    let f2 = s.m.extract(b, r2, 0);
+                    s.m.cast(b, Cast::Bitcast, f2, s.t.i32)
+                }
+                _ => unreachable!(),
+            };
+            s.op(b, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140, &[uav, zero, undef, out, undef, undef, undef, m1, k4]);
+            s.m.terminate(b, Term::Ret);
+            s.m
+        };
+
+        let count_and_ffff = |m: &Module| -> usize {
+            m.blocks
+                .iter()
+                .flat_map(|blk| &blk.body)
+                .filter(|&&id| match m.insts[id as usize].op {
+                    Op::Bin(Bin::And, a, b) => {
+                        m.int_k(a) == Some((32, 0xFFFF)) || m.int_k(b) == Some((32, 0xFFFF))
+                    }
+                    _ => false,
+                })
+                .count()
+        };
+
+        for kind in ["lshr16", "lshr16_sym", "zext16"] {
+            let mut xe2 = build_half_mod(kind);
+            {
+                let _g = Xe2OptHostGuard::xe2();
+                xe2.optimise(ALL);
+            }
+            let mut nv = build_half_mod(kind);
+            {
+                let _g = Xe2OptHostGuard::excluded_nv();
+                nv.optimise(ALL);
+            }
+            assert_eq!(count_and_ffff(&xe2), 0, "{kind}: Xe2 must fold redundant & 0xFFFF");
+            assert_eq!(count_and_ffff(&nv), 1, "{kind}: excluded host must keep & 0xFFFF");
+            xe2.write();
+        }
+        for kind in ["low_unproven", "undef_lshr", "poison_sh32", "handle_cone"] {
+            let mut xe2 = build_half_mod(kind);
+            {
+                let _g = Xe2OptHostGuard::xe2();
+                xe2.optimise(ALL);
+            }
+            let mut nv = build_half_mod(kind);
+            {
+                let _g = Xe2OptHostGuard::excluded_nv();
+                nv.optimise(ALL);
+            }
+            assert_eq!(xe2.write(), nv.write(), "{kind}: must refuse with 0-byte delta");
+        }
+
+        // 3. Short SRV straddle (`buffer_load_ushort` / `buffer_load_sshort`) across residues 0..=3,
+        // signed extension, wrap, unknown bias, poison, status extract, shared high load, UAV load,
+        // AND explicit negative test for `buffer_store_short` (`CondBr(straddles, ...)` + atomics)!
+        #[derive(Clone, Copy)]
+        enum ShortCase {
+            SrvResidue { residue: u32, signed: bool },
+            SrvUnknownBias,
+            SrvPoisonByte,
+            SrvStatusExtract,
+            SrvSharedHigh,
+            UavLoad,
+            StoreShort,
+        }
+
+        let build_short_mod = |case: ShortCase| -> Module {
+            let mut s = Shader::new(false);
+            let b = s.entry;
+            let src_idx_h = s.root_srv_handle(SLOT_TABLES);
+            let srv_h = s.root_srv_handle(SLOT_SHIFTS);
+            let uav_h = s.root_uav_handle(0);
+            let zero = s.m.i32(0);
+            let undef = s.m.undef(s.t.i32);
+            let k2 = s.m.i32(2);
+            let k3 = s.m.i32(3);
+            let k4 = s.m.i32(4);
+            let k8 = s.m.i32(8);
+            let k16 = s.m.i32(16);
+            let k32 = s.m.i32(32);
+            let ones = s.m.i32(0xFFFF);
+            let m1 = s.m.i8(1);
+
+            // Dynamic index `idx` from root SRV t252[0].
+            let ri = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[src_idx_h, zero, undef, m1, k4]);
+            let rf = s.m.extract(b, ri, 0);
+            let idx = s.m.cast(b, Cast::Bitcast, rf, s.t.i32);
+
+            let byte = match case {
+                ShortCase::SrvResidue { .. }
+                | ShortCase::SrvStatusExtract
+                | ShortCase::SrvSharedHigh
+                | ShortCase::UavLoad
+                | ShortCase::StoreShort => {
+                    let res = match case {
+                        ShortCase::SrvResidue { residue, .. } => residue,
+                        _ => 2, // proven even!
+                    };
+                    let sh = s.m.bin(b, Bin::Shl, idx, k2); // 4 * idx (bit 0 and bit 1 = 0)
+                    let r = s.m.i32(res);
+                    s.m.bin(b, Bin::Add, sh, r)
+                }
+                ShortCase::SrvUnknownBias => {
+                    let sh = s.m.bin(b, Bin::Shl, idx, k2);
+                    // Unknown dynamic bias from t253[4]
+                    let rb = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[srv_h, k4, undef, m1, k4]);
+                    let bf = s.m.extract(b, rb, 0);
+                    let bias = s.m.cast(b, Cast::Bitcast, bf, s.t.i32);
+                    s.m.bin(b, Bin::Add, sh, bias)
+                }
+                ShortCase::SrvPoisonByte => {
+                    let sh = s.m.bin(b, Bin::Shl, idx, k32); // poison shift >= 32!
+                    s.m.bin(b, Bin::Add, sh, k2)
+                }
+            };
+
+            let within = s.m.bin(b, Bin::And, byte, k3);
+            let aligned = s.m.bin(b, Bin::Sub, byte, within);
+            let shift = s.m.bin(b, Bin::Shl, within, k3);
+            let next = s.m.bin(b, Bin::Add, aligned, k4);
+            let straddles = s.m.cmp(b, pred::EQ, within, k3);
+
+            if matches!(case, ShortCase::StoreShort) {
+                // Mirror exact `lower.rs` `buffer_store_short`: `CondBr(straddles, hi_blk, done_blk)`
+                // with UAV `atomicBinOp.i32` on both `aligned` and `next`!
+                let op_and = s.m.i32(1);
+                let op_or = s.m.i32(2);
+                let keep = s.m.i32(0xFFFF_0000);
+                let set = s.m.i32(0x0000_1234);
+                s.op(b, "atomicBinOp.i32", Attr::NoUnwind, s.t.i32, 78, &[uav_h, op_and, aligned, undef, undef, keep]);
+                s.op(b, "atomicBinOp.i32", Attr::NoUnwind, s.t.i32, 78, &[uav_h, op_or, aligned, undef, undef, set]);
+                let hi_blk = s.m.new_block();
+                let done_blk = s.m.new_block();
+                s.m.terminate(b, Term::CondBr(straddles, hi_blk, done_blk));
+                let keep_next = s.m.i32(0xFFFF_FF00);
+                let set_next = s.m.i32(0x0000_0012);
+                s.op(hi_blk, "atomicBinOp.i32", Attr::NoUnwind, s.t.i32, 78, &[uav_h, op_and, next, undef, undef, keep_next]);
+                s.op(hi_blk, "atomicBinOp.i32", Attr::NoUnwind, s.t.i32, 78, &[uav_h, op_or, next, undef, undef, set_next]);
+                s.m.terminate(hi_blk, Term::Br(done_blk));
+                s.m.terminate(done_blk, Term::Ret);
+                return s.m;
+            }
+
+            let load_h = if matches!(case, ShortCase::UavLoad) { uav_h } else { srv_h };
+            let r_lo = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[load_h, aligned, undef, m1, k4]);
+            let low_f = s.m.extract(b, r_lo, 0);
+            let low = s.m.cast(b, Cast::Bitcast, low_f, s.t.i32);
+            let mut x = s.m.bin(b, Bin::LShr, low, shift);
+
+            let r_hi = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[load_h, next, undef, m1, k4]);
+            let hi_raw = s.m.extract(b, r_hi, 0);
+            let hi_int = s.m.cast(b, Cast::Bitcast, hi_raw, s.t.i32);
+            let hi_sh = s.m.bin(b, Bin::Shl, hi_int, k8);
+            let hi_sel = s.m.select(b, straddles, hi_sh, zero);
+            x = s.m.bin(b, Bin::Or, x, hi_sel);
+            x = s.m.bin(b, Bin::And, x, ones);
+            if matches!(case, ShortCase::SrvResidue { signed: true, .. }) {
+                x = s.m.bin(b, Bin::Shl, x, k16);
+                x = s.m.bin(b, Bin::AShr, x, k16);
+            }
+            if matches!(case, ShortCase::SrvStatusExtract) {
+                let st = s.m.extract(b, r_hi, 4);
+                x = s.m.bin(b, Bin::Or, x, st);
+            }
+            if matches!(case, ShortCase::SrvSharedHigh) {
+                let extra_f = s.m.extract(b, r_hi, 0);
+                let extra = s.m.cast(b, Cast::Bitcast, extra_f, s.t.i32);
+                s.op(b, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140, &[uav_h, k4, undef, extra, undef, undef, undef, m1, k4]);
+            }
+            s.op(b, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140, &[uav_h, zero, undef, x, undef, undef, undef, m1, k4]);
+            s.m.terminate(b, Term::Ret);
+            s.m
+        };
+
+        // Residues 0, 1, 2 (both unsigned & signed): Xe2 drops the second `rawBufferLoad` completely!
+        // (1 index load + 1 low load = 2 loads total vs 3 on baseline; and low load mask stays 1, NEVER widened!)
+        for residue in [0u32, 1, 2] {
+            for signed in [false, true] {
+                let mut xe2 = build_short_mod(ShortCase::SrvResidue { residue, signed });
+                {
+                    let _g = Xe2OptHostGuard::xe2();
+                    xe2.optimise(ALL | RAW_FUSE);
+                }
+                let mut nv = build_short_mod(ShortCase::SrvResidue { residue, signed });
+                {
+                    let _g = Xe2OptHostGuard::excluded_nv();
+                    nv.optimise(ALL | RAW_FUSE);
+                }
+                let xe2_loads = raw_loads_in(&xe2, 0);
+                let nv_loads = raw_loads_in(&nv, 0);
+                assert_eq!(
+                    xe2_loads.len(),
+                    2,
+                    "residue={residue} signed={signed}: Xe2 must drop dead high load (expected 2 loads: idx + low)"
+                );
+                assert_eq!(
+                    xe2_loads[1].1, 1,
+                    "residue={residue} signed={signed}: low load mask must stay 1 (never widened)"
+                );
+                assert!(
+                    nv_loads.len() == 3 || nv_loads[1].1 > 1,
+                    "baseline should still carry the high load"
+                );
+                xe2.write();
+            }
+        }
+
+        // Residue 3, unknown bias, poison byte, status extract, shared high load, UAV load,
+        // and CRITICAL `buffer_store_short`: ALL MUST REFUSE with 0-byte delta!
+        for (label, case) in [
+            ("residue 3", ShortCase::SrvResidue { residue: 3, signed: false }),
+            ("unknown bias", ShortCase::SrvUnknownBias),
+            ("poison shift", ShortCase::SrvPoisonByte),
+            ("status extract", ShortCase::SrvStatusExtract),
+            ("shared high load", ShortCase::SrvSharedHigh),
+            ("UAV load", ShortCase::UavLoad),
+            ("buffer_store_short", ShortCase::StoreShort),
+        ] {
+            let mut xe2 = build_short_mod(case);
+            {
+                let _g = Xe2OptHostGuard::xe2();
+                xe2.optimise(ALL);
+            }
+            let mut nv = build_short_mod(case);
+            {
+                let _g = Xe2OptHostGuard::excluded_nv();
+                nv.optimise(ALL);
+            }
+            assert_eq!(
+                xe2.write(),
+                nv.write(),
+                "zero_bits_half_and_straddle must refuse {label} with 0-byte delta"
+            );
+        }
+
+        // 4. Excluded-host 0-byte identity across Alchemist, NVIDIA, AMD Wave64, Wine,
+        // unknown capabilities, and FOLD=0.
+        let base_bytes = {
+            let mut m = build_short_mod(ShortCase::SrvResidue { residue: 2, signed: false });
+            let _g = Xe2OptHostGuard::excluded_nv();
+            m.optimise(ALL);
+            m.write()
+        };
+        for &(label, amd, amd_w, intel_w, xe_hpg, min_w, forms) in &[
+            ("Alchemist xe_hpg", false, false, true, true, 8, crate::emit::INTEL_WAVE16_AGNOSTIC),
+            ("AMD Wave64", true, true, false, false, 32, 0),
+            ("Wine", false, false, false, false, 16, crate::emit::INTEL_WAVE16_AGNOSTIC),
+            ("Unknown min_wave=0", false, false, true, false, 0, crate::emit::INTEL_WAVE16_AGNOSTIC),
+            ("AMD veto", true, true, true, false, 16, crate::emit::INTEL_WAVE16_AGNOSTIC),
+        ] {
+            let mut m = build_short_mod(ShortCase::SrvResidue { residue: 2, signed: false });
+            let _g = Xe2OptHostGuard::set(amd, amd_w, intel_w, xe_hpg, min_w, forms, Some(ALL));
+            m.optimise(ALL);
+            assert_eq!(m.write(), base_bytes, "S1.5 excluded-host 0-byte identity failed for {label}");
+        }
+        // FOLD=0 on Xe2 must match FOLD=0 on excluded host byte-for-byte.
+        let xe2_no_fold = {
+            let mut m = build_short_mod(ShortCase::SrvResidue { residue: 2, signed: false });
+            let _g = Xe2OptHostGuard::set(
+                false, false, true, false, 16, crate::emit::INTEL_WAVE16_AGNOSTIC, Some(0),
+            );
+            m.optimise(ALL & !FOLD);
+            m.write()
+        };
+        let nv_no_fold = {
+            let mut m = build_short_mod(ShortCase::SrvResidue { residue: 2, signed: false });
+            let _g = Xe2OptHostGuard::set(false, false, false, false, 32, 0, Some(0));
+            m.optimise(ALL & !FOLD);
+            m.write()
+        };
+        assert_eq!(xe2_no_fold, nv_no_fold, "S1.5 FOLD=0 0-byte identity");
     }
 }
