@@ -3621,6 +3621,36 @@ impl Module {
         (self.int_k(two) == Some((32, 2)) && self.capped_at(idx, SLOT_STRIDES_COUNT - 1)? == word).then_some(max)
     }
 
+    /// Bounded upper value for S1.7 dynamic pair proofs: delegates to [`Self::known_u32_max`]
+    /// and additionally handles checked `Mul` for `index * stride` dynamic bases without
+    /// changing excluded-host behavior.
+    fn dyn_pair_u32_max(&self, v: V, depth: u32) -> Option<u32> {
+        if let Some(m) = self.known_u32_max(v, depth) {
+            return Some(m);
+        }
+        if depth == 0 {
+            return None;
+        }
+        let V::Inst(id) = v else { return None };
+        let inst = self.insts.get(id as usize)?;
+        if self.int_bits(inst.ty) != Some(32) {
+            return None;
+        }
+        match inst.op {
+            Op::Bin(Bin::Mul, a, b) => {
+                let ma = self.dyn_pair_u32_max(a, depth - 1)?;
+                let mb = self.dyn_pair_u32_max(b, depth - 1)?;
+                ma.checked_mul(mb)
+            }
+            Op::Bin(Bin::Add, a, b) => {
+                let ma = self.dyn_pair_u32_max(a, depth - 1)?;
+                let mb = self.dyn_pair_u32_max(b, depth - 1)?;
+                ma.checked_add(mb)
+            }
+            _ => None,
+        }
+    }
+
     fn bounded_bias(&self, handle: V, offset: V, limits: HeapLimits) -> Option<BiasProof> {
         const LIMIT: u32 = 0x7fff_ffc0;
         let V::Inst(clamp) = offset else { return None };
@@ -3895,6 +3925,120 @@ impl Module {
             }
         }
 
+        // S1.7: record dynamic-pair proofs on ORIGINAL trees BEFORE `proofs` mutates clamps!
+        // Gated on `intel_xe2_idiom_gate()` so excluded hosts do zero work and produce 0-byte delta.
+        #[derive(Clone, Copy)]
+        struct DynBiasInfo {
+            func: u32,
+            handle: V,
+            root_a: V,
+            delta_a: u32,
+            max_a: u32,
+            bias: V,
+            orig_off: V,
+            clamp: u32,
+            sel: u32,
+            carry: u32,
+            sum: u32,
+            add_a: Option<u32>,
+            carry_uses_base: bool,
+        }
+        let mut dyn_info: FxHashMap<u32, DynBiasInfo> = FxHashMap::default();
+        let xe2_dyn_pair = limits.is_some() && crate::emit::lower::intel_xe2_idiom_gate();
+        if xe2_dyn_pair {
+            let limits = limits.expect("checked");
+            for id in 0..n_insts {
+                if cand_width[id] != 1
+                    || !has_data_use[id]
+                    || bad_use[id]
+                    || self.class(effects, id as u32) != Effect::Reads
+                {
+                    continue;
+                }
+                let Op::Call(func, args) = &self.insts[id].op else {
+                    continue;
+                };
+                if self.int_k(args[5]) != Some((32, 4)) {
+                    continue;
+                }
+                let orig_off = args[2];
+                let V::Inst(clamp) = orig_off else { continue };
+                let Some(&[V::Inst(sel), lim_v]) = self.dx_args(orig_off, "dx.op.binary.i32", 40)
+                else {
+                    continue;
+                };
+                if self.int_k(lim_v) != Some((32, 0x7FFF_FFC0)) {
+                    continue;
+                }
+                let Op::Select(V::Inst(carry), base, V::Inst(sum)) = self.insts[sel as usize].op
+                else {
+                    continue;
+                };
+                let Op::Cmp(pred::IULT, lhs, rhs) = self.insts[carry as usize].op else {
+                    continue;
+                };
+                let Op::Bin(Bin::Add, sa, sb) = self.insts[sum as usize].op else {
+                    continue;
+                };
+                if lhs != V::Inst(sum) || (rhs != sa && rhs != sb) || (base != sa && base != sb) {
+                    continue;
+                }
+                let bias = if sa == base { sb } else { sa };
+                let carry_uses_base = rhs == base;
+                // Strictly direct ResourceHeap raw SRV provenance (refuses table/mixed `Select`,
+                // sentinel `0x80`, RTAS, UAV, and unknown handles).
+                if !matches!(self.defining_op(bias), Some(Op::Cast(Cast::Bitcast, _)))
+                    || self.raw_bias_max(args[1], bias, limits) != Some(12)
+                {
+                    continue;
+                }
+                // Dynamic base only (constant bases belong to generic `proofs`/`buckets`).
+                if self.int_k(base).is_some() {
+                    continue;
+                }
+                let (root_a, delta_a, add_a) = match base {
+                    V::Inst(aid) => match self.insts[aid as usize].op {
+                        Op::Bin(Bin::Add, x, y) => match (self.int_k(x), self.int_k(y)) {
+                            (None, Some((32, c))) if c > 0 && c % 4 == 0 => {
+                                (x, c as u32, Some(aid))
+                            }
+                            (Some((32, c)), None) if c > 0 && c % 4 == 0 => {
+                                (y, c as u32, Some(aid))
+                            }
+                            _ => (base, 0, None),
+                        },
+                        _ => (base, 0, None),
+                    },
+                    _ => continue,
+                };
+                // `root_a` must be dword-aligned with a proven finite upper bound (fail closed).
+                if self.known_zero_bits(root_a, 8) & 3 != 3 {
+                    continue;
+                }
+                let Some(max_a) = self.dyn_pair_u32_max(root_a, 8) else {
+                    continue;
+                };
+                dyn_info.insert(
+                    id as u32,
+                    DynBiasInfo {
+                        func: *func,
+                        handle: args[1],
+                        root_a,
+                        delta_a,
+                        max_a,
+                        bias,
+                        orig_off,
+                        clamp,
+                        sel,
+                        carry,
+                        sum,
+                        add_a,
+                        carry_uses_base,
+                    },
+                );
+            }
+        }
+
         // A range holds only for this raw SRV and its own shift. Don't teach
         // known_u32_max a global bound on all uses of the t253 word.
         let mut proofs = FxHashMap::default();
@@ -3923,6 +4067,28 @@ impl Module {
         if eligible_count < 2 {
             return !proofs.is_empty();
         }
+
+        // Module-wide use counts for S1.7 single-use second-address-chain verification.
+        let (dyn_use_count, dyn_term_used) = if dyn_info.len() >= 2 {
+            let mut uc = vec![0u32; n_insts];
+            let mut tu = vec![false; n_insts];
+            for blk in &self.blocks {
+                for &id in blk.phis.iter().chain(&blk.body) {
+                    visit_operands(&self.insts[id as usize].op, |v| {
+                        if let V::Inst(u) = v {
+                            uc[u as usize] = uc[u as usize].saturating_add(1);
+                        }
+                    });
+                }
+                if let Some(Term::CondBr(V::Inst(u), ..)) = blk.term {
+                    tu[u as usize] = true;
+                    uc[u as usize] = uc[u as usize].saturating_add(1);
+                }
+            }
+            (uc, tu)
+        } else {
+            (Vec::new(), Vec::new())
+        };
 
         // 2. Dominator-tree Euler tour + instruction def positions for O(1) dominance checks.
         let tree = self.dominator_tree();
@@ -4153,6 +4319,11 @@ impl Module {
         let mut buckets: Vec<Vec<LoadCand>> = Vec::new();
         let mut bucket_map: FxHashMap<(u32, V, Option<V>), usize> = FxHashMap::default();
         let mut block_plans: Vec<FusionPlan> = Vec::new();
+        let mut dyn_paired = if dyn_info.len() >= 2 {
+            vec![false; n_insts]
+        } else {
+            Vec::new()
+        };
 
         for b in 0..n_blocks {
             if tin[b] == usize::MAX || self.blocks[b].body.len() < 2 {
@@ -4162,6 +4333,132 @@ impl Module {
             buckets.clear();
             bucket_map.clear();
             block_plans.clear();
+
+            // S1.7: match proven contiguous dynamic biased pairs BEFORE generic buckets,
+            // anchoring mask-3 at the first existing capped address and excluding both IDs
+            // from generic buckets so neither double-fuses.
+            if !dyn_paired.is_empty() {
+                let body = &self.blocks[b].body;
+                for pos1 in 0..body.len() {
+                    let id1 = body[pos1];
+                    if dyn_paired[id1 as usize] {
+                        continue;
+                    }
+                    let Some(&info1) = dyn_info.get(&id1) else {
+                        continue;
+                    };
+                    let Some(next_delta) = info1.delta_a.checked_add(4) else {
+                        continue;
+                    };
+                    if u64::from(info1.max_a) + u64::from(info1.delta_a) + 4 + 12
+                        > 0x7FFF_FFC0u64
+                    {
+                        continue;
+                    }
+                    let max_pos2 = (pos1 + RAW_FUSE_MAX_WINDOW).min(body.len() - 1);
+                    for pos2 in (pos1 + 1)..=max_pos2 {
+                        let id2 = body[pos2];
+                        if self.class(effects, id2) == Effect::Writes {
+                            break;
+                        }
+                        if !dyn_paired[id2 as usize]
+                            && let Some(&info2) = dyn_info.get(&id2)
+                            && info2.func == info1.func
+                            && info2.handle == info1.handle
+                            && info2.root_a == info1.root_a
+                            && info2.bias == info1.bias
+                            && info2.delta_a == next_delta
+                        {
+                            // Verify second load's address chain is strictly single-use
+                            // (all address nodes die when `id2` is fused; non-increasing peak live).
+                            let add2_ok = match info2.add_a {
+                                Some(aid) => {
+                                    // `a2` is used by `sum2`, `sel2`, and optionally `carry2`
+                                    // (or only `sum2` if `proofs` already rewrote `clamp2` -> `sum2`,
+                                    // while `sel2`/`carry2` still reference `a2` until DCE).
+                                    let expected = if info2.carry_uses_base { 3 } else { 2 };
+                                    !dyn_term_used[aid as usize]
+                                        && dyn_use_count[aid as usize] == expected
+                                        && Some(aid) != info1.add_a
+                                }
+                                None => false,
+                            };
+                            let sum2_expected = if proofs.contains_key(&id2) { 3 } else { 2 };
+                            let sel2_expected = if proofs.contains_key(&id2) { 0 } else { 1 };
+                            let chain2_single = add2_ok
+                                && !dyn_term_used[info2.clamp as usize]
+                                && dyn_use_count[info2.clamp as usize] == 1
+                                && !dyn_term_used[info2.sel as usize]
+                                && dyn_use_count[info2.sel as usize] == sel2_expected
+                                && !dyn_term_used[info2.carry as usize]
+                                && dyn_use_count[info2.carry as usize] == 1
+                                && !dyn_term_used[info2.sum as usize]
+                                && dyn_use_count[info2.sum as usize] == sum2_expected
+                                && info2.clamp != info1.clamp
+                                && info2.sel != info1.sel
+                                && info2.carry != info1.carry
+                                && info2.sum != info1.sum;
+
+                            // Contiguous address/extract sequence check: every instruction between
+                            // `pos1` and `pos2` must be either `id1`'s own extract/bitcast OR a
+                            // node in `info2`'s own single-use address chain (forbids intervening
+                            // sends, calls, guards, writes, barriers, and early consumers of `id1`).
+                            let is_info2_addr = |mid: u32| {
+                                mid == info2.clamp
+                                    || mid == info2.sel
+                                    || mid == info2.carry
+                                    || mid == info2.sum
+                                    || info2.add_a == Some(mid)
+                            };
+                            let is_id1_unpack = |mid: u32| match self.insts[mid as usize].op {
+                                Op::Extract(V::Inst(s), 0) => s == id1,
+                                Op::Cast(Cast::Bitcast, V::Inst(e)) => {
+                                    matches!(self.insts[e as usize].op, Op::Extract(V::Inst(s), 0) if s == id1)
+                                }
+                                _ => false,
+                            };
+                            let contiguous = chain2_single
+                                && (pos1 + 1..pos2).all(|m| {
+                                    let mid = body[m];
+                                    is_id1_unpack(mid) || is_info2_addr(mid)
+                                });
+                            if contiguous {
+                                let Op::Call(_, anchor_args) = &self.insts[id1 as usize].op else {
+                                    unreachable!()
+                                };
+                                block_plans.push(FusionPlan {
+                                    anchor_pos: pos1,
+                                    func: info1.func,
+                                    ty: self.insts[id1 as usize].ty,
+                                    opcode: anchor_args[0],
+                                    handle: info1.handle,
+                                    elem_off: anchor_args[3],
+                                    base: Some(info1.orig_off),
+                                    min_off: 0,
+                                    anchor_reuse_off: Some(info1.orig_off),
+                                    fused_mask: 3,
+                                    members: vec![(id1, 0), (id2, 1)],
+                                });
+                                dyn_paired[id1 as usize] = true;
+                                dyn_paired[id2 as usize] = true;
+                                break;
+                            }
+                        }
+                        // If `id2` is an intervening send (any Call other than `UMin` clamp,
+                        // Load, Store, AtomicRmw, CmpXchg), stop searching forward for `id1`.
+                        let stops_window = match &self.insts[id2 as usize].op {
+                            Op::Load(_) | Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => {
+                                true
+                            }
+                            Op::Call(f, args) => self.match_umin_const(*f, args).is_none(),
+                            _ => false,
+                        };
+                        if stops_window {
+                            break;
+                        }
+                    }
+                }
+            }
 
             for (pos, &id) in self.blocks[b].body.iter().enumerate() {
                 if self.class(effects, id) == Effect::Writes {
@@ -4173,6 +4470,9 @@ impl Module {
                         &mut bucket_map,
                         &mut block_plans,
                     );
+                    continue;
+                }
+                if !dyn_paired.is_empty() && dyn_paired[id as usize] {
                     continue;
                 }
                 let width = cand_width[id as usize];
@@ -9690,5 +9990,285 @@ mod tests {
             m.write()
         };
         assert_eq!(xe2_no_fold, nv_no_fold, "S1.5 FOLD=0 0-byte identity");
+    }
+
+    /// Thread-safe variant of `biased_view` that builds `createHandleFromHeap` + `annotateHandle`
+    /// with explicit `LIMITS.heap` without reading the process-global `VIEW_LIMIT` atomic, so
+    /// parallel test runs cannot race with tests that temporarily mutate `set_view_heap_limit`.
+    fn biased_view_isolated(mixed: bool) -> (Shader, V, V) {
+        let mut s = Shader::new(false);
+        let b = s.entry;
+        let (zero, two, four, five, top) = (s.m.i32(0), s.m.i32(2), s.m.i32(4), s.m.i32(5), s.m.i32(31));
+        let root = s.root_srv_handle(if mixed { SLOT_TABLES } else { 0 });
+        let src = dword(&mut s, root, zero);
+        let (word, slot, fed) = if mixed {
+            let high = s.m.bin(b, Bin::LShr, src, top);
+            let tag = s.m.cmp(b, pred::NE, high, zero);
+            let heap = s.m.i32(LIMITS.title + 1);
+            let slot = s.m.select(b, tag, heap, src);
+            (src, slot, Some((tag, s.m.bin(b, Bin::Shl, src, four))))
+        } else {
+            let index = s.m.bin(b, Bin::LShr, src, five);
+            let slot = capped(&mut s, index, LIMITS.title);
+            (slot, slot, None)
+        };
+        let heap = capped(&mut s, slot, LIMITS.heap);
+        let no = s.m.bool(false);
+        let raw_h = s.op(b, "createHandleFromHeap", Attr::ReadNone, s.t.handle, 218, &[heap, no, no]);
+        let res_props = s.m.named_struct("dx.types.ResourceProperties", vec![s.t.i32, s.t.i32]);
+        let k11 = s.m.i32(11);
+        let props = s.m.aggregate(res_props, &[k11, zero]);
+        let h = s.op(b, "annotateHandle", Attr::ReadNone, s.t.handle, 216, &[raw_h, props]);
+        let shifts = s.root_srv_handle(SLOT_SHIFTS);
+        let index = capped(&mut s, word, crate::emit::shader::SLOT_STRIDES_COUNT - 1);
+        let byte = s.m.bin(b, Bin::Shl, index, two);
+        let shift = dword(&mut s, shifts, byte);
+        let bias = fed.map_or(shift, |(tag, offset)| s.m.select(b, tag, offset, shift));
+        (s, h, bias)
+    }
+
+    #[test]
+    fn raw_dynamic_pair_once() {
+        // Exact arithmetic check across all raw biases {0, 4, 8, 12} up to threshold `0x7fffffc0 - 16`.
+        for &bias in &[0u32, 4, 8, 12] {
+            for &a in &[0u32, 4, 100, 0x7FFF_FFA8, 0x7FFF_FFB0] {
+                assert_eq!(a & 3, 0);
+                let s1 = a.checked_add(bias).unwrap();
+                let a2 = a.checked_add(4).unwrap();
+                let s2 = a2.checked_add(bias).unwrap();
+                assert!(s1 <= 0x7FFF_FFC0);
+                assert!(s2 <= 0x7FFF_FFC0);
+                assert_eq!(s2, s1 + 4);
+                assert!(u64::from(s2) + 4 <= u64::from(u32::MAX));
+            }
+        }
+
+        // Helper: builds a direct-raw-heap dynamic biased pair `(A, A + 4)` with configurable
+        // base bound, alignment, bias mode, handle, intervening ops, status, and generic overlap.
+        #[derive(Clone, Copy)]
+        enum DynPairCase {
+            AtThreshold,          // max(A) = 0x7fffffc0 - 16 (ACCEPTED -> mask 3)
+            OverThresholdPlus4,   // max(A) = 0x7fffffc0 - 12 (REJECTED)
+            IndexTimesStride12,   // UMin(idx, 1000) * 12 (ACCEPTED -> mask 3)
+            MixedTableBias,       // biased_view(true) Op::Select bias (REJECTED)
+            Sentinel0x80,         // SHIFT_STRUCTURE 0x80 constant bias (REJECTED)
+            UnalignedA,           // UMin(idx, 1000) not dword-aligned (REJECTED)
+            UnboundedA,           // idx << 2 with no upper bound (REJECTED)
+            DifferentHandles,     // h1 vs h2 (REJECTED)
+            Gap8Bytes,            // A and A + 8 (non-adjacent -> REJECTED)
+            StatusExtract,        // extract(r2, 4) residency status (REJECTED)
+            InterveningWrite,     // rawBufferStore between load1 and load2 (REJECTED)
+            InterveningBarrier,   // barrier between load1 and load2 (REJECTED)
+            InterveningSend,      // unrelated rawBufferLoad between load1 and load2 (REJECTED)
+            EarlyConsumer,        // xor(x1, 7) between load1 and load2 (REJECTED)
+            SharedSecondAddr,     // Add(A, 4) also stored externally (REJECTED)
+            GenericOverlap,       // constant 112/116 + dynamic A/A+4 in same block (each fuses ONCE)
+        }
+
+        let build_case = |case: DynPairCase| -> Module {
+            let mixed = matches!(case, DynPairCase::MixedTableBias);
+            let (mut s, h, raw_bias) = biased_view_isolated(mixed);
+            let b = s.entry;
+            let k2 = s.m.i32(2);
+            let k4 = s.m.i32(4);
+            let k8 = s.m.i32(8);
+            let k12 = s.m.i32(12);
+            let zero = s.m.i32(0);
+            let undef = s.m.undef(s.t.i32);
+            let m1 = s.m.i8(1);
+            let uav = s.root_uav_handle(0);
+            let idx_srv = s.root_srv_handle(1);
+            let idx = dword(&mut s, idx_srv, zero);
+
+            let bias = match case {
+                DynPairCase::Sentinel0x80 => s.m.i32(crate::emit::SHIFT_STRUCTURE),
+                _ => raw_bias,
+            };
+
+            let base_a = match case {
+                DynPairCase::AtThreshold | DynPairCase::GenericOverlap => {
+                    // max = (0x7fffffc0 - 16) = 0x7fffffb0 = 0x1fffffec << 2
+                    let c = capped(&mut s, idx, 0x1FFF_FFEC);
+                    s.m.bin(b, Bin::Shl, c, k2)
+                }
+                DynPairCase::OverThresholdPlus4 => {
+                    // max = 0x7fffffb4 (+4 above threshold!)
+                    let c = capped(&mut s, idx, 0x1FFF_FFED);
+                    s.m.bin(b, Bin::Shl, c, k2)
+                }
+                DynPairCase::IndexTimesStride12 => {
+                    let c = capped(&mut s, idx, 1000);
+                    s.m.bin(b, Bin::Mul, c, k12)
+                }
+                DynPairCase::UnalignedA => capped(&mut s, idx, 1000),
+                DynPairCase::UnboundedA => s.m.bin(b, Bin::Shl, idx, k2),
+                _ => {
+                    let c = capped(&mut s, idx, 1000);
+                    s.m.bin(b, Bin::Shl, c, k2)
+                }
+            };
+
+            let h2 = if matches!(case, DynPairCase::DifferentHandles) {
+                s.root_srv_handle(2)
+            } else {
+                h
+            };
+
+            // Optional generic constant-base pair (112, 116) before dynamic pair.
+            let mut acc = zero;
+            if matches!(case, DynPairCase::GenericOverlap) {
+                for off_c in [112u32, 116] {
+                    let bk = s.m.i32(off_c);
+                    let sel = guarded(&mut s, bk, bias, false);
+                    let x = dword(&mut s, h, sel);
+                    acc = s.m.bin(b, Bin::Xor, acc, x);
+                }
+            }
+
+            // Load 1 at `A`.
+            let sel1 = guarded(&mut s, base_a, bias, false);
+            let r1 = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[h, sel1, undef, m1, k4]);
+            let f1 = s.m.extract(b, r1, 0);
+            let x1 = s.m.cast(b, Cast::Bitcast, f1, s.t.i32);
+
+            let mut early_val = zero;
+            match case {
+                DynPairCase::InterveningWrite => {
+                    s.op(b, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140, &[uav, k8, undef, zero, undef, undef, undef, m1, k4]);
+                }
+                DynPairCase::InterveningBarrier => {
+                    let mode = s.m.i32(1);
+                    s.op(b, "barrier", Attr::NoDuplicate, s.t.void, 80, &[mode]);
+                }
+                DynPairCase::InterveningSend => {
+                    let other_srv = s.root_srv_handle(3);
+                    early_val = dword(&mut s, other_srv, k4);
+                }
+                DynPairCase::EarlyConsumer => {
+                    let k7 = s.m.i32(7);
+                    early_val = s.m.bin(b, Bin::Xor, x1, k7);
+                }
+                _ => {}
+            }
+
+            // Load 2 at `A + 4` (or `A + 8` for gap rejection).
+            let step = if matches!(case, DynPairCase::Gap8Bytes) { k8 } else { k4 };
+            let a2 = s.m.bin(b, Bin::Add, base_a, step);
+            let sel2 = guarded(&mut s, a2, bias, false);
+            let r2 = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[h2, sel2, undef, m1, k4]);
+            let f2 = s.m.extract(b, r2, 0);
+            let mut x2 = s.m.cast(b, Cast::Bitcast, f2, s.t.i32);
+            if matches!(case, DynPairCase::StatusExtract) {
+                let st = s.m.extract(b, r2, 4);
+                x2 = s.m.bin(b, Bin::Or, x2, st);
+            }
+            if matches!(case, DynPairCase::SharedSecondAddr) {
+                s.op(b, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140, &[uav, k4, undef, a2, undef, undef, undef, m1, k4]);
+            }
+
+            let out = s.m.bin(b, Bin::Xor, x1, x2);
+            let out = s.m.bin(b, Bin::Xor, out, early_val);
+            let out = s.m.bin(b, Bin::Xor, out, acc);
+            s.op(b, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140, &[uav, zero, undef, out, undef, undef, undef, m1, k4]);
+            s.m.terminate(b, Term::Ret);
+            s.m
+        };
+
+        let run_opt = |case: DynPairCase, xe2: bool| -> Module {
+            let mut m = build_case(case);
+            {
+                let _g = if xe2 { Xe2OptHostGuard::xe2() } else { Xe2OptHostGuard::excluded_nv() };
+                m.optimise(ALL & !DEAD);
+                let effects = m.effects();
+                m.fuse_raw_loads(&effects, Some(LIMITS));
+                m.optimise(DEAD);
+            }
+            m
+        };
+
+        // 1. Positive cases: AtThreshold (0x7fffffc0 - 16) and IndexTimesStride12 fuse to 1 mask-3 load!
+        for (label, case) in [
+            ("AtThreshold", DynPairCase::AtThreshold),
+            ("IndexTimesStride12", DynPairCase::IndexTimesStride12),
+        ] {
+            let xe2 = run_opt(case, true);
+            let nv = run_opt(case, false);
+            let x_loads = raw_loads_in(&xe2, 0);
+            let n_loads = raw_loads_in(&nv, 0);
+            // Expected loads on Xe2: src, t253, idx, + 1 fused mask-3 load = 4 loads (vs 5 on NV).
+            assert_eq!(x_loads.len(), 4, "{label}: expected 4 raw loads (1 fused mask-3), got {x_loads:?}");
+            assert_eq!(n_loads.len(), 5, "{label}: baseline should have 5 raw loads (2 mask-1), got {n_loads:?}");
+            assert_eq!(x_loads[3].1, 3, "{label}: fused load must have mask=3");
+            assert_eq!(x_loads[3].2, 4, "{label}: fused load must have align=4");
+            xe2.write();
+        }
+
+        // 2. Generic overlap: constant 112/116 fuses to 1 mask-3 via generic buckets,
+        // AND dynamic A/A+4 fuses to 1 mask-3 via S1.7 (neither double-fuses!).
+        {
+            let xe2 = run_opt(DynPairCase::GenericOverlap, true);
+            let nv = run_opt(DynPairCase::GenericOverlap, false);
+            let x_loads = raw_loads_in(&xe2, 0);
+            let n_loads = raw_loads_in(&nv, 0);
+            // Xe2: src, t253, idx, const-fused(mask=3), dyn-fused(mask=3) = 5 loads (vs 6 on NV).
+            assert_eq!(x_loads.len(), 5, "GenericOverlap xe2 loads: {x_loads:?}");
+            assert_eq!(n_loads.len(), 6, "GenericOverlap nv loads: {n_loads:?}");
+            assert_eq!(x_loads.iter().filter(|l| l.1 == 3).count(), 2, "must have exactly 2 mask-3 fused loads");
+            xe2.write();
+        }
+
+        // 3. Negative / rejection cases: ALL must refuse with 0-byte delta vs excluded host!
+        for (label, case) in [
+            ("OverThresholdPlus4", DynPairCase::OverThresholdPlus4),
+            ("MixedTableBias", DynPairCase::MixedTableBias),
+            ("Sentinel0x80", DynPairCase::Sentinel0x80),
+            ("UnalignedA", DynPairCase::UnalignedA),
+            ("UnboundedA", DynPairCase::UnboundedA),
+            ("DifferentHandles", DynPairCase::DifferentHandles),
+            ("Gap8Bytes", DynPairCase::Gap8Bytes),
+            ("StatusExtract", DynPairCase::StatusExtract),
+            ("InterveningWrite", DynPairCase::InterveningWrite),
+            ("InterveningBarrier", DynPairCase::InterveningBarrier),
+            ("InterveningSend", DynPairCase::InterveningSend),
+            ("EarlyConsumer", DynPairCase::EarlyConsumer),
+            ("SharedSecondAddr", DynPairCase::SharedSecondAddr),
+        ] {
+            let xe2 = run_opt(case, true);
+            let nv = run_opt(case, false);
+            assert_eq!(
+                xe2.write(),
+                nv.write(),
+                "raw_dynamic_pair_once must reject {label} with 0-byte delta"
+            );
+        }
+
+        // 4. Excluded-host 0-byte identity across Alchemist, NVIDIA, AMD Wave64, Wine,
+        // unknown capabilities, and FOLD=0 (without mutating process-wide heap limits).
+        let run_host = |amd, amd_w, intel_w, xe_hpg, min_w, forms, opt_bits, fold_on| -> Vec<u8> {
+            let mut m = build_case(DynPairCase::AtThreshold);
+            let _g = Xe2OptHostGuard::set(amd, amd_w, intel_w, xe_hpg, min_w, forms, opt_bits);
+            let pre = if fold_on { ALL & !DEAD } else { ALL & !(FOLD | DEAD) };
+            m.optimise(pre);
+            let effects = m.effects();
+            m.fuse_raw_loads(&effects, Some(LIMITS));
+            m.optimise(DEAD);
+            m.write()
+        };
+        let nv_base = run_host(false, false, false, false, 32, 0, Some(ALL), true);
+        for &(label, amd, amd_w, intel_w, xe_hpg, min_w, forms) in &[
+            ("Alchemist xe_hpg", false, false, true, true, 8, crate::emit::INTEL_WAVE16_AGNOSTIC),
+            ("AMD Wave64", true, true, false, false, 32, 0),
+            ("Wine", false, false, false, false, 16, crate::emit::INTEL_WAVE16_AGNOSTIC),
+            ("Unknown min_wave=0", false, false, true, false, 0, crate::emit::INTEL_WAVE16_AGNOSTIC),
+            ("AMD veto", true, true, true, false, 16, crate::emit::INTEL_WAVE16_AGNOSTIC),
+        ] {
+            let got = run_host(amd, amd_w, intel_w, xe_hpg, min_w, forms, Some(ALL), true);
+            assert_eq!(got, nv_base, "S1.7 excluded-host 0-byte identity failed for {label}");
+        }
+        let xe2_no_fold = run_host(
+            false, false, true, false, 16, crate::emit::INTEL_WAVE16_AGNOSTIC, Some(0), false,
+        );
+        let nv_no_fold = run_host(false, false, false, false, 32, 0, Some(0), false);
+        assert_eq!(xe2_no_fold, nv_no_fold, "S1.7 FOLD=0 0-byte identity");
     }
 }
