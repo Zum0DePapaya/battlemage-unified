@@ -995,6 +995,24 @@ const fn mesh_pre_cut_probe_units(kept_probe: bool, kept_units: u32, mesh_units:
     }
 }
 
+/// Returns whether [`maybe_cut_before_mesh`] must lock `list.state` to check
+/// `would_keep_mesh(host)`.
+///
+/// The actual probe is `mesh_units` or `min(kept_units, mesh_units)`, both
+/// `<= max(mesh_units, kept_units)`. When `cut_units.saturating_add(max)` is
+/// strictly below `effective_cut_limit` (or cutting is disabled), neither
+/// branch can cut and the state lock can be skipped. Equality (`== eff`)
+/// returns `true` so the locked check decides whether a kept draw stays.
+fn maybe_cut_before_mesh_needs_state_lock(
+    cut_units: u32,
+    mesh_units: u32,
+    kept_units: u32,
+    limit: u32,
+    is_intel: bool,
+) -> bool {
+    decide_cut_before_mesh(cut_units, mesh_units.max(kept_units), limit, is_intel).is_some()
+}
+
 /// Before a mesh dispatch or indirect mesh draw: cuts onto a fresh host list if the
 /// upcoming draw would reach [`list_cut`] (with Intel safety margin). Probes with
 /// `kept_units()` when the upcoming draw will keep the currently bound mesh pipeline
@@ -1010,12 +1028,17 @@ fn maybe_cut_before_mesh(this: This) {
     // SAFETY: the title passes one of our lists; single-threaded recording.
     let list = unsafe { &mut *this.cast_mut().cast::<List>() };
     let mesh_units = list_cut_mesh();
+    let kept_units = crate::mesh_rest::kept_units();
+    let is_intel = crate::host::is_intel();
+    if !maybe_cut_before_mesh_needs_state_lock(list.cut_units, mesh_units, kept_units, limit, is_intel) {
+        return;
+    }
     let kept_probe = list.host.as_ref().is_some_and(|host| {
         let state = list.state.lock().unwrap_or_else(|e| e.into_inner());
         state.would_keep_mesh(host)
     });
-    let probe_units = mesh_pre_cut_probe_units(kept_probe, crate::mesh_rest::kept_units(), mesh_units);
-    if decide_cut_before_mesh(list.cut_units, probe_units, limit, crate::host::is_intel()).is_some() {
+    let probe_units = mesh_pre_cut_probe_units(kept_probe, kept_units, mesh_units);
+    if decide_cut_before_mesh(list.cut_units, probe_units, limit, is_intel).is_some() {
         cut_long_list(list, 0);
     }
 }
@@ -6236,6 +6259,115 @@ mod list_cut_tests {
             decide_cut_before_mesh(164, kept_probe, 192, true),
             Some(INTEL_REPLAY_OVERHEAD)
         );
+    }
+
+    #[test]
+    fn maybe_cut_before_mesh_precheck_matches_unconditional_lock_matrix() {
+        let eval_prechecked = |cut_units: u32,
+                               kept_probe: bool,
+                               mesh_units: u32,
+                               kept_units: u32,
+                               limit: u32,
+                               is_intel: bool| {
+            if !maybe_cut_before_mesh_needs_state_lock(cut_units, mesh_units, kept_units, limit, is_intel) {
+                return (false, None);
+            }
+            let probe = mesh_pre_cut_probe_units(kept_probe, kept_units, mesh_units);
+            (true, decide_cut_before_mesh(cut_units, probe, limit, is_intel))
+        };
+        let eval_unconditional = |cut_units: u32,
+                                  kept_probe: bool,
+                                  mesh_units: u32,
+                                  kept_units: u32,
+                                  limit: u32,
+                                  is_intel: bool| {
+            let probe = mesh_pre_cut_probe_units(kept_probe, kept_units, mesh_units);
+            decide_cut_before_mesh(cut_units, probe, limit, is_intel)
+        };
+
+        // Intel limit 192 -> eff = 168, mesh = 16, kept = 4:
+        // 151 skips lock, 152 (152 + 16 == 168) probes lock, 163/164 is the kept boundary.
+        assert!(!maybe_cut_before_mesh_needs_state_lock(151, 16, 4, 192, true));
+        assert!(maybe_cut_before_mesh_needs_state_lock(152, 16, 4, 192, true));
+        assert!(maybe_cut_before_mesh_needs_state_lock(163, 16, 4, 192, true));
+        assert!(maybe_cut_before_mesh_needs_state_lock(164, 16, 4, 192, true));
+        assert_eq!(eval_prechecked(151, false, 16, 4, 192, true), (false, None));
+        assert_eq!(eval_prechecked(152, true, 16, 4, 192, true), (true, None));
+        assert_eq!(
+            eval_prechecked(152, false, 16, 4, 192, true),
+            (true, Some(INTEL_REPLAY_OVERHEAD))
+        );
+        assert_eq!(eval_prechecked(163, true, 16, 4, 192, true), (true, None));
+        assert_eq!(
+            eval_prechecked(164, true, 16, 4, 192, true),
+            (true, Some(INTEL_REPLAY_OVERHEAD))
+        );
+
+        // Disabled limit=0 never locks or cuts, even at u32::MAX.
+        for cut_units in [0, 151, 152, 168, u32::MAX] {
+            assert!(!maybe_cut_before_mesh_needs_state_lock(cut_units, 16, 4, 0, true));
+            assert!(!maybe_cut_before_mesh_needs_state_lock(cut_units, 16, 4, 0, false));
+        }
+
+        // Non-Intel limit 192 -> eff = 192: 175 skips, 176 probes.
+        assert!(!maybe_cut_before_mesh_needs_state_lock(175, 16, 4, 192, false));
+        assert!(maybe_cut_before_mesh_needs_state_lock(176, 16, 4, 192, false));
+
+        // kept > mesh: pre-check uses max(mesh, kept) and stays strictly monotonic.
+        assert!(!maybe_cut_before_mesh_needs_state_lock(151, 8, 16, 192, true));
+        assert!(maybe_cut_before_mesh_needs_state_lock(152, 8, 16, 192, true));
+
+        // Saturating u32::MAX never wraps or panics.
+        assert!(maybe_cut_before_mesh_needs_state_lock(u32::MAX, 16, 4, 192, true));
+        assert!(maybe_cut_before_mesh_needs_state_lock(0, u32::MAX, 4, 192, true));
+        assert!(maybe_cut_before_mesh_needs_state_lock(0, 16, u32::MAX, 192, true));
+
+        // Differential matrix: pre-checked path must produce identical cut decisions
+        // to the unconditional lock path across all configurations.
+        for limit in [0u32, 1, 8, 64, 192, u32::MAX] {
+            for is_intel in [false, true] {
+                let eff = effective_cut_limit(limit, is_intel);
+                for (mesh_units, kept_units) in [(16u32, 4u32), (8, 16), (4, 4), (256, 16), (1, u32::MAX)] {
+                    let mut samples = vec![0u32, 1, u32::MAX - 1, u32::MAX];
+                    for delta in -20i64..=4 {
+                        let c = (eff as i64 + delta).clamp(0, u32::MAX as i64) as u32;
+                        samples.push(c);
+                    }
+                    for cut_units in samples {
+                        for kept_probe in [false, true] {
+                            let (locked, pre_decision) = eval_prechecked(
+                                cut_units,
+                                kept_probe,
+                                mesh_units,
+                                kept_units,
+                                limit,
+                                is_intel,
+                            );
+                            let uncond = eval_unconditional(
+                                cut_units,
+                                kept_probe,
+                                mesh_units,
+                                kept_units,
+                                limit,
+                                is_intel,
+                            );
+                            assert_eq!(
+                                pre_decision, uncond,
+                                "mismatch for cut={cut_units} kept_probe={kept_probe} mesh={mesh_units} \
+                                 kept={kept_units} limit={limit} intel={is_intel}"
+                            );
+                            if eff == 0 || cut_units.saturating_add(mesh_units.max(kept_units)) < eff {
+                                assert!(
+                                    !locked,
+                                    "expected lock skip for cut={cut_units} mesh={mesh_units} \
+                                     kept={kept_units} limit={limit} intel={is_intel}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

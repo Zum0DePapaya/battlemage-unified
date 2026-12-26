@@ -10039,6 +10039,29 @@ pub(crate) static CONSTANTS_IN_PLACE: std::sync::atomic::AtomicU64 = std::sync::
 pub(crate) static CARD_CONSTANTS: [std::sync::atomic::AtomicU64; 12] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 12];
 
+#[inline]
+const fn card_constants_debug_enabled_for(diagnostics: bool, debug_level_enabled: bool) -> bool {
+    diagnostics || debug_level_enabled
+}
+
+/// Whether [`CARD_CONSTANTS`] debug telemetry is observed (`diagnostics`
+/// feature or `DEBUG` tracing level). Shared between writers in `crate::draw`
+/// and the periodic debug reporter in `crate::host`.
+#[inline]
+pub(crate) fn card_constants_debug_enabled() -> bool {
+    card_constants_debug_enabled_for(
+        cfg!(feature = "diagnostics"),
+        tracing::level_enabled!(tracing::Level::DEBUG),
+    )
+}
+
+#[inline]
+pub(crate) fn record_card_constant(idx: usize) {
+    if card_constants_debug_enabled() {
+        CARD_CONSTANTS[idx].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// Whether a title buffer copy (`Step::Copy`) whose source bytes a
 /// flight's shaders write is done on the card in queue order instead of
 /// settling the submission (with the relay's exact mode).
@@ -11702,22 +11725,26 @@ fn late_line(frames: f64) {
             l[1] as f64 / frames,
             l[2] as f64 / 1e3 / frames,
         );
-        tracing::debug!(
-            "  tables' constant views in the fed graphics heap, read in the heap view with no copy: {:.1} a frame",
-            CONSTANTS_IN_PLACE.swap(0, Ordering::Relaxed) as f64 / frames,
-        );
-        let c: Vec<f64> = CARD_CONSTANTS.iter().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames).collect();
-        tracing::debug!(
-            "  constant views of bytes in a buffer on the card, a frame: tables' views of what flights write {:.1} \
-             bound where they are, {:.1} copied on the card for not lying on 256 bytes, {:.1} for the view's room; \
-             of memory the GPU owns {:.1} bound where they are, {:.1} copied for not lying on 256 bytes, {:.1} for \
-             the view's room; root views of memory the GPU owns not on 256 bytes, copied {:.1}; of the tables' \
-             views not on 256 bytes of their host buffer, {:.1} at a title address on 256 bytes, {:.1} inside a \
-             piece: {:.1} filled on the CPU from its system copy (no copy), and copied on the card {:.1} of a \
-             piece a program was declared to write, {:.1} with no scratch memory (a copy on the card is three \
-             legacy barrier calls and ends an open render pass)",
-            c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], c[10], c[11],
-        );
+        if tracing::level_enabled!(tracing::Level::DEBUG) {
+            tracing::debug!(
+                "  tables' constant views in the fed graphics heap, read in the heap view with no copy: {:.1} a frame",
+                CONSTANTS_IN_PLACE.swap(0, Ordering::Relaxed) as f64 / frames,
+            );
+        }
+        if card_constants_debug_enabled() {
+            let c: Vec<f64> = CARD_CONSTANTS.iter().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+            tracing::debug!(
+                "  constant views of bytes in a buffer on the card, a frame: tables' views of what flights write {:.1} \
+                 bound where they are, {:.1} copied on the card for not lying on 256 bytes, {:.1} for the view's room; \
+                 of memory the GPU owns {:.1} bound where they are, {:.1} copied for not lying on 256 bytes, {:.1} for \
+                 the view's room; root views of memory the GPU owns not on 256 bytes, copied {:.1}; of the tables' \
+                 views not on 256 bytes of their host buffer, {:.1} at a title address on 256 bytes, {:.1} inside a \
+                 piece: {:.1} filled on the CPU from its system copy (no copy), and copied on the card {:.1} of a \
+                 piece a program was declared to write, {:.1} with no scratch memory (a copy on the card is three \
+                 legacy barrier calls and ends an open render pass)",
+                c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], c[10], c[11],
+            );
+        }
         let w: Vec<f64> = WIDE_REFRESH.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64).collect();
         let lw: Vec<f64> = crate::watch::LOCK_WAITS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64).collect();
         tracing::debug!(
@@ -30517,5 +30544,17 @@ mod mips_send_batch_and_copy_tests {
             already_on_engine: true,
             ..base
         }));
+    }
+
+    #[test]
+    fn card_constants_debug_gate_matches_diagnostics_and_debug_level() {
+        assert!(!card_constants_debug_enabled_for(false, false));
+        assert!(card_constants_debug_enabled_for(false, true));
+        assert!(card_constants_debug_enabled_for(true, false));
+        assert!(card_constants_debug_enabled_for(true, true));
+        assert_eq!(
+            card_constants_debug_enabled(),
+            cfg!(feature = "diagnostics") || tracing::level_enabled!(tracing::Level::DEBUG)
+        );
     }
 }

@@ -1312,7 +1312,7 @@ pub(in crate::descriptor) fn write_words(handle: u64, i: u32, generation: u32, c
 /// stores it reads the record before or after, never a mix.
 #[repr(align(128))]
 struct Stripe(std::sync::atomic::AtomicU64);
-const STRIPES: usize = 64;
+const STRIPES: usize = 256;
 static STRIPE: [Stripe; STRIPES] = [const { Stripe(std::sync::atomic::AtomicU64::new(0)) }; STRIPES];
 /// A stripe's word: the writes under way below this, the writes done in
 /// units of it.
@@ -2068,5 +2068,21 @@ mod tests {
         assert_eq!(norm_uav[10], uav[10]);
         assert_eq!(norm_uav[11], uav[11]);
         assert_eq!(&norm_uav[12..], &[0; 4]);
+    }
+
+    #[test]
+    fn stripes_table_has_256_cache_line_aligned_entries_with_expected_collisions() {
+        assert_eq!(super::STRIPES, 256);
+        assert_eq!(std::mem::align_of::<super::Stripe>(), 128);
+        assert_eq!(std::mem::size_of::<super::Stripe>(), 128);
+        assert_eq!(std::mem::size_of_val(&super::STRIPE), 256 * 128);
+
+        let base = 0x1000u64;
+        // Slots 64 apart (64 * 32 = 2048 bytes) map to distinct stripes.
+        assert!(!std::ptr::eq(super::stripe(base), super::stripe(base + (64 << 5))));
+        assert!(!std::ptr::eq(super::stripe(base), super::stripe(base + (128 << 5))));
+        assert!(!std::ptr::eq(super::stripe(base), super::stripe(base + (192 << 5))));
+        // Slots 256 apart (256 * 32 = 8192 bytes) collide on the same stripe.
+        assert!(std::ptr::eq(super::stripe(base), super::stripe(base + (256 << 5))));
     }
 }

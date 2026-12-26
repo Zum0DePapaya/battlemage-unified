@@ -1711,11 +1711,11 @@ fn entries_in(heap: &crate::descriptor::Heap, table: u64) -> u32 {
 /// kept.
 fn piece_constants(list: &HostList, address: u64, size: u32) -> Option<Constants> {
     let Some(from) = crate::pieces::readable_unwritten(address, u64::from(size), crate::pieces::Reader::Constants) else {
-        crate::host::CARD_CONSTANTS[10].fetch_add(1, Ordering::Relaxed);
+        crate::host::record_card_constant(10);
         return None;
     };
     let Some((buffer, offset, _, to)) = list.scratch_view(u64::from(size)) else {
-        crate::host::CARD_CONSTANTS[11].fetch_add(1, Ordering::Relaxed);
+        crate::host::record_card_constant(11);
         return None;
     };
     // SAFETY: `size` bytes of the list's scratch memory, which it holds
@@ -1798,43 +1798,44 @@ fn table_constants(
         let gpu = shadow.gpu(address);
         let reason = if !gpu.is_multiple_of(256) {
             if address.is_multiple_of(256) {
-                crate::host::CARD_CONSTANTS[7].fetch_add(1, Ordering::Relaxed);
+                crate::host::record_card_constant(7);
             }
             // Inside a piece: its system copy's bytes, read on the CPU with
             // no copy on the card where no program writes the piece
             // ([`piece_constants`]).
             if shadow.pieces_buffer() {
-                crate::host::CARD_CONSTANTS[8].fetch_add(1, Ordering::Relaxed);
+                crate::host::record_card_constant(8);
                 if let Some(at) = piece_constants(list, address, size) {
-                    crate::host::CARD_CONSTANTS[9].fetch_add(1, Ordering::Relaxed);
+                    crate::host::record_card_constant(9);
                     return Some(at);
                 }
             }
-            crate::host::CARD_CONSTANTS[which + 1].fetch_add(1, Ordering::Relaxed);
+            crate::host::record_card_constant(which + 1);
             "not on 256 bytes of the host buffer"
         } else if shadow.room(address) < u64::from(size).next_multiple_of(256) {
-            crate::host::CARD_CONSTANTS[which + 2].fetch_add(1, Ordering::Relaxed);
+            crate::host::record_card_constant(which + 2);
             "no room for the view in the host buffer"
         } else if let Some(offset) = shadow.offset_in(address).filter(|at| at.is_multiple_of(256)) {
-            crate::host::CARD_CONSTANTS[which].fetch_add(1, Ordering::Relaxed);
+            crate::host::record_card_constant(which);
             return Some(Constants::At(shadow.buffer.clone(), offset));
         } else {
             "not on 256 bytes of the host buffer's own bytes"
         };
         // The first copies in each 64 KiB of title memory, named: what the
         // title keeps there says what would let the view be bound.
-        static NAMED: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
-        let (start, len) = shadow.span();
-        let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
-        if named.len() < 32 && !named.contains(&(address >> 16)) {
-            named.push(address >> 16);
-            tracing::debug!(
-                "constant view: copied on the card ({reason}): title {address:#x}, {size} bytes, {:#x} bytes into \
-                 the copy of {start:#x}+{len:#x}",
-                address - start,
-            );
+        if tracing::level_enabled!(tracing::Level::DEBUG) {
+            static NAMED: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+            let (start, len) = shadow.span();
+            let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
+            if named.len() < 32 && !named.contains(&(address >> 16)) {
+                named.push(address >> 16);
+                tracing::debug!(
+                    "constant view: copied on the card ({reason}): title {address:#x}, {size} bytes, {:#x} bytes into \
+                     the copy of {start:#x}+{len:#x}",
+                    address - start,
+                );
+            }
         }
-        drop(named);
         list.card_constants_at(shadow, address, u64::from(size)).map(|(buffer, at)| Constants::At(buffer, at))
     };
     if crate::host::late()
@@ -2354,7 +2355,7 @@ fn root_view(list: &HostList, memo: &mut Memo, address: u64, size: u64) -> Optio
     if shadow.owned() {
         shadow.refresh(list, address, len, ask);
         if let Some(gpu) = list.card_constants(shadow.as_arc(), address, len) {
-            crate::host::CARD_CONSTANTS[6].fetch_add(1, Ordering::Relaxed);
+            crate::host::record_card_constant(6);
             return Some(gpu);
         }
         crate::regions::refused(crate::regions::Refused::Constants, address as usize, len as usize);
@@ -10754,4 +10755,70 @@ fn clamp_direct_dispatch_bounds_every_axis() {
             assert_eq!(clamp_direct_dispatch([x, MAX, MAX], split), ([kept, 65_535, 65_535], true));
         }
     }
+}
+
+#[test]
+fn drawn_updates_immediately_and_card_constants_gate_tracks_debug_or_diagnostics() {
+    use tracing::level_filters::LevelFilter;
+
+    struct LevelHintSub(LevelFilter);
+    impl tracing::Subscriber for LevelHintSub {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            LevelFilter::from_level(*metadata.level()) <= self.0
+        }
+        fn max_level_hint(&self) -> Option<LevelFilter> {
+            Some(self.0)
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, _: &tracing::Event<'_>) {}
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    // DRAWN, DISPATCHED, and DROPPED remain immediate Relaxed observers before list close,
+    // even when DEBUG tracing is disabled.
+    let drawn_before = drawn();
+    let dispatched_before = dispatched();
+    let dropped_before = dropped_now();
+    DRAWN.fetch_add(1, Ordering::Relaxed);
+    DISPATCHED.fetch_add(1, Ordering::Relaxed);
+    DROPPED.fetch_add(1, Ordering::Relaxed);
+    assert!(drawn() > drawn_before, "DRAWN must be immediately visible via drawn()");
+    assert!(
+        dispatched() > dispatched_before,
+        "DISPATCHED must be immediately visible via dispatched()"
+    );
+    assert!(
+        dropped_now() > dropped_before,
+        "DROPPED must be immediately visible via dropped_now()"
+    );
+
+    // Without a DEBUG subscriber, card_constants_debug_enabled() matches diagnostics || level_enabled(DEBUG).
+    let expected_off = cfg!(feature = "diagnostics") || tracing::level_enabled!(tracing::Level::DEBUG);
+    assert_eq!(crate::host::card_constants_debug_enabled(), expected_off);
+    if !expected_off {
+        let before = crate::host::CARD_CONSTANTS[11].load(Ordering::Relaxed);
+        crate::host::record_card_constant(11);
+        assert_eq!(
+            crate::host::CARD_CONSTANTS[11].load(Ordering::Relaxed),
+            before,
+            "CARD_CONSTANTS must not increment when neither diagnostics nor DEBUG is active"
+        );
+    }
+
+    // With a DEBUG-level subscriber active, card_constants_debug_enabled() is true and records.
+    tracing::subscriber::with_default(LevelHintSub(LevelFilter::DEBUG), || {
+        assert!(crate::host::card_constants_debug_enabled());
+        let before = crate::host::CARD_CONSTANTS[11].load(Ordering::Relaxed);
+        crate::host::record_card_constant(11);
+        assert_eq!(
+            crate::host::CARD_CONSTANTS[11].load(Ordering::Relaxed),
+            before + 1,
+            "CARD_CONSTANTS must increment when DEBUG is active"
+        );
+    });
 }
