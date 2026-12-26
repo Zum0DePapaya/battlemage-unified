@@ -542,6 +542,9 @@ struct Lanes {
     starved: bool,
     /// Blocked minimum-virtual-time winner and its bypass count for HoL fairness.
     blocked: Option<BlockedWinner>,
+    /// Displaced ordinary WRR leader `(lane_id, seq)` protected on the next
+    /// turn after one bounded submitted-barrier urgency promotion.
+    owed: Option<(u64, u64)>,
     /// Weighted round robin: each class's virtual time (bytes × cost), and
     /// the time of the last start; within a class, the lane clock of the
     /// last start.
@@ -655,6 +658,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     staging: staging_override().unwrap_or_else(|| staging_floor(total_ram_gib())),
                     starved: false,
                     blocked: None,
+                    owed: None,
                     clock: [0; PRIORITY_CLASSES],
                     now: 0,
                     lane_now: [0; PRIORITY_CLASSES],
@@ -891,11 +895,27 @@ fn work(scheduler: &'static Scheduler) {
     }
 }
 
+/// Whether a lane's front submitted read precedes its front submitted status
+/// barrier, so starting it can advance a barrier the title already submitted.
+/// Unsubmitted commands are never inspected, and a read queued after an earlier
+/// pending status (`running 10, status 11, queued 12`) is not urgent.
+fn front_is_urgent(lane: &Lane) -> bool {
+    lane.reads.front().is_some_and(|(rseq, ..)| {
+        lane.statuses
+            .front()
+            .is_some_and(|(sseq, _)| *rseq < *sseq)
+    })
+}
+
 impl Lanes {
     /// Starts the next read of the class with the least virtual time, from
     /// its lane that has started the fewest bytes, if the staging buffer
-    /// has room for it (or nothing else holds any). If the winning lane's
-    /// front request exceeds remaining staging, allows up to `MAX_HOL_BYPASS`
+    /// has room for it (or nothing else holds any). With neither an active
+    /// staging-blocked leader nor a protected displaced leader, a fitting
+    /// submitted-barrier-urgent front may jump ahead of a fitting non-urgent
+    /// leader once (cross-class only if it also leads its own class), saving
+    /// the displaced leader as `owed` for the next turn. If a leader's front
+    /// request exceeds remaining staging, allows up to `MAX_HOL_BYPASS`
     /// smaller front requests from other lanes to bypass, then pauses bypasses
     /// until in-flight staging drains enough for the blocked winner (or
     /// `staged == 0` for oversized requests).
@@ -910,6 +930,16 @@ impl Lanes {
                 self.blocked = None;
             }
         }
+        if let Some((owed_lane, owed_seq)) = self.owed {
+            let still_front = self
+                .lanes
+                .get(&owed_lane)
+                .and_then(|l| l.reads.front())
+                .is_some_and(|(seq, ..)| *seq == owed_seq);
+            if !still_front {
+                self.owed = None;
+            }
+        }
 
         let clock = self.clock;
         let staged = self.staged;
@@ -917,25 +947,99 @@ impl Lanes {
         let key = |l: &Lane, seq: u64| (clock[l.class], l.class, l.clock, seq);
         let fits = |bytes: u64| staged == 0 || staged.saturating_add(bytes) <= staging;
 
-        let (_, winner_id, winner_seq, winner_staging) = self
-            .lanes
-            .iter()
-            .filter_map(|(&id, l)| {
-                let (seq, req, _, _) = l.reads.front()?;
-                Some((key(l, *seq), id, *seq, staging_bytes(req)))
-            })
-            .min_by_key(|&(k, _, _, _)| k)?;
+        let (winner_id, winner_seq, winner_staging, winner_class, winner_urgent, debt_active) =
+            if let Some(blocked) = self.blocked {
+                let lane = self.lanes.get(&blocked.lane)?;
+                let (seq, req, _, _) = lane.reads.front()?;
+                (
+                    blocked.lane,
+                    *seq,
+                    staging_bytes(req),
+                    lane.class,
+                    false,
+                    true,
+                )
+            } else if let Some((owed_lane, _)) = self.owed {
+                let lane = self.lanes.get(&owed_lane)?;
+                let (seq, req, _, _) = lane.reads.front()?;
+                (owed_lane, *seq, staging_bytes(req), lane.class, false, true)
+            } else {
+                let (_, id, seq, bytes, class, urgent) = self
+                    .lanes
+                    .iter()
+                    .filter_map(|(&id, l)| {
+                        let (seq, req, _, _) = l.reads.front()?;
+                        Some((
+                            key(l, *seq),
+                            id,
+                            *seq,
+                            staging_bytes(req),
+                            l.class,
+                            front_is_urgent(l),
+                        ))
+                    })
+                    .min_by_key(|&(k, ..)| k)?;
+                (id, seq, bytes, class, urgent, false)
+            };
 
         let id = if fits(winner_staging) {
-            if self.blocked.is_some_and(|b| b.seq == winner_seq) {
-                self.blocked = None;
+            if !debt_active && !winner_urgent {
+                let mut class_min: [Option<((u64, u64), u64)>; PRIORITY_CLASSES] =
+                    [None; PRIORITY_CLASSES];
+                for (&id, l) in &self.lanes {
+                    if let Some((seq, ..)) = l.reads.front() {
+                        let lane_key = (l.clock, *seq);
+                        if class_min[l.class].is_none_or(|(best_key, _)| lane_key < best_key) {
+                            class_min[l.class] = Some((lane_key, id));
+                        }
+                    }
+                }
+                let urgent_id = self
+                    .lanes
+                    .iter()
+                    .filter_map(|(&id, l)| {
+                        if id == winner_id || !front_is_urgent(l) {
+                            return None;
+                        }
+                        let (seq, req, _, _) = l.reads.front()?;
+                        if !fits(staging_bytes(req)) {
+                            return None;
+                        }
+                        if l.class != winner_class
+                            && !class_min[l.class].is_some_and(|(_, min_id)| min_id == id)
+                        {
+                            return None;
+                        }
+                        Some((key(l, *seq), id))
+                    })
+                    .min_by_key(|&(k, _)| k)
+                    .map(|(_, id)| id);
+                if let Some(urgent_id) = urgent_id {
+                    self.owed = Some((winner_id, winner_seq));
+                    urgent_id
+                } else {
+                    winner_id
+                }
+            } else {
+                if self
+                    .blocked
+                    .is_some_and(|b| b.lane == winner_id && b.seq == winner_seq)
+                {
+                    self.blocked = None;
+                }
+                if self.owed == Some((winner_id, winner_seq)) {
+                    self.owed = None;
+                }
+                winner_id
             }
-            winner_id
         } else {
             // Preserve accumulated bypasses if another blocked leader takes
             // over while `staged > 0` so alternating leaders cannot starve.
             let bypasses = self.blocked.map_or(0, |b| b.bypasses);
-            if self.blocked.is_none_or(|b| b.seq != winner_seq) {
+            if self
+                .blocked
+                .is_none_or(|b| b.lane != winner_id || b.seq != winner_seq)
+            {
                 self.blocked = Some(BlockedWinner {
                     lane: winner_id,
                     seq: winner_seq,
@@ -2192,6 +2296,7 @@ mod queue_tests {
             staging,
             starved: false,
             blocked: None,
+            owed: None,
             clock: [0; PRIORITY_CLASSES],
             now: 0,
             lane_now: [0; PRIORITY_CLASSES],
@@ -2506,6 +2611,467 @@ mod queue_tests {
             .expect("small stream resumes once oversized finishes");
         assert_eq!(resumed.lane, 2);
         lanes.finish(&resumed, Ok(()));
+    }
+
+    fn push_urgent_read(lanes: &mut Lanes, id: u64, source_size: u32, array: Array, index: u32) {
+        let lane = lanes.lanes.get_mut(&id).unwrap();
+        lane.unsubmitted
+            .push(Command::Read(QueuedRequest::new(test_req(source_size, 0)), None));
+        lane.unsubmitted.push(test_status(array, index));
+        lanes.submit(id);
+    }
+
+    #[test]
+    fn bounded_urgency_promotes_once_protects_owed_and_guards_cross_class_siblings() {
+        let array = status_array_for_test(4);
+
+        // 1. Same-class urgency promotes ahead of a plain leader once, records
+        //    `owed` without charging the displaced leader's clock, and the next
+        //    turn dispatches `owed` even when more urgent reads remain.
+        let mut lanes = test_lanes(32 << 20);
+        lanes.lanes.insert(1, Lane::new(0, 8));
+        lanes.lanes.insert(2, Lane::new(0, 8));
+        push_read(&mut lanes, 1, 1 << 20); // seq 0 (ordinary leader)
+        push_urgent_read(&mut lanes, 2, 1 << 20, array, 0); // seq 1, status 2
+        push_urgent_read(&mut lanes, 2, 1 << 20, array, 1); // seq 3, status 4
+
+        let first = lanes.start().expect("same-class urgent read promotes");
+        assert_eq!(first.lane, 2);
+        assert_eq!(first.seq, 1);
+        assert_eq!(lanes.owed, Some((1, 0)));
+        assert_eq!(lanes.lanes[&1].clock, 0, "displaced leader clock stays unchanged");
+
+        let second = lanes
+            .start()
+            .expect("protected owed leader runs before second urgent read");
+        assert_eq!(second.lane, 1);
+        assert_eq!(second.seq, 0);
+        assert!(lanes.owed.is_none());
+
+        lanes.finish(&first, Ok(()));
+        lanes.finish(&second, Ok(()));
+        let third = lanes.start().expect("second urgent read runs after owed");
+        assert_eq!(third.lane, 2);
+        assert_eq!(third.seq, 3);
+        lanes.finish(&third, Ok(()));
+        assert_eq!(status_result(array, 0), S_OK);
+        assert_eq!(status_result(array, 1), S_OK);
+        assert_eq!(unsafe { &*array }.refs.load(Ordering::Acquire), 1);
+
+        // 2. Cross-class urgency is rejected when the urgent lane is NOT its
+        //    own class's `(lane.clock, seq)` minimum, and allowed once it is.
+        let mut lanes = test_lanes(32 << 20);
+        lanes.lanes.insert(1, Lane::new(-1, 8)); // class 0
+        lanes.lanes.insert(2, Lane::new(0, 8)); // class 1 plain sibling
+        lanes.lanes.insert(3, Lane::new(0, 8)); // class 1 urgent sibling
+        lanes.lanes.insert(4, Lane::new(1, 8)); // class 2 plain
+
+        push_read(&mut lanes, 1, 1 << 20); // seq 0, class 0 ordinary winner
+        push_read(&mut lanes, 2, 1 << 20); // seq 1, class 1 min `(0, 1)`
+        push_urgent_read(&mut lanes, 3, 1 << 20, array, 2); // seq 2, NOT class 1 min
+
+        let plain_win = lanes
+            .start()
+            .expect("non-leading cross-class urgent sibling must not promote");
+        assert_eq!(plain_win.lane, 1);
+        assert!(lanes.owed.is_none());
+        lanes.finish(&plain_win, Ok(()));
+        while let Some(job) = lanes.start() {
+            lanes.finish(&job, Ok(()));
+        }
+
+        // 2b. Cross-class urgency IS allowed when the urgent lane leads its own
+        //     class by `(lane.clock, seq)` even with a non-leading sibling queued.
+        let mut lanes = test_lanes(32 << 20);
+        lanes.lanes.insert(2, Lane::new(0, 8)); // class 1 plain sibling
+        lanes.lanes.insert(3, Lane::new(0, 8)); // class 1 urgent sibling
+        lanes.lanes.insert(4, Lane::new(1, 8)); // class 2 plain
+
+        push_read(&mut lanes, 2, 1 << 20);
+        let warmup = lanes.start().expect("warmup advances lane 2 clock and class 1 clock");
+        assert_eq!(warmup.lane, 2);
+        lanes.finish(&warmup, Ok(()));
+
+        push_read(&mut lanes, 2, 1 << 20); // lane 2.clock = 1 MiB
+        push_urgent_read(&mut lanes, 3, 1 << 20, array, 2); // lane 3.clock = 0 -> class 1 min
+        push_read(&mut lanes, 4, 1 << 20); // class 2 clock = 0 < class 1 clock -> ordinary leader
+        let lane4_seq = lanes.lanes[&4].reads.front().unwrap().0;
+
+        let cross_promoted = lanes
+            .start()
+            .expect("class-leading cross-class urgent lane promotes ahead of class 2");
+        assert_eq!(cross_promoted.lane, 3);
+        assert_eq!(lanes.owed, Some((4, lane4_seq)));
+
+        push_urgent_read(&mut lanes, 3, 1 << 20, array, 3);
+        let owed_class2 = lanes
+            .start()
+            .expect("owed class 2 leader starts before another cross-class urgent read");
+        assert_eq!(owed_class2.lane, 4);
+        assert_eq!(owed_class2.seq, lane4_seq);
+        assert!(lanes.owed.is_none());
+
+        lanes.finish(&cross_promoted, Ok(()));
+        lanes.finish(&owed_class2, Ok(()));
+        while let Some(job) = lanes.start() {
+            lanes.finish(&job, Ok(()));
+        }
+        assert_eq!(status_result(array, 2), S_OK);
+        assert_eq!(status_result(array, 3), S_OK);
+        assert_eq!(unsafe { &*array }.refs.load(Ordering::Acquire), 1);
+        release(array);
+    }
+
+    #[test]
+    fn bounded_urgency_prevents_starvation_and_ignores_post_status_or_unsubmitted_reads() {
+        let array = status_array_for_test(2);
+
+        // 1. `running 10, status 11, queued 12` is NOT urgent, and an unsubmitted
+        //    status never marks a submitted front read urgent.
+        let mut lanes = test_lanes(32 << 20);
+        lanes.lanes.insert(1, Lane::new(0, 8));
+        lanes.lanes.insert(2, Lane::new(0, 8));
+        {
+            let lane2 = lanes.lanes.get_mut(&2).unwrap();
+            lane2
+                .unsubmitted
+                .push(Command::Read(QueuedRequest::new(test_req(16, 0)), None));
+            lane2.unsubmitted.push(test_status(array, 0));
+            lane2
+                .unsubmitted
+                .push(Command::Read(QueuedRequest::new(test_req(16, 0)), None));
+        }
+        lanes.submit(2); // read 0, status 1, read 2
+        push_read(&mut lanes, 1, 16); // read 3
+        lanes
+            .lanes
+            .get_mut(&1)
+            .unwrap()
+            .unsubmitted
+            .push(test_status(array, 1));
+        assert!(
+            !front_is_urgent(&lanes.lanes[&1]),
+            "unsubmitted status must not make submitted read urgent"
+        );
+        assert!(front_is_urgent(&lanes.lanes[&2]));
+
+        let running_10 = lanes.start().expect("read before barrier starts");
+        assert_eq!(running_10.lane, 2);
+        assert_eq!(running_10.seq, 0);
+        assert!(
+            !front_is_urgent(&lanes.lanes[&2]),
+            "read queued after pending status (running 0, status 1, queued 2) must not be urgent"
+        );
+
+        let plain = lanes
+            .start()
+            .expect("plain lane 1 runs without being displaced by post-status read");
+        assert_eq!(plain.lane, 1);
+        assert!(lanes.owed.is_none());
+
+        lanes.lanes.get_mut(&1).unwrap().unsubmitted.clear();
+        lanes.finish(&plain, Ok(()));
+        let queued_12 = lanes.start().expect("post-status read starts next");
+        assert_eq!(queued_12.lane, 2);
+        assert_eq!(queued_12.seq, 2);
+        lanes.finish(&queued_12, Ok(()));
+        assert_eq!(status_result(array, 0), E_PENDING);
+        lanes.finish(&running_10, Ok(()));
+        assert_eq!(status_result(array, 0), S_OK);
+        assert_eq!(unsafe { &*array }.refs.load(Ordering::Acquire), 1);
+
+        // 2. Perpetual tiny urgent stream vs large plain front: plain front is
+        //    displaced at most once per turn and always makes progress.
+        let mut lanes = test_lanes(32 << 20);
+        lanes.lanes.insert(1, Lane::new(1, 16)); // class 2 (cost 10), large 2 MiB plain fronts
+        lanes.lanes.insert(2, Lane::new(0, 64)); // class 1 (cost 100), perpetual 64 KiB urgent
+        for _ in 0..4 {
+            push_read(&mut lanes, 1, 2 << 20);
+        }
+        push_urgent_read(&mut lanes, 2, 64 << 10, array, 0);
+
+        let mut plain_started = 0usize;
+        let mut owed_displacements = 0usize;
+        let mut was_owed = false;
+        for step in 0..40 {
+            let job = lanes.start().expect("work available");
+            if job.lane == 1 {
+                plain_started += 1;
+                assert!(lanes.owed.is_none());
+                was_owed = false;
+            } else {
+                assert_eq!(job.lane, 2);
+                assert!(
+                    !was_owed,
+                    "owed plain leader must not be displaced twice in a row (step {step})"
+                );
+                if lanes.owed.is_some() {
+                    owed_displacements += 1;
+                    was_owed = true;
+                }
+            }
+            lanes.finish(&job, Ok(()));
+            if job.lane == 2 {
+                push_urgent_read(&mut lanes, 2, 64 << 10, array, 0);
+            }
+            if plain_started == 4 {
+                break;
+            }
+        }
+        assert_eq!(
+            plain_started, 4,
+            "large plain lane must complete all fronts under perpetual tiny urgent work"
+        );
+        assert!(
+            owed_displacements >= 1,
+            "perpetual tiny urgent stream should exercise bounded owed displacement"
+        );
+        lanes.lanes.get_mut(&2).unwrap().reads.clear();
+        lanes.lanes.get_mut(&2).unwrap().statuses.clear();
+        assert_eq!(unsafe { &*array }.refs.load(Ordering::Acquire), 1);
+        release(array);
+    }
+
+    #[test]
+    fn owed_leader_blocked_by_promoted_read_uses_bounded_hol_bypass_and_oversized_drain() {
+        let array = status_array_for_test(2);
+
+        // 1. Formerly fitting owed front (12 MiB) no longer fits after promoted
+        //    urgent read (6 MiB) consumes staging (16 MiB cap): enters bounded
+        //    MAX_HOL_BYPASS = 4 path, disables urgency while blocked, refuses
+        //    the 5th bypass, and dispatches the exact owed front on drain.
+        let mut lanes = test_lanes(16 << 20);
+        lanes.lanes.insert(1, Lane::new(0, 8)); // 12 MiB plain
+        lanes.lanes.insert(2, Lane::new(0, 8)); // 6 MiB urgent
+        lanes.lanes.insert(3, Lane::new(-1, 32)); // 2 MiB urgent bypass stream
+
+        push_read(&mut lanes, 1, 12 << 20); // seq 0
+        push_urgent_read(&mut lanes, 2, 6 << 20, array, 0); // seq 1, status 2
+
+        let promoted = lanes.start().expect("6 MiB urgent promotes over 12 MiB plain");
+        assert_eq!(promoted.lane, 2);
+        assert_eq!(lanes.staged, 6 << 20);
+        assert_eq!(lanes.owed, Some((1, 0)));
+        assert!(lanes.blocked.is_none());
+        assert_eq!(lanes.lanes[&1].clock, 0);
+
+        push_urgent_read(&mut lanes, 3, 2 << 20, array, 1);
+        for bypass_num in 1..=MAX_HOL_BYPASS {
+            let bypass = lanes.start().expect("fitting bypass within budget");
+            assert_eq!(bypass.lane, 3);
+            assert_eq!(lanes.owed, Some((1, 0)));
+            assert_eq!(lanes.blocked.map(|b| (b.lane, b.seq, b.bypasses)), Some((1, 0, bypass_num)));
+            lanes.finish(&bypass, Ok(()));
+            push_urgent_read(&mut lanes, 3, 2 << 20, array, 1);
+        }
+
+        // 5th bypass must be refused even though lane 3's front is urgent and fits.
+        assert!(lanes.start().is_none());
+        assert!(lanes.starved);
+        assert_eq!(lanes.owed, Some((1, 0)));
+        assert_eq!(
+            lanes.blocked.map(|b| (b.lane, b.seq, b.bypasses)),
+            Some((1, 0, MAX_HOL_BYPASS))
+        );
+
+        lanes.finish(&promoted, Ok(()));
+        assert_eq!(lanes.staged, 0);
+        let owed_job = lanes
+            .start()
+            .expect("exact owed front starts immediately once staging drains");
+        assert_eq!(owed_job.lane, 1);
+        assert_eq!(owed_job.seq, 0);
+        assert_eq!(owed_job.staging, 12 << 20);
+        assert!(lanes.owed.is_none());
+        assert!(lanes.blocked.is_none());
+        lanes.finish(&owed_job, Ok(()));
+        assert_eq!(lanes.staged, 0);
+        assert_eq!(status_result(array, 0), S_OK);
+        while let Some(job) = lanes.start() {
+            lanes.finish(&job, Ok(()));
+        }
+
+        // 2. Oversized owed front (20 MiB > 16 MiB staging) promoted past at
+        //    staged == 0 still drains through MAX_HOL_BYPASS and admits at staged == 0.
+        let mut lanes = test_lanes(16 << 20);
+        lanes.lanes.insert(1, Lane::new(0, 8));
+        lanes.lanes.insert(2, Lane::new(0, 8));
+        lanes.lanes.insert(3, Lane::new(-1, 32));
+
+        push_read(&mut lanes, 1, 20 << 20); // seq 0 (fits at staged == 0)
+        push_urgent_read(&mut lanes, 2, 4 << 20, array, 0); // seq 1, status 2
+
+        let promoted = lanes.start().expect("urgent read promotes at staged == 0");
+        assert_eq!(promoted.lane, 2);
+        assert_eq!(lanes.owed, Some((1, 0)));
+
+        for _ in 0..MAX_HOL_BYPASS {
+            push_read(&mut lanes, 3, 2 << 20);
+            let bypass = lanes.start().expect("bypass within budget");
+            assert_eq!(bypass.lane, 3);
+            lanes.finish(&bypass, Ok(()));
+        }
+        push_read(&mut lanes, 3, 2 << 20);
+        assert!(lanes.start().is_none());
+        assert!(lanes.starved);
+
+        lanes.finish(&promoted, Ok(()));
+        assert_eq!(lanes.staged, 0);
+        let oversized = lanes
+            .start()
+            .expect("oversized owed front admits at staged == 0");
+        assert_eq!(oversized.lane, 1);
+        assert_eq!(oversized.seq, 0);
+        assert_eq!(lanes.staged, 20 << 20);
+        assert!(lanes.owed.is_none());
+        assert!(lanes.blocked.is_none());
+        lanes.finish(&oversized, Ok(()));
+        assert_eq!(lanes.staged, 0);
+        while let Some(job) = lanes.start() {
+            lanes.finish(&job, Ok(()));
+        }
+        assert_eq!(unsafe { &*array }.refs.load(Ordering::Acquire), 1);
+        release(array);
+    }
+
+    #[test]
+    fn closing_owed_or_blocked_lane_clears_debt_and_preserves_status_barriers_across_staging_release()
+    {
+        let array = status_array_for_test(2);
+
+        // 1. Draining reads on an `owed` lane (as close_lane does) and removing
+        //    a lane that is both `owed` and `blocked` clear debt cleanly.
+        let mut lanes = test_lanes(16 << 20);
+        lanes.lanes.insert(1, Lane::new(0, 8));
+        lanes.lanes.insert(2, Lane::new(0, 8));
+        lanes.lanes.insert(3, Lane::new(0, 8));
+        push_read(&mut lanes, 1, 12 << 20);
+        push_urgent_read(&mut lanes, 2, 6 << 20, array, 0);
+        push_read(&mut lanes, 3, 2 << 20);
+
+        let promoted = lanes.start().unwrap();
+        assert_eq!(promoted.lane, 2);
+        assert_eq!(lanes.owed, Some((1, 0)));
+
+        lanes.lanes.get_mut(&1).unwrap().reads.clear();
+        let after_drain = lanes
+            .start()
+            .expect("stale owed lane clears and dispatches remaining work");
+        assert_eq!(after_drain.lane, 3);
+        assert!(lanes.owed.is_none());
+        assert!(lanes.blocked.is_none());
+        lanes.finish(&promoted, Ok(()));
+        lanes.finish(&after_drain, Ok(()));
+
+        // Now create combined `owed` + `blocked` debt on lane 4, then remove lane 4.
+        lanes.lanes.insert(4, Lane::new(0, 8));
+        push_read(&mut lanes, 4, 12 << 20);
+        let lane4_seq = lanes.lanes[&4].reads.front().unwrap().0;
+        push_urgent_read(&mut lanes, 2, 6 << 20, array, 0);
+        push_read(&mut lanes, 3, 2 << 20);
+        push_read(&mut lanes, 3, 2 << 20);
+
+        let promoted2 = lanes.start().unwrap();
+        assert_eq!(promoted2.lane, 2);
+        assert_eq!(lanes.owed, Some((4, lane4_seq)));
+        let bypass = lanes.start().unwrap();
+        assert_eq!(bypass.lane, 3);
+        assert_eq!(lanes.owed, Some((4, lane4_seq)));
+        assert_eq!(lanes.blocked.map(|b| (b.lane, b.seq)), Some((4, lane4_seq)));
+
+        lanes.lanes.remove(&4);
+        let after_remove = lanes
+            .start()
+            .expect("removing owed+blocked lane clears both debts cleanly");
+        assert_eq!(after_remove.lane, 3);
+        assert!(lanes.owed.is_none());
+        assert!(lanes.blocked.is_none());
+        lanes.finish(&promoted2, Ok(()));
+        lanes.finish(&bypass, Ok(()));
+        lanes.finish(&after_remove, Ok(()));
+        assert_eq!(lanes.staged, 0);
+        assert_eq!(unsafe { &*array }.refs.load(Ordering::Acquire), 1);
+
+        // 2. Paused landing after `release_staging`, two barriers with out-of-order
+        //    failures, and reused status index preserve exact first-failure order,
+        //    staging balance, and status array refcounts.
+        let mut lanes = test_lanes(16 << 20);
+        lanes.lanes.insert(1, Lane::new(0, 16));
+        {
+            let lane = lanes.lanes.get_mut(&1).unwrap();
+            lane.unsubmitted
+                .push(Command::Read(QueuedRequest::new(test_req(4 << 20, 0)), None)); // A
+            lane.unsubmitted
+                .push(Command::Read(QueuedRequest::new(test_req(4 << 20, 0)), None)); // B
+            lane.unsubmitted.push(test_status(array, 0)); // barrier 0
+            lane.unsubmitted
+                .push(Command::Read(QueuedRequest::new(test_req(4 << 20, 0)), None)); // C
+            lane.unsubmitted
+                .push(Command::Read(QueuedRequest::new(test_req(4 << 20, 0)), None)); // D
+            lane.unsubmitted.push(test_status(array, 1)); // barrier 1
+        }
+        lanes.submit(1);
+        assert_eq!(unsafe { &*array }.refs.load(Ordering::Acquire), 3);
+
+        let mut a = lanes.start().unwrap();
+        let b = lanes.start().unwrap();
+        let c = lanes.start().unwrap();
+        let d = lanes.start().unwrap();
+        assert_eq!(lanes.staged, 16 << 20);
+
+        // Release A's staging before landing completes: seq stays in `running`.
+        lanes.release_staging(&mut a);
+        assert_eq!(a.staging, 0);
+        assert_eq!(lanes.staged, 12 << 20);
+        assert!(lanes.lanes[&1].running.contains_key(&a.seq));
+
+        // Finish B, D, and C out of order while A is still landing.
+        lanes.finish(&b, Err(END_OF_FILE));
+        lanes.finish(&d, Err(INVALID_DATA));
+        lanes.finish(&c, Err(E_INVALIDARG));
+        assert_eq!(lanes.staged, 0);
+        assert_eq!(
+            status_result(array, 0),
+            E_PENDING,
+            "barrier 0 must not flush while earlier read is still landing after release_staging"
+        );
+        assert_eq!(
+            status_result(array, 1),
+            E_PENDING,
+            "barrier 1 must stay pending behind barrier 0"
+        );
+        assert_eq!(unsafe { &*array }.refs.load(Ordering::Acquire), 3);
+
+        // Completing A flushes both barriers with each barrier's first failure in queue order.
+        lanes.finish(&a, Ok(()));
+        assert_eq!(lanes.staged, 0);
+        assert_eq!(status_result(array, 0), END_OF_FILE);
+        assert_eq!(status_result(array, 1), E_INVALIDARG);
+        assert_eq!(unsafe { &*array }.refs.load(Ordering::Acquire), 1);
+        assert!(lanes.lanes[&1].running.is_empty());
+        assert!(lanes.lanes[&1].statuses.is_empty());
+        assert!(lanes.lanes[&1].failures.is_empty());
+
+        // Reuse status index 0 with out-of-order failures: earlier sequence wins.
+        {
+            let lane = lanes.lanes.get_mut(&1).unwrap();
+            lane.unsubmitted
+                .push(Command::Read(QueuedRequest::new(test_req(1 << 20, 0)), None)); // E
+            lane.unsubmitted
+                .push(Command::Read(QueuedRequest::new(test_req(1 << 20, 0)), None)); // F
+            lane.unsubmitted.push(test_status(array, 0));
+        }
+        lanes.submit(1);
+        let mut e = lanes.start().unwrap();
+        let f = lanes.start().unwrap();
+        lanes.finish(&f, Err(INVALID_DATA));
+        lanes.release_staging(&mut e);
+        assert_eq!(status_result(array, 0), E_PENDING);
+        lanes.finish(&e, Err(E_OUTOFMEMORY));
+        assert_eq!(lanes.staged, 0);
+        assert_eq!(status_result(array, 0), E_OUTOFMEMORY);
+        assert_eq!(unsafe { &*array }.refs.load(Ordering::Acquire), 1);
+        release(array);
     }
 
     /// One at a time for the tests that hand out a mip buffer. They ask
