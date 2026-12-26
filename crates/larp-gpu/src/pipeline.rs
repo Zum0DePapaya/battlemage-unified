@@ -143,6 +143,10 @@ pub(crate) struct Translated {
     pub(crate) threads: Option<[u32; 3]>,
     /// Its code is a replacement's (`crate::shader_replace`), not the translation's.
     pub(crate) replaced: bool,
+    /// Original translated shader + interface preserved ONLY when a `GC_7` compute
+    /// replacement was applied, enabling a single scoped `OtherError` PSO retry
+    /// without reloading replaced code. Always `None` for every other shader.
+    pub(crate) fallback: Option<Box<Translated>>,
 }
 
 /// Host DXIL bytecode separated from persistent [`Translated`] metadata so
@@ -362,11 +366,31 @@ impl Shader {
                 // output.
                 match &mut done {
                     Ok(t) => {
+                        let gc7_backup = if !without
+                            && crate::shader_replace::is_gc7_compute(&self.hash, self.stage)
+                        {
+                            t.code.resident().map(|orig_bytes| {
+                                Box::new(Translated {
+                                    host: t.host.clone(),
+                                    code: Code::from_bytes(orig_bytes.to_vec(), true),
+                                    used: t.used.clone(),
+                                    stores: t.stores,
+                                    stores_by_address: t.stores_by_address,
+                                    stores_images: t.stores_images,
+                                    threads: t.threads,
+                                    replaced: false,
+                                    fallback: None,
+                                })
+                            })
+                        } else {
+                            None
+                        };
                         let applied = crate::shader_replace::apply(&self.hash, self.stage, &mut t.host);
                         t.replaced = applied.is_some();
                         if t.replaced {
                             // Replacement DXIL is pinned and never evicted.
                             t.code = Code::take(&mut t.host, true);
+                            t.fallback = gc7_backup;
                         }
                         if without && applied.is_none() {
                             done = Err(preserved_translation_error(orig_err));
@@ -641,6 +665,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> QuadMaskStage {
         stores_images: false,
         threads: None,
         replaced: false,
+        fallback: None,
     }));
     QuadMaskStage::Made(Arc::new(Shader {
         stage: "pixel",
@@ -727,7 +752,17 @@ fn native_half(
         })
         .map(|p| p.used)
         .unwrap_or_default();
-    Translated { host, code, used, stores, stores_by_address, stores_images, threads, replaced: false }
+    Translated {
+        host,
+        code,
+        used,
+        stores,
+        stores_by_address,
+        stores_images,
+        threads,
+        replaced: false,
+        fallback: None,
+    }
 }
 
 /// The console's ray-tracing structure builder (`XboxBvhBuilder.dll`; its programs are the
@@ -1509,6 +1544,7 @@ mod dxil_eviction_tests {
             stores_images: false,
             threads: None,
             replaced,
+            fallback: None,
         }));
         Arc::new(Shader {
             stage,

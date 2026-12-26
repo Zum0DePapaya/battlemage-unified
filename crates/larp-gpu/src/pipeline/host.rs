@@ -499,6 +499,9 @@ pub(crate) struct Stage {
     pub(crate) heap_structures: bool,
     /// The stage runs its program's quad mask variant (`Shader::quad_translated`).
     pub(crate) quad: bool,
+    /// The stage fell back once from a rejected `GC_7` replacement PSO to its
+    /// preserved original translated shader and interface (`Translated::fallback`).
+    pub(crate) fallback: bool,
     /// What a bind reads of the stage's program ([`Plan`]).
     pub(crate) plan: Plan,
 }
@@ -651,9 +654,153 @@ impl Plan {
 
 impl Stage {
     pub(crate) fn translated(&self) -> &Translated {
-        if self.quad { self.shader.quad_translated() } else { self.shader.translated() }
-            .expect("host pipelines are made from translated shaders")
+        let t = if self.quad { self.shader.quad_translated() } else { self.shader.translated() }
+            .expect("host pipelines are made from translated shaders");
+        if self.fallback {
+            t.fallback.as_deref().unwrap_or(t)
+        } else {
+            t
+        }
     }
+}
+
+/// Executes a single scoped fallback retry ONLY when a primary compute PSO call
+/// returns `CreateOutcome::OtherError` and a preserved original `GC_7` fallback
+/// exists. Never retries on `Ok`, `PassedOver`, `OutOfMemory`, or `DeviceRemoved`,
+/// and never recurses.
+fn gc7_retry_compute_pso<T, F>(
+    has_fallback: bool,
+    primary: CreateOutcome<T>,
+    retry_once: F,
+) -> (CreateOutcome<T>, bool)
+where
+    F: FnOnce() -> CreateOutcome<T>,
+{
+    match primary {
+        CreateOutcome::OtherError(_) if has_fallback => (retry_once(), true),
+        other => (other, false),
+    }
+}
+
+/// Rebuilds a single compute stage + root signature + serialized root blob from
+/// a preserved original translated `Translated` fallback (never reusing replaced
+/// root/code or `heap_structures`).
+fn build_compute_fallback_root(
+    shader: &Arc<Shader>,
+    translated: &Translated,
+    host: &crate::host::Host,
+    is_amd: bool,
+) -> Result<(Stage, ID3D12RootSignature, Vec<u8>), CreateOutcome<ID3D12PipelineState>> {
+    let t = &translated.host;
+    let visibility = D3D12_SHADER_VISIBILITY_ALL;
+    let mut params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
+    let mut ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
+    let mut samplers = Vec::new();
+    let mut stage = Stage {
+        shader: shader.clone(),
+        user_data: None,
+        root_cbvs: Vec::new(),
+        root_srvs: Vec::new(),
+        root_uavs: Vec::new(),
+        walks_listed: !t.root_srvs.iter().any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
+            && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
+        heap_structures: false,
+        quad: false,
+        fallback: true,
+        plan: Plan::of(translated),
+    };
+    let dwords = t.user_data_dwords();
+    if dwords > 0 {
+        stage.user_data = Some((params.len() as u32, dwords));
+        params.push(user_data_param(dwords, visibility));
+    }
+    for (slots, kind, out) in [
+        (&t.root_cbvs, D3D12_ROOT_PARAMETER_TYPE_CBV, &mut stage.root_cbvs),
+        (&t.root_srvs, D3D12_ROOT_PARAMETER_TYPE_SRV, &mut stage.root_srvs),
+        (&t.root_uavs, D3D12_ROOT_PARAMETER_TYPE_UAV, &mut stage.root_uavs),
+    ] {
+        for &slot in slots {
+            let uav = kind == D3D12_ROOT_PARAMETER_TYPE_UAV;
+            let tabled = if uav {
+                !(slot == larp_shader::emit::SLOT_FAULTS
+                    || slot == larp_shader::emit::sites::SLOT_RT_COUNTS
+                    || crate::rt::is_positions_slot(slot))
+            } else {
+                kind == D3D12_ROOT_PARAMETER_TYPE_SRV && slot == larp_shader::emit::SLOT_TABLES
+            };
+            if tabled {
+                ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
+                    RangeType: if uav {
+                        D3D12_DESCRIPTOR_RANGE_TYPE_UAV
+                    } else {
+                        D3D12_DESCRIPTOR_RANGE_TYPE_SRV
+                    },
+                    NumDescriptors: 1,
+                    BaseShaderRegister: u32::from(slot),
+                    RegisterSpace: ROOT_CBV_SPACE,
+                    Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
+                        | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
+                    OffsetInDescriptorsFromTableStart: 0,
+                }));
+                let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last().expect("pushed range");
+                out.push((slot, params.len() as u32));
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                            NumDescriptorRanges: 1,
+                            pDescriptorRanges: range,
+                        },
+                    },
+                    ShaderVisibility: visibility,
+                });
+                continue;
+            }
+            out.push((slot, params.len() as u32));
+            params.push(D3D12_ROOT_PARAMETER1 {
+                ParameterType: kind,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                        ShaderRegister: u32::from(slot),
+                        RegisterSpace: ROOT_CBV_SPACE,
+                        Flags: root_descriptor_flags(kind, slot),
+                    },
+                },
+                ShaderVisibility: visibility,
+            });
+        }
+    }
+    let places = super::samplers::places(&host.device, &t.static_samplers);
+    for (n, s) in t.static_samplers.iter().enumerate() {
+        samplers.push(D3D12_STATIC_SAMPLER_DESC {
+            Filter: D3D12_FILTER(s.filter as i32),
+            AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),
+            AddressV: D3D12_TEXTURE_ADDRESS_MODE(s.address[1] as i32),
+            AddressW: D3D12_TEXTURE_ADDRESS_MODE(s.address[2] as i32),
+            MipLODBias: s.mip_lod_bias,
+            MaxAnisotropy: s.max_anisotropy,
+            ComparisonFunc: D3D12_COMPARISON_FUNC(s.comparison as i32),
+            BorderColor: D3D12_STATIC_BORDER_COLOR(s.border as i32),
+            MinLOD: s.min_lod,
+            MaxLOD: s.max_lod,
+            ShaderRegister: n as u32,
+            RegisterSpace: SAMPLER_SPACE,
+            ShaderVisibility: visibility,
+        });
+    }
+    if is_amd {
+        note_root_cost(&params);
+    }
+    let (root, mut root_blob) =
+        root_signature(&host.device, &params, &samplers, true, D3D12_ROOT_SIGNATURE_FLAG_NONE)
+            .map_err(|e| {
+                // SAFETY: plain query on a live D3D12 device.
+                super::blobs::classify_create_error::<ID3D12PipelineState>(e, || unsafe {
+                    host.device.GetDeviceRemovedReason()
+                })
+            })?;
+    root_blob.extend(places);
+    Ok((stage, root, root_blob))
 }
 
 fn depth_stencil_writes(d: &D3D12_DEPTH_STENCIL_DESC) -> bool {
@@ -1071,6 +1218,7 @@ impl HostPipeline {
                     && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
                 heap_structures: crate::shader_replace::heap_structures(&shader.hash),
                 quad,
+                fallback: false,
                 plan: Plan::of(translated),
             };
             let dwords = t.user_data_dwords();
@@ -1229,7 +1377,7 @@ impl HostPipeline {
         // The same leased code as bytes for the pipeline's name on disk,
         // backed by the owned `stage_dxil` Arcs alive across this function.
         let dxil = |i: usize| code_slice(stage_dxil.get(i).map(|bytes| &bytes[..]));
-        if compute.is_some() {
+        if let Some(cs) = compute {
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 // SAFETY: a borrowed pointer the description never releases.
                 pRootSignature: unsafe { std::mem::transmute_copy(&root) },
@@ -1251,8 +1399,64 @@ impl HostPipeline {
                     host.device.CreateComputePipelineState(&*with_cached(&desc, cached, |d, c| d.CachedPSO = c))
                 },
             );
-            let pso = match made {
-                CreateOutcome::Ok(pso) => pso,
+            let gc7_fallback = crate::shader_replace::is_gc7_compute(&cs.hash, cs.stage)
+                .then(|| cs.translated().and_then(|t| t.fallback.as_deref()))
+                .flatten();
+            let mut active_root = root;
+            let mut active_stages = bound;
+            let (final_made, retried_gc7) = gc7_retry_compute_pso(gc7_fallback.is_some(), made, || {
+                let fallback_t = gc7_fallback.expect("has_fallback verified");
+                let Some(fallback_dxil) = fallback_t.code.resident() else {
+                    tracing::warn!(?shaders, "host pipeline: GC_7 fallback code missing");
+                    return CreateOutcome::OtherError(windows::core::Error::from(
+                        windows::Win32::Foundation::E_FAIL,
+                    ));
+                };
+                tracing::warn!(
+                    ?shaders,
+                    "host pipeline: GC_7 replacement refused (OtherError); retrying once with original translated shader and interface"
+                );
+                host.log_messages();
+                let _ = super::samplers::take_run_own();
+                let (fb_stage, fb_root, fb_root_blob) =
+                    match build_compute_fallback_root(cs, fallback_t, host, is_amd) {
+                        Ok(built) => built,
+                        Err(err_outcome) => return err_outcome,
+                    };
+                let fb_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    // SAFETY: borrowed pointer outlived by `fb_root` / `active_root`.
+                    pRootSignature: unsafe { std::mem::transmute_copy(&fb_root) },
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: fallback_dxil.as_ptr().cast(),
+                        BytecodeLength: fallback_dxil.len(),
+                    },
+                    ..Default::default()
+                };
+                let fb_name = super::blobs::name("compute", &fb_root_blob, &[&fallback_dxil[..]], "");
+                let fb_made = super::blobs::pipeline_outcome(
+                    &fb_name,
+                    "compute",
+                    &host.device,
+                    &mut reclaimed,
+                    // SAFETY: description points at live `fb_root` and `fallback_dxil`.
+                    |cached| unsafe {
+                        host.device
+                            .CreateComputePipelineState(&*with_cached(&fb_desc, cached, |d, c| d.CachedPSO = c))
+                    },
+                );
+                if matches!(fb_made, CreateOutcome::Ok(_)) {
+                    active_root = fb_root;
+                    active_stages = vec![fb_stage];
+                }
+                fb_made
+            });
+            let pso = match final_made {
+                CreateOutcome::Ok(pso) => {
+                    if retried_gc7 {
+                        tracing::info!(?shaders, "host pipeline: GC_7 fallback PSO succeeded");
+                    }
+                    pso
+                }
                 CreateOutcome::PassedOver => return HostCreateOutcome::PassedOver,
                 CreateOutcome::DeviceRemoved(e) => {
                     tracing::warn!(error = %e, ?shaders, "host pipeline: device removed");
@@ -1265,14 +1469,14 @@ impl HostPipeline {
                     return HostCreateOutcome::OutOfMemory(e);
                 }
                 CreateOutcome::OtherError(e) => {
-                    tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
+                    tracing::warn!(error = %e, ?shaders, retried_gc7, "host pipeline: refused");
                     host.log_messages();
                     return HostCreateOutcome::OtherError;
                 }
             };
             tracing::trace!(?shaders, "host pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
-            let hair_resolve = Self::is_hair_resolve_hash(true, bound.first().map(|s| s.shader.hash.as_str()));
+            let hair_resolve = Self::is_hair_resolve_hash(true, active_stages.first().map(|s| s.shader.hash.as_str()));
             return HostCreateOutcome::Made(HostPipeline {
                 compute: true,
                 mesh: false,
@@ -1280,8 +1484,8 @@ impl HostPipeline {
                 has_depth: false,
                 depth_writes: false,
                 pso: PsoSlot::new(pso, false),
-                root,
-                stages: bound,
+                root: active_root,
+                stages: active_stages,
                 name: format!("{shaders:?}"),
                 slots: 0,
                 inputs: Vec::new(),
@@ -2747,5 +2951,91 @@ mod host_blend_tests {
             |_| {},
         );
         assert!(matches!(po2, Fallback::PassedOver));
+    }
+
+    #[test]
+    fn gc7_retry_exactly_once() {
+        let err = || windows::core::Error::from(windows::Win32::Foundation::E_FAIL);
+
+        // 1. Primary success -> 0 retries.
+        let mut calls = 0u32;
+        let (out, retried) = gc7_retry_compute_pso(true, CreateOutcome::Ok(1u32), || {
+            calls += 1;
+            CreateOutcome::Ok(2)
+        });
+        assert!(matches!(out, CreateOutcome::Ok(1)));
+        assert!(!retried);
+        assert_eq!(calls, 0);
+
+        // 2. Primary OtherError -> fallback success (exactly 1 retry).
+        let mut calls = 0u32;
+        let (out, retried) = gc7_retry_compute_pso(true, CreateOutcome::OtherError(err()), || {
+            calls += 1;
+            CreateOutcome::Ok(2u32)
+        });
+        assert!(matches!(out, CreateOutcome::Ok(2)));
+        assert!(retried);
+        assert_eq!(calls, 1);
+
+        // 3. Primary OtherError -> fallback OtherError (stops at 1 retry, no recursion).
+        let mut calls = 0u32;
+        let (out, retried) = gc7_retry_compute_pso(true, CreateOutcome::<u32>::OtherError(err()), || {
+            calls += 1;
+            CreateOutcome::OtherError(err())
+        });
+        assert!(matches!(out, CreateOutcome::OtherError(_)));
+        assert!(retried);
+        assert_eq!(calls, 1);
+
+        // 4. OutOfMemory -> NEVER retries.
+        let mut calls = 0u32;
+        let (out, retried) = gc7_retry_compute_pso(true, CreateOutcome::OutOfMemory(err()), || {
+            calls += 1;
+            CreateOutcome::Ok(2u32)
+        });
+        assert!(matches!(out, CreateOutcome::OutOfMemory(_)));
+        assert!(!retried);
+        assert_eq!(calls, 0);
+
+        // 5. DeviceRemoved -> NEVER retries.
+        let mut calls = 0u32;
+        let (out, retried) = gc7_retry_compute_pso(true, CreateOutcome::DeviceRemoved(err()), || {
+            calls += 1;
+            CreateOutcome::Ok(2u32)
+        });
+        assert!(matches!(out, CreateOutcome::DeviceRemoved(_)));
+        assert!(!retried);
+        assert_eq!(calls, 0);
+
+        // 6. PassedOver -> NEVER retries.
+        let mut calls = 0u32;
+        let (out, retried) = gc7_retry_compute_pso(true, CreateOutcome::PassedOver, || {
+            calls += 1;
+            CreateOutcome::Ok(2u32)
+        });
+        assert!(matches!(out, CreateOutcome::PassedOver));
+        assert!(!retried);
+        assert_eq!(calls, 0);
+
+        // 7. No fallback available -> NEVER retries on OtherError.
+        let mut calls = 0u32;
+        let (out, retried) = gc7_retry_compute_pso(false, CreateOutcome::OtherError(err()), || {
+            calls += 1;
+            CreateOutcome::Ok(2u32)
+        });
+        assert!(matches!(out, CreateOutcome::OtherError(_)));
+        assert!(!retried);
+        assert_eq!(calls, 0);
+
+        // 8. Recomputed original PSO name via existing blobs::name API differs from replaced PSO name.
+        let replaced_name =
+            crate::pipeline::blobs::name("compute", b"root-replaced", &[b"dxil-gc7-replaced"], "");
+        let original_name =
+            crate::pipeline::blobs::name("compute", b"root-original", &[b"dxil-gc7-original"], "");
+        assert_ne!(replaced_name, original_name);
+        assert_eq!(
+            original_name,
+            crate::pipeline::blobs::name("compute", b"root-original", &[b"dxil-gc7-original"], "")
+        );
     }
 }

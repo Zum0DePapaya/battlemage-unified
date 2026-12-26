@@ -658,13 +658,17 @@ impl Pending {
         // names and is on disk, is passed over without being described
         // (`super::manifest`): no translation, no root signature.
         let expected = if warming { super::manifest::expected(&self.key) } else { None };
+        let has_gc7 = self
+            .shaders
+            .iter()
+            .any(|s| crate::shader_replace::is_gc7_compute(&s.hash, s.stage));
         let decision = super::manifest::warm_decision(
             super::manifest::mode(),
             warming,
             expected.is_some(),
             expected.as_deref().is_some_and(super::blobs::on_disk),
         );
-        let skip = decision == super::manifest::Warm::Skip;
+        let skip = decision == super::manifest::Warm::Skip && !has_gc7;
         let warmed = warm_or_make(
             skip,
             || {
