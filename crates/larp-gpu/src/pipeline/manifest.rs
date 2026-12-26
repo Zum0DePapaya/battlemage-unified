@@ -279,6 +279,15 @@ pub(crate) fn mode() -> Mode {
     MANIFEST.get().map_or(Mode::Off, |loaded| loaded.mode)
 }
 
+fn loaded_has_warm_entries(loaded: &Loaded) -> bool {
+    loaded.mode == Mode::On && !state(loaded).entries.is_empty()
+}
+
+/// Whether a loaded manifest is in [`Mode::On`] and holds at least one entry.
+pub(crate) fn has_warm_entries() -> bool {
+    MANIFEST.get().is_some_and(loaded_has_warm_entries)
+}
+
 /// The blob's name the manifest has for the title pipeline with `key`.
 pub(crate) fn expected(key: &str) -> Option<String> {
     let loaded = MANIFEST.get()?;
@@ -1487,5 +1496,28 @@ mod tests {
         assert_eq!(std::fs::read(&nested).unwrap(), payload);
         assert_eq!(std::fs::read_dir(nested.parent().unwrap()).unwrap().count(), 1);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn has_warm_entries_requires_mode_on_and_non_empty_entries() {
+        let make_loaded = |mode: Mode, with_entry: bool| {
+            let mut entries = Entries::new();
+            if with_entry {
+                entries.insert(name(1), name(2));
+            }
+            Loaded {
+                mode,
+                path: PathBuf::new(),
+                identity: [0; IDENTITY],
+                state: Mutex::new(State { entries, dirty: false }),
+            }
+        };
+
+        assert!(!loaded_has_warm_entries(&make_loaded(Mode::On, false)));
+        assert!(loaded_has_warm_entries(&make_loaded(Mode::On, true)));
+        assert!(!loaded_has_warm_entries(&make_loaded(Mode::Verify, false)));
+        assert!(!loaded_has_warm_entries(&make_loaded(Mode::Verify, true)));
+        assert!(!loaded_has_warm_entries(&make_loaded(Mode::Off, false)));
+        assert!(!loaded_has_warm_entries(&make_loaded(Mode::Off, true)));
     }
 }

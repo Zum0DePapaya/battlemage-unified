@@ -618,27 +618,15 @@ impl Pending {
         // since makes it now; one asking later finds it released.
         // Only defer a cached compute pipeline when dispatch is guaranteed to wait.
         // The heartbeat may not yet be installed when the first warm-up workers start.
-        static DEFER_COMPUTE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-            let env_value = std::env::var("LARP_DEFER_CACHED_COMPUTE").ok();
-            let ram_gib = total_ram_gib();
-            let defer = defer_cached_compute_for(env_value.as_deref(), ram_gib);
-            if defer
-                && !env_value.as_deref().is_some_and(|v| !v.trim().is_empty())
-                && is_low_ram_pc(ram_gib)
-            {
-                tracing::info!(
-                    ram_gib = ram_gib.unwrap_or(0),
-                    "pipeline: <=16 GiB RAM detected; auto-deferring cached compute PSOs (set LARP_DEFER_CACHED_COMPUTE=0 to override)"
-                );
-            }
-            defer
-        });
         // In resident mode an existing blob must still become a live D3D12
         // object during warmup, including for a quad-mask variant. Graphics
         // pipelines that draws asked for in earlier runs (`drawn-pipelines.txt`)
         // are also kept resident unless opted out or Windows commit headroom is low.
         let compute = self.computes();
-        let defer_compute = compute && *DEFER_COMPUTE && HEARTBEAT.load(Ordering::Relaxed) != 0 && waits_for_all();
+        let defer_compute = compute
+            && defer_cached_compute_enabled()
+            && HEARTBEAT.load(Ordering::Relaxed) != 0
+            && waits_for_all();
         let keep_drawn = !compute && keep_drawn_pipeline(&self.key);
         // Loading draw history for the first time can publish a commit pause.
         let commit_low = DRAWN_COMMIT_LOW.load(Ordering::Relaxed);
@@ -648,7 +636,13 @@ impl Pending {
         // held; released there, each was made again at its first draw, and
         // drawn whole with its base pipeline until then ([`ready`]), which
         // shows (dithered clouds flickering).
-        let keep_quad = !compute && keeps_quad_variant(self.base.is_some(), commit_low);
+        let keep_quad = !compute
+            && keep_quad_variant_for(
+                self.base.is_some(),
+                commit_low,
+                quad_prewarm(),
+                total_ram_gib(),
+            );
         // One the title created during its world's load (`LARP_KEEP_WORLD_LOAD`)
         // is made and kept too, as if a draw had asked for it, under the same
         // commit guard as the drawn ones and the quad mask variants.
@@ -961,6 +955,46 @@ fn defer_cached_compute_for(env_value: Option<&str>, ram_gib: Option<u64>) -> bo
         return matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes");
     }
     is_low_ram_pc(ram_gib)
+}
+
+fn defer_cached_compute_enabled() -> bool {
+    static DEFER_COMPUTE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        let env_value = std::env::var("LARP_DEFER_CACHED_COMPUTE").ok();
+        let ram_gib = total_ram_gib();
+        let defer = defer_cached_compute_for(env_value.as_deref(), ram_gib);
+        if defer
+            && !env_value.as_deref().is_some_and(|v| !v.trim().is_empty())
+            && is_low_ram_pc(ram_gib)
+        {
+            tracing::info!(
+                ram_gib = ram_gib.unwrap_or(0),
+                "pipeline: <=16 GiB RAM detected; auto-deferring cached compute PSOs (set LARP_DEFER_CACHED_COMPUTE=0 to override)"
+            );
+        }
+        defer
+    });
+    *DEFER_COMPUTE
+}
+
+fn keep_quad_variant_for(
+    is_quad_variant: bool,
+    commit_low: bool,
+    quad_prewarm: bool,
+    ram_gib: Option<u64>,
+) -> bool {
+    keeps_quad_variant(
+        is_quad_variant,
+        commit_low || (!quad_prewarm && is_low_ram_pc(ram_gib)),
+    )
+}
+
+fn should_queue_listed(
+    preload: bool,
+    manifest_warm_ready: bool,
+    needs_listed_residency: bool,
+    ram_gib: Option<u64>,
+) -> bool {
+    preload || !manifest_warm_ready || needs_listed_residency || !is_low_ram_pc(ram_gib)
 }
 
 fn keep_drawn_pipelines_enabled() -> bool {
@@ -2639,6 +2673,27 @@ fn listed() {
         // Before any listed pipeline is queued: those it names are then
         // passed over undescribed (`Pending::make`).
         super::manifest::load();
+        let preload = preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref());
+        let compute_deferred = defer_cached_compute_enabled()
+            && HEARTBEAT.load(Ordering::Relaxed) != 0
+            && waits_for_all();
+        let needs_listed_residency = keep_graphics_pipelines()
+            || keep_drawn_pipelines_enabled()
+            || !compute_deferred
+            || quad_prewarm();
+        if !should_queue_listed(
+            preload,
+            super::manifest::has_warm_entries(),
+            needs_listed_residency,
+            total_ram_gib(),
+        ) {
+            tracing::info!(
+                ram_gib = total_ram_gib().unwrap_or(0),
+                "pipelines: <=16 GiB RAM with warm manifest; skipping eager listed-catalog queueing"
+            );
+            LISTED_QUEUED.store(true, Ordering::Relaxed);
+            return;
+        }
         let with_variant = super::created::quads();
         let [mut queued, mut variants] = [0u64; 2];
         // What is read here is also what the first save of the list needs
@@ -3376,7 +3431,8 @@ pub(crate) fn worker_count() -> (usize, usize) {
 
 /// Installed physical RAM in GiB (rounded down), or `None` if unavailable.
 fn total_ram_gib() -> Option<u64> {
-    physical_memory().map(|m| m.total_bytes >> 30)
+    static RAM_GIB: OnceLock<Option<u64>> = OnceLock::new();
+    *RAM_GIB.get_or_init(|| physical_memory().map(|m| m.total_bytes >> 30))
 }
 
 /// Default pipeline compiler worker count: scaled to CPU threads AND capped by
@@ -5292,6 +5348,43 @@ mod tests {
             assert!(defer_cached_compute_for(Some("1"), ram));
             assert!(!defer_cached_compute_for(Some("0"), ram));
             assert!(!defer_cached_compute_for(Some("off"), ram));
+        }
+    }
+
+    #[test]
+    fn should_queue_listed_gates_low_ram_warm_manifest_and_residency_overrides() {
+        // Only <=16 GiB with a warm manifest and no preload/residency overrides skips listed().
+        for ram in [Some(15), Some(16)] {
+            assert!(!should_queue_listed(false, true, false, ram));
+            assert!(should_queue_listed(true, true, false, ram));
+            assert!(should_queue_listed(false, false, false, ram));
+            assert!(should_queue_listed(false, true, true, ram));
+        }
+        // >16 GiB and unknown RAM always keep listed() unchanged.
+        for ram in [Some(17), Some(31), Some(32), None] {
+            assert!(should_queue_listed(false, true, false, ram));
+            assert!(should_queue_listed(true, true, false, ram));
+            assert!(should_queue_listed(false, false, false, ram));
+            assert!(should_queue_listed(false, true, true, ram));
+        }
+    }
+
+    #[test]
+    fn keep_quad_variant_for_defers_low_ram_unless_quad_prewarm_and_honors_commit_low() {
+        // Non-quad pipelines are never kept by this guard.
+        for ram in [Some(16), Some(32), None] {
+            assert!(!keep_quad_variant_for(false, false, false, ram));
+            assert!(!keep_quad_variant_for(false, false, true, ram));
+        }
+        // <=16 GiB defers quad variants unless LARP_QUAD_PREWARM=1 is active, and still honors commit_low.
+        assert!(!keep_quad_variant_for(true, false, false, Some(15)));
+        assert!(!keep_quad_variant_for(true, false, false, Some(16)));
+        assert!(keep_quad_variant_for(true, false, true, Some(16)));
+        assert!(!keep_quad_variant_for(true, true, true, Some(16)));
+        // >16 GiB and unknown RAM keep quad variants unless commit_low is active.
+        for ram in [Some(17), Some(32), None] {
+            assert!(keep_quad_variant_for(true, false, false, ram));
+            assert!(!keep_quad_variant_for(true, true, false, ram));
         }
     }
 
