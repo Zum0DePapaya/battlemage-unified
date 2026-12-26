@@ -669,6 +669,9 @@ impl Module {
         if passes & UMIN_FOLD != 0 && self.fold_bounded_umins() {
             dead_clean = false;
         }
+        if passes & (FOLD | RAW_FUSE) == (FOLD | RAW_FUSE) && self.fold_residual_carry_umax() {
+            dead_clean = false;
+        }
         if passes & LEGACY_MUL_CLEAN != 0 && self.clean_legacy_mul() {
             dead_clean = false;
         }
@@ -2495,6 +2498,162 @@ impl Module {
         } else {
             None
         }
+    }
+
+    /// S1.2: runs strictly AFTER `RAW_FUSE` and `UMIN_FOLD`, BEFORE `LEGACY_MUL_CLEAN` and final
+    /// DCE. Replaces surviving unsigned carry fallbacks `s = Add(o, b); c = Cmp(IULT, s, b);
+    /// Select(c, o, s)` feeding a live direct raw-SRV load address (or its original `UMin` clamp)
+    /// in place with `dx.op.binary.i32` opcode `39` (`UMax(o, s)`), ONLY when a pure
+    /// `dx.op.binary.i32` declaration already exists in the module.
+    fn fold_residual_carry_umax(&mut self) -> bool {
+        if !crate::emit::lower::intel_xe2_idiom_gate() || self.blocks.is_empty() {
+            return false;
+        }
+        let Some(bin_fn) = self.funcs.iter().position(|f| {
+            f.name == "dx.op.binary.i32"
+                && f.attr == Some(Attr::ReadNone)
+                && matches!(
+                    self.types.get(f.ty.0 as usize),
+                    Some(TypeDef::Func(ret, args))
+                        if self.int_bits(*ret) == Some(32)
+                            && args.len() == 3
+                            && args.iter().all(|&a| self.int_bits(a) == Some(32))
+                )
+        }) else {
+            return false;
+        };
+        let bin_fn = bin_fn as u32;
+
+        let n = self.insts.len();
+        if n == 0 {
+            return false;
+        }
+        let reached = self.reached();
+
+        // 1. Collect def blocks, module-wide use counts, and terminator uses across reachable blocks.
+        let mut def_block = vec![usize::MAX; n];
+        let mut use_count = vec![0u32; n];
+        let mut term_used = vec![false; n];
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            for &p in &blk.phis {
+                def_block[p as usize] = b;
+            }
+            for &id in &blk.body {
+                def_block[id as usize] = b;
+            }
+            for &id in blk.phis.iter().chain(&blk.body) {
+                visit_operands(&self.insts[id as usize].op, |v| {
+                    if let V::Inst(u) = v {
+                        use_count[u as usize] = use_count[u as usize].saturating_add(1);
+                    }
+                });
+            }
+            if let Some(Term::CondBr(V::Inst(u), ..)) = blk.term {
+                term_used[u as usize] = true;
+                use_count[u as usize] = use_count[u as usize].saturating_add(1);
+            }
+        }
+
+        // 2. Mark direct raw-SRV load addresses (and their original `UMin` clamp inputs) for live loads.
+        let mut raw_addr_target = vec![false; n];
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            for &id in &blk.body {
+                if use_count[id as usize] == 0 {
+                    continue;
+                }
+                let Op::Call(f, args) = &self.insts[id as usize].op else {
+                    continue;
+                };
+                let fname = self.funcs.get(*f as usize).map_or("", |fd| fd.name.as_str());
+                if !matches!(
+                    fname,
+                    "dx.op.rawBufferLoad.f32" | "dx.op.rawBufferLoad.i32"
+                ) || args.len() != 6
+                    || self.int_k(args[0]) != Some((32, 139))
+                    || self.raw_srv(args[1]).is_none()
+                {
+                    continue;
+                }
+                if let V::Inst(off_id) = args[2] {
+                    raw_addr_target[off_id as usize] = true;
+                    if let Op::Call(cf, cargs) = &self.insts[off_id as usize].op
+                        && let Some((V::Inst(inner_id), _)) = self.match_umin_const(*cf, cargs)
+                    {
+                        raw_addr_target[inner_id as usize] = true;
+                    }
+                }
+            }
+        }
+
+        // 3. Match exact `s = Add(o, b)`, same-block single-use `c = Cmp(IULT, s, b)`,
+        //    `Select(c, o, s)` feeding a live direct raw-load address or its original `UMin`.
+        let mut matches: Vec<(u32, V, V)> = Vec::new();
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            for &sel_id in &blk.body {
+                if !raw_addr_target[sel_id as usize] {
+                    continue;
+                }
+                if self.int_bits(self.insts[sel_id as usize].ty) != Some(32) {
+                    continue;
+                }
+                let Op::Select(V::Inst(cmp_id), o, V::Inst(sum_id)) =
+                    self.insts[sel_id as usize].op
+                else {
+                    continue;
+                };
+                // Same-block single-use unsigned `<` compare (no shared compares, no signed compares).
+                if def_block[cmp_id as usize] != b
+                    || term_used[cmp_id as usize]
+                    || use_count[cmp_id as usize] != 1
+                {
+                    continue;
+                }
+                let Op::Cmp(pred::IULT, lhs, rhs) = self.insts[cmp_id as usize].op else {
+                    continue;
+                };
+                if lhs != V::Inst(sum_id) {
+                    continue;
+                }
+                let Op::Bin(Bin::Add, a, b_arg) = self.insts[sum_id as usize].op else {
+                    continue;
+                };
+                let b_val = if a == o {
+                    b_arg
+                } else if b_arg == o {
+                    a
+                } else {
+                    continue;
+                };
+                // Require exact `Cmp(IULT, s, b)` (or symmetric `Cmp(IULT, s, o)`), defined i32 operands.
+                if (rhs != b_val && rhs != o)
+                    || self.is_undef(o)
+                    || self.is_undef(b_val)
+                    || self.int_bits(self.type_of(o)) != Some(32)
+                    || self.int_bits(self.type_of(b_val)) != Some(32)
+                {
+                    continue;
+                }
+                matches.push((sel_id, o, V::Inst(sum_id)));
+            }
+        }
+
+        if matches.is_empty() {
+            return false;
+        }
+        let op39 = self.i32(39);
+        for (sel_id, o, s) in matches {
+            self.insts[sel_id as usize].op = Op::Call(bin_fn, vec![op39, o, s]);
+        }
+        true
     }
 
     fn match_umin_const(&self, f: u32, args: &[V]) -> Option<(V, u32)> {
@@ -10270,5 +10429,301 @@ mod tests {
         );
         let nv_no_fold = run_host(false, false, false, false, 32, 0, Some(0), false);
         assert_eq!(xe2_no_fold, nv_no_fold, "S1.7 FOLD=0 0-byte identity");
+    }
+
+    #[test]
+    fn raw_residual_umax() {
+        // 1. Exhaustive reduced-width u8 proof over ALL 65,536 (o, b) pairs.
+        for o in 0u8..=255 {
+            for b in 0u8..=255 {
+                let s = o.wrapping_add(b);
+                let carry_b = s < b;
+                let carry_o = s < o;
+                assert_eq!(carry_b, carry_o);
+                let orig = if carry_b { o } else { s };
+                let umax = o.max(s);
+                assert_eq!(orig, umax, "u8 mismatch o={o} b={b}");
+            }
+        }
+
+        // 2. u32 wrap-neighbor verification (`0`, `0x7fffffc0`, `0xffffffff`, `b = 0/4/8/12/0x80`,
+        //    and `2^32 - b ± 1`).
+        let biases: &[u32] = &[0, 4, 8, 12, 0x80, 1, 0x7FFF_FFFF, 0xFFFF_FFFF];
+        for &b in biases {
+            let wrap = 0u32.wrapping_sub(b);
+            let o_list = [
+                0u32,
+                1,
+                0x7FFF_FFBF,
+                0x7FFF_FFC0,
+                0x7FFF_FFC1,
+                0xFFFF_FFFE,
+                0xFFFF_FFFF,
+                wrap.wrapping_sub(1),
+                wrap,
+                wrap.wrapping_add(1),
+            ];
+            for o in o_list {
+                let s = o.wrapping_add(b);
+                let orig = if s < b { o } else { s };
+                assert_eq!(orig, o.max(s), "u32 mismatch o={o:#x} b={b:#x}");
+            }
+        }
+
+        let count_iult_and_umax = |m: &Module| -> (usize, usize) {
+            let mut iult = 0;
+            let mut umax = 0;
+            for blk in &m.blocks {
+                for &id in &blk.body {
+                    match &m.insts[id as usize].op {
+                        Op::Cmp(pred::IULT, ..) => iult += 1,
+                        Op::Call(f, args) if m.match_umax_args(*f, args).is_some() => umax += 1,
+                        _ => {}
+                    }
+                }
+            }
+            (iult, umax)
+        };
+
+        // 3. Positive case: unbounded dynamic raw SRV load retains carry fallback after RAW_FUSE
+        //    and UMIN_FOLD, then S1.2 folds `Select(IULT, o, s)` in place to `UMax(o, s)` (op 39)
+        //    and final DCE removes the `IULT` compare!
+        #[derive(Clone, Copy)]
+        enum UmaxCase {
+            SurvivingUnbounded,   // POSITIVE: folds to UMax(o, s), 0 IULT compares left
+            SurvivingMarker0x80,  // POSITIVE: marker bias 0x80 still obeys exact UMax identity
+            SwappedArms,          // REJECT: Select(c, s, o)
+            SharedCompare,        // REJECT: compare used twice
+            SignedCompare,        // REJECT: Cmp(SLT, s, b)
+            CrossBlockCompare,    // REJECT: compare in entry block, Select in block 1
+            NoBinaryDecl,         // REJECT: no existing dx.op.binary.i32 declaration
+            NonRawConsumer,       // REJECT: feeds UAV store data, not a raw SRV load address
+            PostS17MixedBlock,    // POSITIVE: S1.7 dynamic pair preserved + residual load -> UMax
+        }
+
+        let build_umax_case = |case: UmaxCase| -> Module {
+            if matches!(case, UmaxCase::NoBinaryDecl) {
+                // Build a minimal module with NO `dx.op.binary.i32` declaration at all.
+                let mut s = Shader::new(false);
+                let b = s.entry;
+                let h = s.root_srv_handle(SLOT_TABLES);
+                let uav = s.root_uav_handle(0);
+                let zero = s.m.i32(0);
+                let k4 = s.m.i32(4);
+                let undef = s.m.undef(s.t.i32);
+                let m1 = s.m.i8(1);
+                // Direct `rawBufferLoad.f32` via `m.call` (bypasses `Shader::op`'s UMin clamp
+                // so `dx.op.binary.i32` is never declared!).
+                let i8t = s.m.int(8);
+                let raw_fn_ty = s.m.func_ty(
+                    s.t.res_ret,
+                    vec![s.t.i32, s.t.handle, s.t.i32, s.t.i32, i8t, s.t.i32],
+                );
+                s.m.ptr(raw_fn_ty);
+                let f_raw = s.m.function("dx.op.rawBufferLoad.f32", raw_fn_ty, Some(Attr::ReadOnly), false);
+                let op139 = s.m.i32(139);
+                let r0 = s.m.call(b, f_raw, vec![op139, h, zero, undef, m1, k4]);
+                let f0 = s.m.extract(b, r0, 0);
+                let o = s.m.cast(b, Cast::Bitcast, f0, s.t.i32);
+                let r1 = s.m.call(b, f_raw, vec![op139, h, k4, undef, m1, k4]);
+                let f1 = s.m.extract(b, r1, 0);
+                let bv = s.m.cast(b, Cast::Bitcast, f1, s.t.i32);
+                let sum = s.m.bin(b, Bin::Add, o, bv);
+                let carry = s.m.cmp(b, pred::IULT, sum, bv);
+                let sel = s.m.select(b, carry, o, sum);
+                let r2 = s.m.call(b, f_raw, vec![op139, h, sel, undef, m1, k4]);
+                let f2 = s.m.extract(b, r2, 0);
+                let out = s.m.cast(b, Cast::Bitcast, f2, s.t.i32);
+                let st_ty = s.m.func_ty(
+                    s.t.void,
+                    vec![s.t.i32, s.t.handle, s.t.i32, s.t.i32, s.t.i32, s.t.i32, s.t.i32, s.t.i32, i8t, s.t.i32],
+                );
+                s.m.ptr(st_ty);
+                let f_st = s.m.function("dx.op.rawBufferStore.i32", st_ty, Some(Attr::NoUnwind), false);
+                let op140 = s.m.i32(140);
+                s.m.call(b, f_st, vec![op140, uav, zero, undef, out, undef, undef, undef, m1, k4]);
+                s.m.terminate(b, Term::Ret);
+                return s.m;
+            }
+
+            let (mut s, h, raw_bias) = biased_view_isolated(false);
+            let b = s.entry;
+            let zero = s.m.i32(0);
+            let k2 = s.m.i32(2);
+            let k4 = s.m.i32(4);
+            let undef = s.m.undef(s.t.i32);
+            let m1 = s.m.i8(1);
+            let uav = s.root_uav_handle(0);
+            let idx_srv = s.root_srv_handle(1);
+            let o = dword(&mut s, idx_srv, zero); // unbounded dynamic offset!
+
+            let bias = match case {
+                UmaxCase::SurvivingMarker0x80 => s.m.i32(crate::emit::SHIFT_STRUCTURE),
+                _ => raw_bias,
+            };
+
+            let mut extra_xor = zero;
+            if matches!(case, UmaxCase::PostS17MixedBlock) {
+                // Add an S1.7-eligible bounded dynamic pair `(A, A+4)` in the same block!
+                let c = capped(&mut s, o, 1000);
+                let base_a = s.m.bin(b, Bin::Shl, c, k2);
+                let sel1 = guarded(&mut s, base_a, raw_bias, false);
+                let x1 = dword(&mut s, h, sel1);
+                let a2 = s.m.bin(b, Bin::Add, base_a, k4);
+                let sel2 = guarded(&mut s, a2, raw_bias, false);
+                let x2 = dword(&mut s, h, sel2);
+                extra_xor = s.m.bin(b, Bin::Xor, x1, x2);
+            }
+
+            if matches!(case, UmaxCase::CrossBlockCompare) {
+                let sum = s.m.bin(b, Bin::Add, o, bias);
+                let carry = s.m.cmp(b, pred::IULT, sum, bias);
+                let cond = s.m.cmp(b, pred::NE, o, zero);
+                let b1 = s.m.new_block();
+                let b2 = s.m.new_block();
+                s.m.terminate(b, Term::CondBr(cond, b1, b2));
+                let sel = s.m.select(b1, carry, o, sum);
+                let r = s.op(b1, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[h, sel, undef, m1, k4]);
+                let f = s.m.extract(b1, r, 0);
+                let out = s.m.cast(b1, Cast::Bitcast, f, s.t.i32);
+                s.op(b1, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140, &[uav, zero, undef, out, undef, undef, undef, m1, k4]);
+                s.m.terminate(b1, Term::Br(b2));
+                s.m.terminate(b2, Term::Ret);
+                return s.m;
+            }
+
+            let sum = s.m.bin(b, Bin::Add, o, bias);
+            let pred_code = if matches!(case, UmaxCase::SignedCompare) {
+                pred::SLT
+            } else {
+                pred::IULT
+            };
+            let carry = s.m.cmp(b, pred_code, sum, bias);
+            let sel = if matches!(case, UmaxCase::SwappedArms) {
+                s.m.select(b, carry, sum, o)
+            } else {
+                s.m.select(b, carry, o, sum)
+            };
+
+            let out = if matches!(case, UmaxCase::NonRawConsumer) {
+                sel
+            } else {
+                let x = dword(&mut s, h, sel);
+                let x = s.m.bin(b, Bin::Xor, x, extra_xor);
+                if matches!(case, UmaxCase::SharedCompare) {
+                    let k1 = s.m.i32(1);
+                    let flag = s.m.select(b, carry, k1, zero);
+                    s.m.bin(b, Bin::Xor, x, flag)
+                } else {
+                    x
+                }
+            };
+            s.op(b, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140, &[uav, zero, undef, out, undef, undef, undef, m1, k4]);
+            s.m.terminate(b, Term::Ret);
+            s.m
+        };
+
+        let run_umax = |case: UmaxCase, xe2: bool| -> Module {
+            let mut m = build_umax_case(case);
+            {
+                let _g = if xe2 { Xe2OptHostGuard::xe2() } else { Xe2OptHostGuard::excluded_nv() };
+                if matches!(case, UmaxCase::PostS17MixedBlock) {
+                    // Run exact post-RAW_FUSE + UMIN_FOLD + S1.2 + DEAD pipeline with explicit
+                    // `LIMITS` (no process-wide heap limit mutation, race-free under parallel tests).
+                    m.optimise(ALL & !DEAD);
+                    let effects = m.effects();
+                    m.fuse_raw_loads(&effects, Some(LIMITS));
+                    m.fold_bounded_umins();
+                    m.fold_residual_carry_umax();
+                    m.optimise(DEAD);
+                } else {
+                    m.optimise(ALL | RAW_FUSE | UMIN_FOLD);
+                }
+            }
+            m
+        };
+
+        // Positive cases: SurvivingUnbounded & SurvivingMarker0x80 fold to UMax(o, s) and DCE IULT!
+        for (label, case) in [
+            ("SurvivingUnbounded", UmaxCase::SurvivingUnbounded),
+            ("SurvivingMarker0x80", UmaxCase::SurvivingMarker0x80),
+        ] {
+            let xe2 = run_umax(case, true);
+            let nv = run_umax(case, false);
+            let (x_iult, x_umax) = count_iult_and_umax(&xe2);
+            let (n_iult, n_umax) = count_iult_and_umax(&nv);
+            assert_eq!(x_iult, 0, "{label}: Xe2 must DCE the IULT compare after UMax fold");
+            assert_eq!(x_umax, 1, "{label}: Xe2 must emit exactly 1 UMax (op 39)");
+            assert_eq!(n_iult, 1, "{label}: baseline must keep 1 IULT compare");
+            assert_eq!(n_umax, 0, "{label}: baseline must emit 0 UMax calls");
+            xe2.write();
+        }
+
+        // Post-S1.7 mixed block: S1.7 dynamic pair stays fused (mask 3) AND residual unbounded load
+        // folds its carry fallback to UMax(o, s) with 0 IULT compares remaining!
+        {
+            let xe2 = run_umax(UmaxCase::PostS17MixedBlock, true);
+            let nv = run_umax(UmaxCase::PostS17MixedBlock, false);
+            let (x_iult, x_umax) = count_iult_and_umax(&xe2);
+            assert_eq!(x_iult, 0, "PostS17MixedBlock: all IULT compares must be gone");
+            assert_eq!(x_umax, 1, "PostS17MixedBlock: residual load must fold to 1 UMax");
+            let x_loads = raw_loads_in(&xe2, 0);
+            let n_loads = raw_loads_in(&nv, 0);
+            assert_eq!(x_loads.len(), n_loads.len() - 1, "S1.7 pair must remain fused after S1.2");
+            assert_eq!(x_loads.iter().filter(|l| l.1 == 3).count(), 1, "S1.7 mask-3 pair preserved");
+            xe2.write();
+        }
+
+        // Rejection cases: swapped arms, shared compare, signed compare, cross-block compare,
+        // missing binary.i32 decl, non-raw consumer -> ALL 0-byte delta vs excluded host!
+        for (label, case) in [
+            ("SwappedArms", UmaxCase::SwappedArms),
+            ("SharedCompare", UmaxCase::SharedCompare),
+            ("SignedCompare", UmaxCase::SignedCompare),
+            ("CrossBlockCompare", UmaxCase::CrossBlockCompare),
+            ("NoBinaryDecl", UmaxCase::NoBinaryDecl),
+            ("NonRawConsumer", UmaxCase::NonRawConsumer),
+        ] {
+            let xe2 = run_umax(case, true);
+            let nv = run_umax(case, false);
+            assert_eq!(
+                xe2.write(),
+                nv.write(),
+                "raw_residual_umax must reject {label} with 0-byte delta"
+            );
+            if matches!(case, UmaxCase::NoBinaryDecl) {
+                assert!(
+                    !xe2.funcs.iter().any(|f| f.name == "dx.op.binary.i32"),
+                    "NoBinaryDecl must NEVER synthesize dx.op.binary.i32"
+                );
+            }
+        }
+
+        // Excluded-host 0-byte identity across Alchemist, NVIDIA, AMD Wave64, Wine,
+        // unknown capabilities, and FOLD=0 (race-free: no global heap-limit mutation).
+        let run_host = |amd, amd_w, intel_w, xe_hpg, min_w, forms, opt_bits, passes| -> Vec<u8> {
+            let mut m = build_umax_case(UmaxCase::SurvivingUnbounded);
+            let _g = Xe2OptHostGuard::set(amd, amd_w, intel_w, xe_hpg, min_w, forms, opt_bits);
+            m.optimise(passes);
+            m.write()
+        };
+        let nv_base = run_host(false, false, false, false, 32, 0, Some(ALL), ALL | RAW_FUSE | UMIN_FOLD);
+        for &(label, amd, amd_w, intel_w, xe_hpg, min_w, forms) in &[
+            ("Alchemist xe_hpg", false, false, true, true, 8, crate::emit::INTEL_WAVE16_AGNOSTIC),
+            ("AMD Wave64", true, true, false, false, 32, 0),
+            ("Wine", false, false, false, false, 16, crate::emit::INTEL_WAVE16_AGNOSTIC),
+            ("Unknown min_wave=0", false, false, true, false, 0, crate::emit::INTEL_WAVE16_AGNOSTIC),
+            ("AMD veto", true, true, true, false, 16, crate::emit::INTEL_WAVE16_AGNOSTIC),
+        ] {
+            let got = run_host(amd, amd_w, intel_w, xe_hpg, min_w, forms, Some(ALL), ALL | RAW_FUSE | UMIN_FOLD);
+            assert_eq!(got, nv_base, "S1.2 excluded-host 0-byte identity failed for {label}");
+        }
+        let xe2_no_fold = run_host(
+            false, false, true, false, 16, crate::emit::INTEL_WAVE16_AGNOSTIC, Some(0), (ALL & !FOLD) | RAW_FUSE | UMIN_FOLD,
+        );
+        let nv_no_fold = run_host(
+            false, false, false, false, 32, 0, Some(0), (ALL & !FOLD) | RAW_FUSE | UMIN_FOLD,
+        );
+        assert_eq!(xe2_no_fold, nv_no_fold, "S1.2 FOLD=0 0-byte identity");
     }
 }
