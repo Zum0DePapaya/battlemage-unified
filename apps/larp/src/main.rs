@@ -463,6 +463,10 @@ fn main() -> Result<()> {
             // The start options chosen in the settings menu, where the
             // environment and the command line leave them.
             let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, card_budget);
+            if execute {
+                larp_gpu::overlay::perf::init_hud(header::commit(), std::time::Instant::now());
+                larp_gpu::overlay::start_worker();
+            }
             if let Some(host) = host {
                 advisor::check(read.and_then(|(mb, same_profile)| same_profile.then_some(mb)));
                 mods::load_all(host);

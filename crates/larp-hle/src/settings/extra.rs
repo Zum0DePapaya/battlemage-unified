@@ -122,7 +122,7 @@ pub(super) fn current(s: &State, i: usize) -> usize {
                         "0" | "off" => "off",
                         "mini" | "small" | "minimal" => "minimal",
                         "bar" | "strip" | "horizontal" => "bar",
-                        "1" | "medium" | "normal" => "normal",
+                        "1" | "medium" | "normal" | "compact" => "normal",
                         "dev" | "full" | "detailed" => "dev",
                         other => other,
                     };
@@ -1155,6 +1155,8 @@ mod tests {
             ("1", "normal"),
             ("medium", "normal"),
             ("normal", "normal"),
+            ("compact", "normal"),
+            ("COMPACT", "normal"),
             ("dev", "dev"),
             ("full", "dev"),
             ("detailed", "dev"),

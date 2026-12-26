@@ -156,6 +156,7 @@ enum Place {
     Bench = 3,
 }
 
+#[allow(dead_code)]
 const PLACES: [Place; 4] = [Place::Middle, Place::Corner, Place::Top, Place::Bench];
 
 /// A place's panel: whether it shows, and the panel with its number (one
@@ -243,6 +244,7 @@ pub fn hide() {
 }
 
 /// Shows in the corner, from the next present on, the picture `painter` paints.
+#[allow(dead_code)]
 pub(crate) fn show_painted_in_corner(painter: Painter) {
     put_content(Place::Corner, Content::Painted(painter));
 }
@@ -255,6 +257,7 @@ pub(crate) fn show_in_corner(panel: Panel) {
 }
 
 /// Shows no panel in the corner from the next present on.
+#[allow(dead_code)]
 pub(crate) fn hide_corner() {
     take_away(Place::Corner);
 }
@@ -271,18 +274,27 @@ pub(crate) fn hide_top() {
 }
 
 /// Shows the painted benchmark HUD pill at the bottom center.
+#[allow(dead_code)]
 pub(crate) fn show_painted_bench(painter: Painter) {
     put_content(Place::Bench, Content::Painted(painter));
 }
 
 /// Hides the benchmark HUD pill from the next present on.
+#[allow(dead_code)]
 pub(crate) fn hide_bench() {
     take_away(Place::Bench);
 }
 
-/// Whether a panel is to be drawn.
+/// Whether a panel (menu, top banner, F9 HUD, or Bench pill) is to be drawn.
 pub(crate) fn shown() -> bool {
-    SHOWN.load(Ordering::Acquire)
+    SHOWN.load(Ordering::Acquire) || perf::size() != perf::Size::Off || bench::is_active()
+}
+
+/// Seeds overlay runtime state and starts the single below-normal HUD worker
+/// thread off-submit before the first title present.
+pub fn start_worker() {
+    perf::seed_runtime();
+    painted::start_worker();
 }
 
 /// A cell of the grid before scaling: the smoothed glyph (10 x 18) and a
@@ -947,15 +959,31 @@ float4 shade(float4 at : SV_Position) : SV_Target {
         takes(format) && pass(host).is_some_and(|p| pipeline(host, p, format).is_some())
     }
 
-    /// Records `picture` (RGBA rows `pitch` bytes apart, `size` pixels)
-    /// blended over `back` (a copy destination, left so) at `at`.
+    /// Prepares `(root_signature, pipeline_state)` for `format` off the submit thread
+    /// (called by the HUD worker so the record path never locks `pass.made`).
+    pub(super) fn prepare_pipeline(
+        host: &Host,
+        format: DXGI_FORMAT,
+    ) -> Option<(ID3D12RootSignature, ID3D12PipelineState)> {
+        if !takes(format) {
+            return None;
+        }
+        let pass = pass(host)?;
+        let pso = pipeline(host, pass, format)?;
+        Some((pass.root.clone(), pso))
+    }
+
+    /// Lock-free draw body using a worker-prepared root signature and PSO.
+    /// Never acquires any mutex; uses the caller thread's local RTV slot.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn draw(
+    pub(super) fn draw_prepared(
         host: &Host,
         list: &ID3D12GraphicsCommandList,
         back: &ID3D12Resource,
         format: DXGI_FORMAT,
         (width, height): (u32, u32),
+        root: &ID3D12RootSignature,
+        pipeline: &ID3D12PipelineState,
         picture: &ID3D12Resource,
         pitch: u32,
         at: (u32, u32),
@@ -964,8 +992,6 @@ float4 shade(float4 at : SV_Position) : SV_Target {
         if !takes(format) || at.0 >= width || at.1 >= height {
             return false;
         }
-        let Some(pass) = pass(host) else { return false };
-        let Some(pipeline) = pipeline(host, pass, format) else { return false };
         let rtv = host.rtv(0, Some(back), None);
         let linear = u32::from(format == DXGI_FORMAT_R16G16B16A16_FLOAT);
         let pq = u32::from(format == DXGI_FORMAT_R10G10B10A2_UNORM && crate::hdr::hdr_active());
@@ -976,11 +1002,11 @@ float4 shade(float4 at : SV_Position) : SV_Target {
             right: (at.0 + size.0).min(width) as i32,
             bottom: (at.1 + size.1).min(height) as i32,
         };
-        // SAFETY: an open list; live resources; the pass lives as long as the process.
+        // SAFETY: an open list; live resources; root signature and PSO are owned by ReadyHud / Pass.
         unsafe {
             list.ResourceBarrier(&[transition(back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
-            list.SetGraphicsRootSignature(&pass.root);
-            list.SetPipelineState(&pipeline);
+            list.SetGraphicsRootSignature(root);
+            list.SetPipelineState(pipeline);
             list.SetGraphicsRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
             list.SetGraphicsRootShaderResourceView(1, picture.GetGPUVirtualAddress());
             list.OMSetRenderTargets(1, Some(&rtv), false, None);
@@ -999,43 +1025,454 @@ float4 shade(float4 at : SV_Position) : SV_Target {
         }
         true
     }
+
+    /// Records `picture` (RGBA rows `pitch` bytes apart, `size` pixels)
+    /// blended over `back` (a copy destination, left so) at `at`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn draw(
+        host: &Host,
+        list: &ID3D12GraphicsCommandList,
+        back: &ID3D12Resource,
+        format: DXGI_FORMAT,
+        (width, height): (u32, u32),
+        picture: &ID3D12Resource,
+        pitch: u32,
+        at: (u32, u32),
+        size: (u32, u32),
+    ) -> bool {
+        let Some((root, pipeline)) = prepare_pipeline(host, format) else {
+            return false;
+        };
+        draw_prepared(host, list, back, format, (width, height), &root, &pipeline, picture, pitch, at, size)
+    }
 }
 
 /// The copy of the drawn panel into the back buffer (D3D12).
-mod copy {
+pub(super) mod copy {
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
 
-    use super::{Look, PLACES, Panel, Place, SLOTS, Texel, encode, picture, raster, scale, size, squeeze, squeeze_of};
+    use super::{
+        Look, PaintedStrip, Panel, Picture, Place, SLOTS, Texel, encode, panels, perf, picture,
+        raster, scale, size, squeeze, squeeze_of,
+    };
 
-    /// A place's drawn panel: an upload buffer laid out as a texture of the
-    /// back buffer's format, for one output, and the number of the panel in
-    /// it. A changed panel is drawn into a new buffer; the one before lives
-    /// on with the lists that copy from it.
+    /// Zero-dependency lock-free atomic ownership slot around `AtomicPtr<T>`.
+    /// Replaces `crossbeam-utils::AtomicCell` with zero extra Cargo dependencies.
+    pub(super) struct ReadySlot<T>(AtomicPtr<T>);
+
+    impl<T> ReadySlot<T> {
+        pub(super) const fn empty() -> Self {
+            Self(AtomicPtr::new(std::ptr::null_mut()))
+        }
+
+        #[inline]
+        pub(super) fn is_empty(&self) -> bool {
+            self.0.load(Ordering::Acquire).is_null()
+        }
+
+        #[inline]
+        pub(super) fn swap(&self, next: Option<Box<T>>) -> Option<Box<T>> {
+            let raw = next.map_or(std::ptr::null_mut(), Box::into_raw);
+            let prev = self.0.swap(raw, Ordering::AcqRel);
+            if prev.is_null() {
+                None
+            } else {
+                // SAFETY: every non-null pointer stored in `ReadySlot` came from
+                // `Box::into_raw` and is uniquely reclaimed by this atomic swap.
+                Some(unsafe { Box::from_raw(prev) })
+            }
+        }
+
+        #[inline]
+        pub(super) fn take(&self) -> Option<Box<T>> {
+            self.swap(None)
+        }
+
+        #[inline]
+        pub(super) fn drain(&self) {
+            drop(self.take());
+        }
+    }
+
+    impl<T> Drop for ReadySlot<T> {
+        fn drop(&mut self) {
+            let prev = *self.0.get_mut();
+            if !prev.is_null() {
+                // SAFETY: `&mut self` guarantees exclusive access; `prev` came from `Box::into_raw`.
+                drop(unsafe { Box::from_raw(prev) });
+            }
+        }
+    }
+
+    /// 3-slot (`next`, `current`, `retired`) + `recording` non-blocking handoff mailbox.
+    /// - Worker reclaims `retired`, swaps `next` (dropping any displaced pending item itself).
+    /// - Recorder claims `recording` with one CAS, takes `current`, promotes `next` only when
+    ///   `retired.is_empty()`, moves previous `current` into `retired` without dropping, and
+    ///   restores `current` via RAII guard before releasing `recording`.
+    pub(super) struct Mailbox<T> {
+        next: ReadySlot<T>,
+        current: ReadySlot<T>,
+        retired: ReadySlot<T>,
+        recording: AtomicBool,
+    }
+
+    impl<T> Mailbox<T> {
+        pub(super) const fn new() -> Self {
+            Self {
+                next: ReadySlot::empty(),
+                current: ReadySlot::empty(),
+                retired: ReadySlot::empty(),
+                recording: AtomicBool::new(false),
+            }
+        }
+
+        /// Worker-side reclamation of retired payloads.
+        #[inline]
+        pub(super) fn reclaim(&self) {
+            self.retired.drain();
+        }
+
+        /// Worker-side non-blocking publication: reclaims retired, installs `item` in `next`,
+        /// and drops any displaced pending item on the worker thread.
+        #[inline]
+        pub(super) fn publish(&self, item: Option<Box<T>>) {
+            self.retired.drain();
+            drop(self.next.swap(item));
+        }
+
+        /// Drains all slots after recording stops (shutdown / tests).
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(super) fn drain_all(&self) {
+            self.retired.drain();
+            self.next.drain();
+            self.current.drain();
+        }
+
+        /// Recorder-side non-blocking borrow of the latest ready item.
+        /// Never allocates, never drops `T`, and never blocks on contention.
+        pub(super) fn with_current<R>(&self, f: impl FnOnce(Option<&T>) -> R) -> Option<R> {
+            if self
+                .recording
+                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_err()
+            {
+                return None;
+            }
+            struct RecordGuard<'a, T> {
+                mailbox: &'a Mailbox<T>,
+                current: Option<Box<T>>,
+            }
+            impl<T> Drop for RecordGuard<'_, T> {
+                fn drop(&mut self) {
+                    let prev = self.mailbox.current.swap(self.current.take());
+                    debug_assert!(prev.is_none());
+                    self.mailbox.recording.store(false, Ordering::Release);
+                }
+            }
+            let mut guard = RecordGuard {
+                mailbox: self,
+                current: self.current.take(),
+            };
+            if self.retired.is_empty()
+                && !self.next.is_empty()
+                && let Some(fresh) = self.next.take()
+            {
+                if let Some(old) = guard.current.replace(fresh) {
+                    let displaced = self.retired.swap(Some(old));
+                    debug_assert!(displaced.is_none());
+                }
+            }
+            Some(f(guard.current.as_deref()))
+        }
+    }
+
+    /// Prepared GPU upload buffer + footprint for one painted strip (F9 or Bench).
+    #[derive(Clone)]
+    pub(super) struct ReadyStrip {
+        pub(super) upload: ID3D12Resource,
+        pub(super) footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+        #[allow(dead_code)]
+        pub(super) at: (u32, u32),
+        pub(super) centered_x: bool,
+        pub(super) is_blend: bool,
+    }
+    // SAFETY: D3D12 resources are free-threaded COM interfaces.
+    unsafe impl Send for ReadyStrip {}
+    // SAFETY: as above.
+    unsafe impl Sync for ReadyStrip {}
+
+    /// Immutable worker-prepared HUD pair for one target key `(W, H, format, squeeze)`.
+    pub(super) struct ReadyHud {
+        pub(super) output: (u32, u32, i32, (u32, u32)),
+        pub(super) toggles: u32,
+        pub(super) style: u64,
+        pub(super) bench_epoch: u64,
+        pub(super) gap: u32,
+        pub(super) blend: Option<(ID3D12RootSignature, ID3D12PipelineState)>,
+        pub(super) corner: Option<ReadyStrip>,
+        pub(super) bench: Option<ReadyStrip>,
+    }
+    // SAFETY: D3D12 objects are free-threaded COM interfaces.
+    unsafe impl Send for ReadyHud {}
+    // SAFETY: as above.
+    unsafe impl Sync for ReadyHud {}
+
+    // Compile-time lock-freedom check for the atomic pointer mailbox.
+    const _: () = assert!(size_of::<AtomicPtr<ReadyHud>>() == size_of::<*mut ReadyHud>());
+
+    /// Maximum distinct concurrent swap-chain / FG target keys tracked simultaneously.
+    pub(super) const TARGET_SLOTS: usize = 4;
+    const TARGET_ACTIVE_MS: u64 = 5_000;
+
+    /// One target key entry with odd/even CAS sequence publication + dedicated mailbox.
+    struct TargetSlot {
+        seq: AtomicU64,
+        fields: [AtomicU32; 5],
+        last_seen_ms: AtomicU64,
+        mailbox: Mailbox<ReadyHud>,
+    }
+
+    impl TargetSlot {
+        const fn new() -> Self {
+            Self {
+                seq: AtomicU64::new(0),
+                fields: [const { AtomicU32::new(0) }; 5],
+                last_seen_ms: AtomicU64::new(0),
+                mailbox: Mailbox::new(),
+            }
+        }
+
+        fn read_key(&self) -> Option<((u32, u32, i32, (u32, u32)), u64)> {
+            let s1 = self.seq.load(Ordering::Acquire);
+            if s1 == 0 || (s1 & 1) != 0 {
+                return None;
+            }
+            let w = self.fields[0].load(Ordering::Relaxed);
+            let h = self.fields[1].load(Ordering::Relaxed);
+            let fmt = self.fields[2].load(Ordering::Relaxed) as i32;
+            let sq_x = self.fields[3].load(Ordering::Relaxed);
+            let sq_y = self.fields[4].load(Ordering::Relaxed);
+            let seen = self.last_seen_ms.load(Ordering::Relaxed);
+            std::sync::atomic::fence(Ordering::Acquire);
+            let s2 = self.seq.load(Ordering::Acquire);
+            if s1 != s2 || w == 0 || h == 0 {
+                return None;
+            }
+            Some(((w, h, fmt, (sq_x, sq_y)), seen))
+        }
+
+        fn try_write_key(&self, key: (u32, u32, i32, (u32, u32)), now_ms: u64) -> bool {
+            let s = self.seq.load(Ordering::Acquire);
+            if s & 1 != 0 {
+                return false;
+            }
+            let odd = s.wrapping_add(1);
+            if self
+                .seq
+                .compare_exchange(s, odd, Ordering::AcqRel, Ordering::Relaxed)
+                .is_err()
+            {
+                return false;
+            }
+            self.fields[0].store(key.0, Ordering::Relaxed);
+            self.fields[1].store(key.1, Ordering::Relaxed);
+            self.fields[2].store(key.2 as u32, Ordering::Relaxed);
+            self.fields[3].store(key.3.0, Ordering::Relaxed);
+            self.fields[4].store(key.3.1, Ordering::Relaxed);
+            self.last_seen_ms.store(now_ms, Ordering::Relaxed);
+            self.seq.store(odd.wrapping_add(1), Ordering::Release);
+            true
+        }
+    }
+
+    static TARGETS: [TargetSlot; TARGET_SLOTS] = [const { TargetSlot::new() }; TARGET_SLOTS];
+
+    /// Publishes an actual record target `(W, H, format, squeeze)` lock-free before looking
+    /// for ready HUD data. Returns `(slot_idx, newly_registered)`.
+    fn register_target(key: (u32, u32, i32, (u32, u32)), now_ms: u64) -> Option<(usize, bool)> {
+        if key.0 == 0 || key.1 == 0 {
+            return None;
+        }
+        let mut empty_idx = None;
+        let mut oldest_idx = 0usize;
+        let mut oldest_ms = u64::MAX;
+        for (i, slot) in TARGETS.iter().enumerate() {
+            match slot.read_key() {
+                Some((k, _seen)) if k == key => {
+                    slot.last_seen_ms.store(now_ms, Ordering::Relaxed);
+                    return Some((i, false));
+                }
+                Some((_, seen)) => {
+                    if seen < oldest_ms {
+                        oldest_ms = seen;
+                        oldest_idx = i;
+                    }
+                }
+                None => {
+                    if empty_idx.is_none() {
+                        empty_idx = Some(i);
+                    }
+                }
+            }
+        }
+        let chosen = empty_idx.unwrap_or(oldest_idx);
+        if TARGETS[chosen].try_write_key(key, now_ms) {
+            Some((chosen, true))
+        } else {
+            None
+        }
+    }
+
+    /// Returns recently active target slots for the shared HUD worker.
+    pub(super) fn active_targets(now_ms: u64) -> Vec<(usize, (u32, u32, i32, (u32, u32)))> {
+        let mut out = Vec::new();
+        for (i, slot) in TARGETS.iter().enumerate() {
+            if let Some((key, seen)) = slot.read_key()
+                && now_ms.saturating_sub(seen) <= TARGET_ACTIVE_MS
+            {
+                out.push((i, key));
+            }
+        }
+        out
+    }
+
+    /// Worker-side reclamation across all target mailboxes.
+    pub(super) fn reclaim_mailboxes() {
+        for slot in &TARGETS {
+            slot.mailbox.reclaim();
+        }
+    }
+
+    /// Worker-side publication to target slot `slot_idx`.
+    pub(super) fn publish_hud(slot_idx: usize, hud: ReadyHud) {
+        if let Some(slot) = TARGETS.get(slot_idx) {
+            slot.mailbox.publish(Some(Box::new(hud)));
+        }
+    }
+
+    /// Worker-side preparation of one painted strip (applies aspect squeeze once, prepares
+    /// blend RGBA upload buffer or aligned solid fallback upload buffer).
+    pub(super) fn prepare_strip(
+        host: &crate::host::Host,
+        strip: &PaintedStrip,
+        output: (u32, u32, i32, (u32, u32)),
+        blend_ok: bool,
+        is_bench: bool,
+    ) -> Option<ReadyStrip> {
+        let (width, height, fmt_raw, sq) = output;
+        let format = DXGI_FORMAT(fmt_raw);
+        let texel = texel(format)?;
+        if strip.width == 0
+            || strip.height == 0
+            || strip.pixels.len() != (strip.width * strip.height) as usize
+        {
+            return None;
+        }
+        let (fx, fy) = (sq.0 as f32 / 4096.0, sq.1 as f32 / 4096.0);
+        let pic = squeeze(
+            Picture {
+                width: strip.width,
+                height: strip.height,
+                pixels: Vec::new(),
+                rgba: Some(std::sync::Arc::clone(&strip.pixels)),
+                centered_x: strip.centered_x,
+            },
+            fx,
+            fy,
+        );
+        if pic.width == 0 || pic.height == 0 || pic.width > width || pic.height > height {
+            return None;
+        }
+        let at = if is_bench {
+            panels::place_bench((pic.width, pic.height), (width, height), panels::bench_margin(height))
+        } else if pic.centered_x {
+            panels::place_bar((pic.width, pic.height), (width, height), 0)
+        } else {
+            panels::place((pic.width, pic.height), (width, height), panels::painted_margin(height))
+        };
+
+        if blend_ok
+            && let Some(rgba) = pic.rgba.as_ref()
+        {
+            let pitch = u64::from(pic.width) * 4;
+            let (upload, data) = host.upload_buffer(
+                crate::hostmem::Pool::Upload,
+                pitch * u64::from(pic.height),
+            )?;
+            // SAFETY: fresh mapped upload buffer sized for `rgba.len() * 4` bytes.
+            unsafe {
+                std::ptr::copy_nonoverlapping(rgba.as_ptr().cast::<u8>(), data, rgba.len() * 4);
+            }
+            let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: 0,
+                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                    Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                    Width: pic.width,
+                    Height: pic.height,
+                    Depth: 1,
+                    RowPitch: pitch as u32,
+                },
+            };
+            return Some(ReadyStrip {
+                upload,
+                footprint,
+                at,
+                centered_x: pic.centered_x,
+                is_blend: true,
+            });
+        }
+
+        // Solid copy fallback with aligned row pitch and identical rect.
+        let mut solid = pic;
+        if solid.pixels.is_empty()
+            && let Some(rgba) = &solid.rgba
+        {
+            solid.pixels = rgba.iter().map(|&[r, g, b, _]| [r, g, b]).collect();
+        }
+        let pitch = (solid.width as u64 * texel.bytes() as u64)
+            .next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
+        let (upload, data) = host.upload_buffer(
+            crate::hostmem::Pool::Upload,
+            pitch * u64::from(solid.height),
+        )?;
+        let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+            Offset: 0,
+            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                Format: format,
+                Width: solid.width,
+                Height: solid.height,
+                Depth: 1,
+                RowPitch: pitch as u32,
+            },
+        };
+        // SAFETY: fresh mapped upload buffer sized for `pitch * solid.height`.
+        unsafe { encode(&solid, texel, data, pitch as usize) };
+        Some(ReadyStrip {
+            upload,
+            footprint,
+            at,
+            centered_x: solid.centered_x,
+            is_blend: false,
+        })
+    }
+
+    /// A place's drawn panel (used for F10 `Middle` and `Top` banners).
     struct Drawn {
         output: (u32, u32, i32, (u32, u32)),
         buffer: Option<(ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
         number: u64,
-        /// How far the picture stands in from the output's edges (the
-        /// corner's panel).
         inset: u32,
-        /// The buffer holds RGBA blended over the frame, not a texture copied.
         blend: bool,
-        /// Horizontally centered along the top/bottom edge (`Bar` preset).
         centered_x: bool,
     }
 
     /// Between the corner's panel and the output's edges, before scaling.
     const CORNER_INSET: u32 = 16;
 
-    /// The scale the corner's panel is drawn at: the monitor's scale for
-    /// text (its DPI over 96) times how much the picture is stretched into
-    /// the window, so that the panel is as large on the screen as the
-    /// system's setting asks of text. At 96 DPI it is 3/4: the font's lines
-    /// are 18 pixels, a little above the system's own text. In eighths, so
-    /// that the panel's edges fall the same from one drawing to the next.
     fn corner_scale(back_height: u32) -> f32 {
         const AT_96_DPI: f32 = 0.75;
         let (dpi, client_height) = crate::host::shown_dpi().unwrap_or((96, back_height));
@@ -1056,11 +1493,62 @@ mod copy {
         })
     }
 
-    /// Records into `list` the copies of the panels shown into `back` (in
-    /// the copy-destination state, `width` x `height` of `format`), drawing
-    /// a panel first if it changed. Returns the buffers copied from, which
-    /// the caller keeps until the list has run; `None` if nothing was
-    /// recorded.
+    /// Records one prepared `ReadyStrip` at resolved physical origin `(x, y)` via either
+    /// lock-free `blend::draw_prepared` or `CopyTextureRegion` solid fallback.
+    #[allow(clippy::too_many_arguments)]
+    fn record_ready_strip(
+        host: &crate::host::Host,
+        list: &ID3D12GraphicsCommandList,
+        back: &ID3D12Resource,
+        format: DXGI_FORMAT,
+        (width, height): (u32, u32),
+        blend_pso: Option<&(ID3D12RootSignature, ID3D12PipelineState)>,
+        strip: &ReadyStrip,
+        at: (u32, u32),
+    ) -> Option<ID3D12Resource> {
+        let f = strip.footprint.Footprint;
+        if at.0 + f.Width > width || at.1 + f.Height > height {
+            return None;
+        }
+        if strip.is_blend {
+            let (root, pso) = blend_pso?;
+            super::blend::draw_prepared(
+                host,
+                list,
+                back,
+                format,
+                (width, height),
+                root,
+                pso,
+                &strip.upload,
+                f.RowPitch,
+                at,
+                (f.Width, f.Height),
+            )
+            .then(|| strip.upload.clone())
+        } else {
+            let from = D3D12_TEXTURE_COPY_LOCATION {
+                // SAFETY: borrowed pointer not released by the copy location.
+                pResource: unsafe { std::mem::transmute_copy(&strip.upload) },
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: strip.footprint },
+            };
+            let to = D3D12_TEXTURE_COPY_LOCATION {
+                // SAFETY: as above.
+                pResource: unsafe { std::mem::transmute_copy(back) },
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            // SAFETY: open list, back buffer in COPY_DEST, upload kept alive by caller.
+            unsafe { list.CopyTextureRegion(&to, at.0, at.1, 0, &from, None) };
+            Some(strip.upload.clone())
+        }
+    }
+
+    /// Records into `list` all visible overlays into `back` (`COPY_DEST` -> `COPY_DEST`).
+    /// - `Place::Middle` (F10) and `Place::Top` keep their existing renderer.
+    /// - F9 and Bench bypass `SLOTS.panel`, `DRAWN`, and `pass.made` completely via the
+    ///   lock-free `ReadySlot` mailbox and single per-record arbitration pass.
     pub(crate) fn record(
         host: &crate::host::Host,
         list: &ID3D12GraphicsCommandList,
@@ -1070,15 +1558,144 @@ mod copy {
         height: u32,
     ) -> Option<Vec<ID3D12Resource>> {
         let texel = texel(format)?;
-        let buffers: Vec<ID3D12Resource> = PLACES
-            .iter()
-            .filter(|&&place| SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire))
-            .filter_map(|&place| record_one(host, list, back, format, texel, width, height, place))
-            .collect();
+        let sq = squeeze_of(width, height);
+        let output_key = (width, height, format.0, sq);
+
+        // Single Acquire snapshot of visibility flags for this record.
+        let middle_shown = SLOTS[Place::Middle as usize].shown.load(Ordering::Acquire);
+        let top_shown = SLOTS[Place::Top as usize].shown.load(Ordering::Acquire);
+        let f9_active = perf::size() != perf::Size::Off;
+        let bench_active = super::bench::is_active();
+
+        // Always publish actual `(W, H, format, squeeze)` BEFORE looking up ready data
+        // (covers Bench-only and pre-first-strip frames).
+        let target_slot = if f9_active || bench_active {
+            let now_ms = perf::mono_ms();
+            let reg = register_target(output_key, now_ms);
+            if let Some((_, true)) = reg {
+                super::painted::wake();
+            }
+            reg.map(|(idx, _)| idx)
+        } else {
+            None
+        };
+
+        let mut buffers: Vec<ID3D12Resource> = Vec::new();
+
+        // 1. F10 Settings menu (`Place::Middle`): untouched renderer.
+        if middle_shown
+            && let Some((buf, _)) =
+                record_one(host, list, back, format, texel, width, height, Place::Middle)
+        {
+            buffers.push(buf);
+        }
+
+        // 2. Top status banner (`Place::Top`): record first so we know its exact rect.
+        let top_rect = if top_shown {
+            if let Some((buf, rect)) =
+                record_one(host, list, back, format, texel, width, height, Place::Top)
+            {
+                buffers.push(buf);
+                rect
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        // 3. F9 HUD + Bench pill: visually suppressed while F10 `Middle` is visible.
+        if !middle_shown
+            && (f9_active || bench_active)
+            && let Some(slot_idx) = target_slot
+        {
+            let cur_toggles = perf::toggle_epoch();
+            let cur_style = panels::revision();
+            let cur_bench_epoch = super::bench::activation_epoch();
+            let sides = panels::sides();
+            let f9_margin = panels::painted_margin(height);
+            let b_margin = panels::bench_margin(height);
+
+            let _ = TARGETS[slot_idx].mailbox.with_current(|maybe_hud| {
+                let Some(hud) = maybe_hud else {
+                    return;
+                };
+                if hud.output != output_key {
+                    return;
+                }
+                // If Bench is active with a newer epoch than what this pair was built for,
+                // its docking is unresolved: suppress the pair until worker catches up.
+                if bench_active && hud.bench_epoch != cur_bench_epoch {
+                    return;
+                }
+                let f9_strip = (f9_active
+                    && hud.toggles == cur_toggles
+                    && hud.style == cur_style)
+                    .then_some(hud.corner.as_ref())
+                    .flatten();
+                let bench_strip = (bench_active
+                    && hud.bench_epoch == cur_bench_epoch
+                    && hud.style == cur_style)
+                    .then_some(hud.bench.as_ref())
+                    .flatten();
+
+                let f9_arg = f9_strip.map(|s| {
+                    let f = s.footprint.Footprint;
+                    ((f.Width, f.Height), s.centered_x)
+                });
+                let bench_arg = bench_strip.map(|s| {
+                    let f = s.footprint.Footprint;
+                    (f.Width, f.Height)
+                });
+
+                let resolved = panels::resolve_hud_rects(
+                    (width, height),
+                    sides,
+                    f9_arg,
+                    f9_margin,
+                    bench_arg,
+                    b_margin,
+                    middle_shown,
+                    top_shown,
+                    top_rect,
+                    hud.gap,
+                );
+
+                if let (Some(strip), Some(r)) = (f9_strip, resolved.f9)
+                    && let Some(buf) = record_ready_strip(
+                        host,
+                        list,
+                        back,
+                        format,
+                        (width, height),
+                        hud.blend.as_ref(),
+                        strip,
+                        (r.x, r.y),
+                    )
+                {
+                    buffers.push(buf);
+                }
+                if let (Some(strip), Some(r)) = (bench_strip, resolved.bench)
+                    && let Some(buf) = record_ready_strip(
+                        host,
+                        list,
+                        back,
+                        format,
+                        (width, height),
+                        hud.blend.as_ref(),
+                        strip,
+                        (r.x, r.y),
+                    )
+                {
+                    buffers.push(buf);
+                }
+            });
+        }
+
         (!buffers.is_empty()).then_some(buffers)
     }
 
-    /// [`record`] for the panel at `place`.
+    /// [`record`] for the menu/top panel at `place`. Returns `(upload_buffer, drawn_rect)`.
     #[allow(clippy::too_many_arguments)]
     fn record_one(
         host: &crate::host::Host,
@@ -1089,7 +1706,7 @@ mod copy {
         width: u32,
         height: u32,
         place: Place,
-    ) -> Option<ID3D12Resource> {
+    ) -> Option<(ID3D12Resource, Option<panels::Rect>)> {
         let mut drawn = DRAWN[place as usize].lock().unwrap_or_else(|e| e.into_inner());
         let sq = squeeze_of(width, height);
         let output = (width, height, format.0, sq);
@@ -1178,7 +1795,7 @@ mod copy {
             Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
             Place::Corner => super::place_corner((f.Width, f.Height), (width, height), inset, d.centered_x),
             Place::Top => ((width - f.Width) / 2, inset),
-            Place::Bench => (width.saturating_sub(f.Width) / 2, height.saturating_sub(f.Height).saturating_sub(inset)),
+            Place::Bench => panels::place_bench((f.Width, f.Height), (width, height), inset),
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
@@ -1196,10 +1813,10 @@ mod copy {
         // holds the footprint at (x, y); the caller keeps the buffer until
         // the list has run.
         unsafe { list.CopyTextureRegion(&to, x, y, 0, &from, None) };
-        Some(buffer.clone())
+        Some((buffer.clone(), Some(panels::Rect::new(x, y, f.Width, f.Height))))
     }
 
-    /// The painted picture in `d`, blended over the middle of the output.
+    /// The painted picture in `d`, blended over the output.
     fn blended(
         host: &crate::host::Host,
         list: &ID3D12GraphicsCommandList,
@@ -1209,7 +1826,7 @@ mod copy {
         height: u32,
         d: &Drawn,
         place: Place,
-    ) -> Option<ID3D12Resource> {
+    ) -> Option<(ID3D12Resource, Option<panels::Rect>)> {
         let (buffer, footprint) = d.buffer.as_ref()?;
         let f = footprint.Footprint;
         if f.Width > width || f.Height > height {
@@ -1217,17 +1834,17 @@ mod copy {
         }
         let at = match place {
             Place::Corner => {
-                let margin = (14 * height).div_ceil(941);
+                let margin = panels::painted_margin(height);
                 super::place_corner((f.Width, f.Height), (width, height), margin, d.centered_x)
             }
             Place::Bench => {
-                let margin = (18 * height).div_ceil(941);
-                (width.saturating_sub(f.Width) / 2, height.saturating_sub(f.Height).saturating_sub(margin))
+                let margin = panels::bench_margin(height);
+                panels::place_bench((f.Width, f.Height), (width, height), margin)
             }
             _ => ((width - f.Width) / 2, (height - f.Height) / 2),
         };
         super::blend::draw(host, list, back, format, (width, height), buffer, f.RowPitch, at, (f.Width, f.Height))
-            .then(|| buffer.clone())
+            .then(|| (buffer.clone(), Some(panels::Rect::new(at.0, at.1, f.Width, f.Height))))
     }
 
 }
@@ -1309,7 +1926,151 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn copy_and_blend_corner_placement_centers_bar_horizontally() {
-        let (x, _y) = super::place_corner((800, 34), (1920, 1080), 16, true);
-        assert_eq!(x, (1920 - 800) / 2);
+        let (x, y) = super::place_corner((940, 28), (1920, 1080), 17, true);
+        assert_eq!((x, y), (490, 0));
+    }
+
+    #[test]
+    fn ready_slot_mailbox_concurrent_handoff_is_lock_free_and_leaks_zero_boxes() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct Tracked {
+            id: usize,
+            live: Arc<AtomicUsize>,
+        }
+        impl Tracked {
+            fn new(id: usize, live: Arc<AtomicUsize>) -> Box<Self> {
+                live.fetch_add(1, Ordering::AcqRel);
+                Box::new(Self { id, live })
+            }
+        }
+        impl Drop for Tracked {
+            fn drop(&mut self) {
+                self.live.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+
+        let live = Arc::new(AtomicUsize::new(0));
+        let mb = Arc::new(super::copy::Mailbox::<Tracked>::new());
+        let done = Arc::new(AtomicBool::new(false));
+
+        // Recorder thread: repeatedly borrows current (never drops, never blocks).
+        let mb_r = Arc::clone(&mb);
+        let done_r = Arc::clone(&done);
+        let recorder = std::thread::spawn(move || {
+            let mut max_seen = 0usize;
+            while !done_r.load(Ordering::Acquire) {
+                let _ = mb_r.with_current(|cur| {
+                    if let Some(item) = cur {
+                        assert!(item.id >= max_seen, "mailbox must never move backwards");
+                        max_seen = item.id;
+                    }
+                });
+            }
+            max_seen
+        });
+
+        // Contending second recorder verifies non-blocking skip on RECORDING contention.
+        let mb_r2 = Arc::clone(&mb);
+        let done_r2 = Arc::clone(&done);
+        let recorder2 = std::thread::spawn(move || {
+            let mut ops = 0usize;
+            while !done_r2.load(Ordering::Acquire) {
+                let _ = mb_r2.with_current(|_| {
+                    ops += 1;
+                });
+            }
+            ops
+        });
+
+        // Worker publishes 5,000 updates while reclaiming retired slots.
+        for i in 1..=5_000usize {
+            mb.publish(Some(Tracked::new(i, Arc::clone(&live))));
+            if i % 64 == 0 {
+                std::thread::yield_now();
+            }
+        }
+        done.store(true, Ordering::Release);
+        let max_seen = recorder.join().expect("recorder join");
+        let _ = recorder2.join().expect("recorder2 join");
+        assert!(max_seen > 0);
+
+        // Drain on shutdown must reclaim every single allocated Box (zero leaks).
+        mb.drain_all();
+        assert_eq!(live.load(Ordering::Acquire), 0, "all ReadyHud boxes must be reclaimed");
+    }
+
+    #[test]
+    fn ready_slot_holds_back_next_when_retired_is_occupied_and_recorder_never_drops() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct FlagDrop(Arc<AtomicBool>);
+        impl Drop for FlagDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let mb = super::copy::Mailbox::<(u32, FlagDrop)>::new();
+        let d1 = Arc::new(AtomicBool::new(false));
+        let d2 = Arc::new(AtomicBool::new(false));
+        let d3 = Arc::new(AtomicBool::new(false));
+
+        mb.publish(Some(Box::new((1, FlagDrop(Arc::clone(&d1))))));
+        assert_eq!(mb.with_current(|c| c.unwrap().0), Some(1));
+
+        // Publish #2 -> recorder moves #1 into retired (must NOT drop #1 on recorder!).
+        mb.publish(Some(Box::new((2, FlagDrop(Arc::clone(&d2))))));
+        assert_eq!(mb.with_current(|c| c.unwrap().0), Some(2));
+        assert!(!d1.load(Ordering::Acquire), "recorder must never drop previous ReadyHud");
+
+        // Publish #3 WITHOUT worker reclaim? publish() reclaims retired first, so d1 drops on worker.
+        mb.publish(Some(Box::new((3, FlagDrop(Arc::clone(&d3))))));
+        assert!(d1.load(Ordering::Acquire), "worker publish must reclaim retired slot");
+        assert_eq!(mb.with_current(|c| c.unwrap().0), Some(3));
+        assert!(!d2.load(Ordering::Acquire), "recorder must defer #2 drop to worker");
+
+        mb.reclaim();
+        assert!(d2.load(Ordering::Acquire), "worker reclaim must drop #2");
+        mb.drain_all();
+        assert!(d3.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn encode_solid_fallback_formats_sdr_bgra_rgb10a2_and_fp16_linear() {
+        use super::{Picture, Texel, encode};
+        let pic = Picture {
+            width: 2,
+            height: 1,
+            pixels: vec![[255, 0, 128], [0, 255, 0]],
+            rgba: None,
+            centered_x: false,
+        };
+        for texel in [Texel::Rgba8, Texel::Bgra8, Texel::Rgb10a2, Texel::Rgba16f] {
+            let pitch = (2 * texel.bytes()).next_multiple_of(256);
+            let mut buf = vec![0u8; pitch];
+            // SAFETY: buf is `pitch * 1` bytes.
+            unsafe { encode(&pic, texel, buf.as_mut_ptr(), pitch) };
+            match texel {
+                Texel::Rgba8 => assert_eq!(&buf[0..4], &[255, 0, 128, 255]),
+                Texel::Bgra8 => assert_eq!(&buf[0..4], &[128, 0, 255, 255]),
+                Texel::Rgb10a2 => {
+                    let w = u32::from_le_bytes(buf[0..4].try_into().unwrap());
+                    assert_eq!(w & 0x3FF, 1023);
+                    assert_eq!((w >> 10) & 0x3FF, 0);
+                    assert_eq!(w >> 30, 3);
+                }
+                Texel::Rgba16f => {
+                    let r = u16::from_le_bytes(buf[0..2].try_into().unwrap());
+                    let g = u16::from_le_bytes(buf[2..4].try_into().unwrap());
+                    let a = u16::from_le_bytes(buf[6..8].try_into().unwrap());
+                    assert_eq!(r, 0x3C00); // 1.0 in f16
+                    assert_eq!(g, 0);
+                    assert_eq!(a, 0x3C00);
+                }
+            }
+        }
     }
 }

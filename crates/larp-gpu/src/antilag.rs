@@ -128,6 +128,12 @@ pub fn set(on: bool) {
     WANTED.store(on, Relaxed);
 }
 
+/// Whether the AMD driver has accepted Anti-Lag 2 as active (`GIVEN == MODE_ON`).
+/// Read lock-free by the F9 HUD worker; never reports requested/unconfirmed state.
+pub(crate) fn hud_active() -> bool {
+    GIVEN.load(Relaxed) == MODE_ON
+}
+
 /// For the settings menu: how Anti-Lag 2 stands now. Empty while it runs;
 /// otherwise why it cannot, or where the last change went.
 pub fn status() -> String {

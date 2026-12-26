@@ -243,6 +243,14 @@ mod on {
         drop(interval);
         let seconds = since.elapsed().as_secs_f64();
         let bytes: [u64; KINDS] = std::array::from_fn(|k| take(&BYTES[k]));
+        let total_requests: u64 = requests.iter().sum();
+        let total_bytes: u64 = bytes.iter().sum();
+        if seconds.is_finite() && seconds > 0.0 {
+            larp_gpu::overlay::perf::publish_storage(larp_gpu::overlay::perf::StorageRate {
+                requests_s: (total_requests as f64 / seconds) as f32,
+                destination_mb_s: (mb(total_bytes) / seconds) as f32,
+            });
+        }
         let name = |k: usize| match k {
             0 => "plain".to_string(),
             1 => "zlib".to_string(),

@@ -2109,6 +2109,16 @@ pub(crate) struct Snapshot {
     pub(crate) placed_faults: u64,
 }
 
+/// Lock-free committed byte count of the streamed arena for the F9 HUD, or
+/// `None` before [`open`]. Never locks `STATE` or dereferences volatile title
+/// counters.
+pub(crate) fn hud_committed() -> Option<u64> {
+    if ARENA[1].load(Relaxed) == 0 {
+        return None;
+    }
+    Some(COMMITTED.load(Relaxed))
+}
+
 /// Non-blocking snapshot of the streamed arena for `crate::memdiag`, or `None`
 /// before [`open`] or if `STATE` is currently contended by a streaming thread.
 pub(crate) fn snapshot() -> Option<Snapshot> {

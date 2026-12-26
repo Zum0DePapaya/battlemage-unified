@@ -381,10 +381,136 @@ pub(crate) fn on() -> bool {
     upscaler() != OWN
 }
 
+/// Confirmed upscaler dispatch snapshot for the F9 HUD, published only after
+/// `FFX_OK` across all three dispatch exits (`FSR`/`DittoSR`, `XeSS`, `DLSS`).
+/// Odd/even CAS sequence: a contested writer skips without blocking.
+static HUD_UPSCALE_SEQ: AtomicU64 = AtomicU64::new(0);
+static HUD_UPSCALE_FIELDS: [AtomicU32; 5] = [const { AtomicU32::new(0) }; 5];
+static HUD_UPSCALE_AT_MS: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DispatchBranch {
+    FsrOrDitto,
+    Xess,
+    Dlss,
+}
+
+fn resolve_hud_backend(branch: DispatchBranch, taken: u64) -> Option<u32> {
+    if taken == NOT_TAKEN {
+        return None;
+    }
+    let u = upscaler_of(taken);
+    let matches = match branch {
+        DispatchBranch::FsrOrDitto => matches!(u, FSR | DITTO),
+        DispatchBranch::Xess => u == XESS,
+        DispatchBranch::Dlss => u == DLSS,
+    };
+    matches.then_some(u)
+}
+
+fn publish_hud_upscale(render: [u32; 2], output: [u32; 2], backend: u32, now_ms: u64) {
+    use std::sync::atomic::Ordering;
+    if render[0] == 0 || render[1] == 0 || output[0] == 0 || output[1] == 0 {
+        invalidate_hud_upscale();
+        return;
+    }
+    if !matches!(backend, DLSS | FSR | DITTO | XESS) {
+        invalidate_hud_upscale();
+        return;
+    }
+    let seq = HUD_UPSCALE_SEQ.load(Ordering::Acquire);
+    if seq & 1 != 0 {
+        return;
+    }
+    let odd = seq.wrapping_add(1);
+    if HUD_UPSCALE_SEQ
+        .compare_exchange(seq, odd, Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    HUD_UPSCALE_FIELDS[0].store(render[0], Ordering::Relaxed);
+    HUD_UPSCALE_FIELDS[1].store(render[1], Ordering::Relaxed);
+    HUD_UPSCALE_FIELDS[2].store(output[0], Ordering::Relaxed);
+    HUD_UPSCALE_FIELDS[3].store(output[1], Ordering::Relaxed);
+    HUD_UPSCALE_FIELDS[4].store(backend, Ordering::Relaxed);
+    HUD_UPSCALE_AT_MS.store(now_ms, Ordering::Relaxed);
+    HUD_UPSCALE_SEQ.store(odd.wrapping_add(1), Ordering::Release);
+}
+
+fn invalidate_hud_upscale() {
+    use std::sync::atomic::Ordering;
+    let seq = HUD_UPSCALE_SEQ.load(Ordering::Acquire);
+    if seq & 1 != 0 {
+        HUD_UPSCALE_AT_MS.store(0, Ordering::Release);
+        return;
+    }
+    let odd = seq.wrapping_add(1);
+    if HUD_UPSCALE_SEQ
+        .compare_exchange(seq, odd, Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        HUD_UPSCALE_AT_MS.store(0, Ordering::Release);
+        return;
+    }
+    for f in &HUD_UPSCALE_FIELDS {
+        f.store(0, Ordering::Relaxed);
+    }
+    HUD_UPSCALE_AT_MS.store(0, Ordering::Relaxed);
+    HUD_UPSCALE_SEQ.store(odd.wrapping_add(1), Ordering::Release);
+}
+
+fn record_hud_upscale(code: u32, render: [u32; 2], upscale: [u32; 2], branch: DispatchBranch) {
+    if code != FFX_OK {
+        invalidate_hud_upscale();
+        return;
+    }
+    let Some(backend) = resolve_hud_backend(branch, TAKEN.load(Relaxed)) else {
+        invalidate_hud_upscale();
+        return;
+    };
+    publish_hud_upscale(render, upscale, backend, crate::overlay::perf::mono_ms());
+}
+
+/// Reads the last confirmed upscaler dispatch for the F9 HUD, expiring after 1 s
+/// without a new successful dispatch. Lock-free and non-blocking.
+pub(crate) fn hud_upscale_at(now_ms: u64) -> Option<crate::overlay::perf::Upscale> {
+    use std::sync::atomic::Ordering;
+    let s1 = HUD_UPSCALE_SEQ.load(Ordering::Acquire);
+    if s1 == 0 || (s1 & 1) != 0 {
+        return None;
+    }
+    let rw = HUD_UPSCALE_FIELDS[0].load(Ordering::Relaxed);
+    let rh = HUD_UPSCALE_FIELDS[1].load(Ordering::Relaxed);
+    let ow = HUD_UPSCALE_FIELDS[2].load(Ordering::Relaxed);
+    let oh = HUD_UPSCALE_FIELDS[3].load(Ordering::Relaxed);
+    let backend = HUD_UPSCALE_FIELDS[4].load(Ordering::Relaxed);
+    let at_ms = HUD_UPSCALE_AT_MS.load(Ordering::Relaxed);
+    std::sync::atomic::fence(Ordering::Acquire);
+    let s2 = HUD_UPSCALE_SEQ.load(Ordering::Acquire);
+    if s1 != s2 || at_ms == 0 || now_ms.saturating_sub(at_ms) > 1_000 {
+        return None;
+    }
+    if rw == 0 || rh == 0 || ow == 0 || oh == 0 || !matches!(backend, DLSS | FSR | DITTO | XESS) {
+        return None;
+    }
+    Some(crate::overlay::perf::Upscale {
+        render: [rw, rh],
+        output: [ow, oh],
+        backend: name(backend),
+    })
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn hud_upscale() -> Option<crate::overlay::perf::Upscale> {
+    hud_upscale_at(crate::overlay::perf::mono_ms())
+}
+
 /// The title's frame reset is about to set its output and render size, the
 /// first thing it makes again: what is asked is taken from here on.
 pub fn resetting() {
     crate::slotfree::frame_reset();
+    invalidate_hud_upscale();
     let asked = asked_for();
     let was = TAKEN.swap(asked, Relaxed);
     if was != asked {
@@ -1825,13 +1951,18 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         frame_ms,
     );
     if let Some(fsr) = &ctx.fsr {
-        return crate::fsr::dispatch(fsr, ctx.flags, desc, title_list);
+        let code = crate::fsr::dispatch(fsr, ctx.flags, desc, title_list);
+        record_hud_upscale(code, render, upscale, DispatchBranch::FsrOrDitto);
+        return code;
     }
     if let Some(xess) = &ctx.xess {
-        return crate::xess::dispatch(xess, ctx.flags, desc, title_list);
+        let code = crate::xess::dispatch(xess, ctx.flags, desc, title_list);
+        record_hud_upscale(code, render, upscale, DispatchBranch::Xess);
+        return code;
     }
     let Some(ngx) = NGX.get() else {
         crate::mip_bias::clear_scale();
+        invalidate_hud_upscale();
         return FFX_ERROR;
     };
     crate::mip_bias::set_scale(render[0], render[1], upscale[0], upscale[1]);
@@ -2019,6 +2150,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             );
         }
     }
+    record_hud_upscale(code, render, upscale, DispatchBranch::Dlss);
     code
 }
 
@@ -2028,6 +2160,47 @@ mod tests {
 
     const NGX_SUCCESS: u32 = 1;
     const NGX_FAIL: u32 = 0xBAD0_0000;
+
+    #[test]
+    fn hud_upscale_publishes_only_after_ffx_ok_matching_taken_and_expires() {
+        use super::{
+            DITTO, DLSS, DispatchBranch, FFX_ERROR, FFX_OK, FSR, NOT_TAKEN, TAKEN, UPSCALER_SHIFT,
+            XESS, hud_upscale_at, invalidate_hud_upscale, publish_hud_upscale, resolve_hud_backend,
+        };
+        use std::sync::atomic::Ordering::Relaxed;
+
+        let taken_for = |u: u32| (u64::from(u) << UPSCALER_SHIFT) | 0x3F00_0000;
+        assert_eq!(resolve_hud_backend(DispatchBranch::Dlss, NOT_TAKEN), None);
+        assert_eq!(resolve_hud_backend(DispatchBranch::Dlss, taken_for(DLSS)), Some(DLSS));
+        assert_eq!(resolve_hud_backend(DispatchBranch::Dlss, taken_for(XESS)), None);
+        assert_eq!(resolve_hud_backend(DispatchBranch::Xess, taken_for(XESS)), Some(XESS));
+        assert_eq!(resolve_hud_backend(DispatchBranch::FsrOrDitto, taken_for(FSR)), Some(FSR));
+        assert_eq!(resolve_hud_backend(DispatchBranch::FsrOrDitto, taken_for(DITTO)), Some(DITTO));
+        assert_eq!(resolve_hud_backend(DispatchBranch::FsrOrDitto, taken_for(DLSS)), None);
+
+        invalidate_hud_upscale();
+        assert_eq!(hud_upscale_at(50_000), None);
+
+        // Zero dimensions rejected.
+        publish_hud_upscale([0, 720], [1920, 1080], XESS, 50_000);
+        assert_eq!(hud_upscale_at(50_100), None);
+
+        // Valid confirmed dispatch visible within 1s, expires after 1s.
+        publish_hud_upscale([1280, 720], [1920, 1080], XESS, 60_000);
+        let u = hud_upscale_at(60_500).expect("fresh confirmed XeSS");
+        assert_eq!(u.render, [1280, 720]);
+        assert_eq!(u.output, [1920, 1080]);
+        assert_eq!(u.backend, "XeSS");
+        assert_eq!(hud_upscale_at(61_001), None, "must expire after 1s");
+
+        // Failure invalidates immediately.
+        let prev = TAKEN.swap(taken_for(FSR), Relaxed);
+        super::record_hud_upscale(FFX_OK, [1280, 720], [1920, 1080], DispatchBranch::FsrOrDitto);
+        assert!(super::hud_upscale().is_some());
+        super::record_hud_upscale(FFX_ERROR, [1280, 720], [1920, 1080], DispatchBranch::FsrOrDitto);
+        assert_eq!(super::hud_upscale(), None);
+        TAKEN.store(prev, Relaxed);
+    }
 
     #[test]
     fn negate_jitter_flag_trims_environment_whitespace() {

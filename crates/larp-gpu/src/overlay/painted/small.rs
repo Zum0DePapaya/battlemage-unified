@@ -1,643 +1,702 @@
-//! Compact RGBA `F9` HUD modes:
-//! - [`paint_minimal`]: sleek rounded obsidian glass pill with 3px left accent stripe.
-//! - [`paint_bar`]: MangoHud / Steam-Deck style horizontal telemetry strip docked centered at top
-//!   or bottom, width-aware so it never clips at 1080p, 1440p, 4K, or 21:9 ultrawide.
+//! Compact RGBA `F9` HUD pills, top-edge horizontal `Bar`, and live `Bench` pill:
+//! - [`paint_minimal`]: `230×26` (or `290×26` with FG, `161×26` without SmallDetail), radius `13`.
+//! - [`paint_bar`]: `940×28` top-edge strip, radius `6`, progressive simplification before fit floor.
+//! - [`paint_bench_pill`]: `480×30` (or `256×30` compact) bottom-center benchmark pill using `panels::colour()`.
 
+use super::super::bench::{
+    BenchHudPhase, BenchHudSnapshot, format_fps_label, format_phase_label, format_zone_index,
+    progress_fraction,
+};
 use super::super::panels;
 use super::super::perf::{PanelInput, PanelOpts};
 use super::canvas::{Align, Canvas, Face};
 use super::paint::{
-    O_FG, O_HITCH, O_LABEL, O_MS, O_WHITE, draw_fg_pill, dxgi_ratio_label, fg_chip_text,
-    fg_output_text, fg_pill_width, glass_alpha, paint_glass_backdrop, stripe_alpha, ui_scale,
-    vram_pressure, vram_pressure_badge, vram_pressure_color,
+    EM_DASH, O_AMBER, O_BORDER, O_CYAN, O_FG, O_MS, O_TEXT, O_WHITE, compute_fit,
+    draw_bar_bottom_rule, draw_chip, draw_dot, draw_kv_cell, draw_text_mid, draw_value_unit_cell,
+    fit_text, format_scaler_chip, gib, glass_alpha, paint_glass_backdrop, vram_pressure,
+    vram_pressure_color,
 };
 
-enum SmallItem {
-    Tok(Token),
-    FgPill { text: String, size: f32, gap_before: f32 },
+fn fmt_fps_int(v: Option<f64>) -> String {
+    v.filter(|x| x.is_finite() && *x > 0.0)
+        .map_or_else(|| EM_DASH.to_owned(), |x| format!("{x:.0}"))
 }
 
-struct Token {
-    text: String,
-    face: Face,
-    size: f32,
-    weight: i32,
-    color: [u8; 3],
-    gap_before: f32,
+fn fmt_ms_1(v: Option<f64>) -> String {
+    v.filter(|x| x.is_finite() && *x > 0.0)
+        .map_or_else(|| EM_DASH.to_owned(), |x| format!("{x:.1}"))
 }
 
-/// Paints the `Minimal` obsidian glass pill:
-/// `#FFFFFF` bold FPS → optional cobalt FG pill (`FG ~120` / `FG 118`) → `#B4C5FF` ms → `1%L XX`.
+fn fmt_low_fps(low_ms: Option<f32>) -> String {
+    low_ms
+        .filter(|x| x.is_finite() && *x > 0.0)
+        .map_or_else(|| EM_DASH.to_owned(), |ms| format!("{:.0}", 1000.0 / f64::from(ms)))
+}
+
+/// FPS-only `94×26` emergency fallback pill when Minimal cannot fit at `k >= 0.60`.
+pub(super) fn paint_fps_only(input: &PanelInput, output: (u32, u32), margin: u32) -> Canvas {
+    let Some(fit) = compute_fit(94.0, 26.0, output, margin, false, false) else {
+        return Canvas::new(0, 0);
+    };
+    if fit.below_geom_floor() {
+        return Canvas::new(0, 0);
+    }
+    let k = fit.k;
+    let theme = panels::colour();
+    let opacity = panels::opacity();
+    let strong_shadow = glass_alpha(opacity) <= 0.0;
+    let mut c = Canvas::new(fit.px_w, fit.px_h);
+    let (wf, hf) = (fit.px_w as f32, fit.px_h as f32);
+    paint_glass_backdrop(&mut c, wf, hf, (13.0 * k).min(hf * 0.5), theme, opacity);
+    let fps_s = fmt_fps_int(input.title_fps);
+    draw_value_unit_cell(
+        &mut c,
+        10.0 * k,
+        0.0,
+        74.0 * k,
+        hf,
+        k,
+        &fps_s,
+        None,
+        "FPS",
+        16.0,
+        700,
+        O_WHITE,
+        strong_shadow,
+    );
+    c
+}
+
+/// Minimal pill (`230×26`, `290×26` with FG, `-69` without `SmallDetail`, radius `13`).
+/// Falls back to `94×26` FPS-only, then hides when geometry pushes `k < 0.60`.
 pub(super) fn paint_minimal(opts: PanelOpts, input: &PanelInput, output: (u32, u32)) -> Canvas {
-    let theme = panels::colour();
-    let opacity = panels::opacity();
-    let strong_shadow = glass_alpha(opacity) <= 0.0;
-    let max_w = (output.0 as f32 * 0.94).max(160.0);
-
-    let mut k = ui_scale(output.1);
-    let build_items = |k: f32| -> Vec<SmallItem> {
-        let fps_str = input
-            .title_fps
-            .map_or_else(|| "--".to_owned(), |v| format!("{v:.0}"));
-        let ms_str = input
-            .title_ms
-            .map_or_else(|| "--.-".to_owned(), |v| format!("{v:.1}"));
-
-        let mut items = vec![
-            SmallItem::Tok(Token {
-                text: fps_str,
-                face: Face::Mono,
-                size: 15.0 * k,
-                weight: 700,
-                color: O_WHITE,
-                gap_before: 0.0,
-            }),
-            SmallItem::Tok(Token {
-                text: "FPS".into(),
-                face: Face::Ui,
-                size: 11.0 * k,
-                weight: 600,
-                color: O_LABEL,
-                gap_before: 3.5 * k,
-            }),
-        ];
-        if let Some(fg_out) = fg_output_text(opts, input) {
-            items.push(SmallItem::FgPill {
-                text: fg_out,
-                size: 11.0 * k,
-                gap_before: 6.0 * k,
-            });
-        }
-        items.push(SmallItem::Tok(Token {
-            text: ms_str,
-            face: Face::Mono,
-            size: 12.0 * k,
-            weight: 600,
-            color: O_MS,
-            gap_before: 6.0 * k,
-        }));
-        items.push(SmallItem::Tok(Token {
-            text: "ms".into(),
-            face: Face::Ui,
-            size: 11.0 * k,
-            weight: 400,
-            color: O_LABEL,
-            gap_before: 2.5 * k,
-        }));
-        if opts.small_detail {
-            let low1_str = input
-                .stats
-                .low_1_ms()
-                .map_or_else(|| "--".to_owned(), |one| format!("{:.0}", 1000.0 / one.max(0.001)));
-            items.push(SmallItem::Tok(Token {
-                text: larp_core::i18n::text("perf.1pct_low").into(),
-                face: Face::Ui,
-                size: 11.0 * k,
-                weight: 600,
-                color: O_LABEL,
-                gap_before: 6.0 * k,
-            }));
-            items.push(SmallItem::Tok(Token {
-                text: low1_str,
-                face: Face::Mono,
-                size: 12.0 * k,
-                weight: 600,
-                color: O_WHITE,
-                gap_before: 3.5 * k,
-            }));
-        }
-        items
-    };
-
-    let measure_total = |items: &[SmallItem], k: f32| -> (f32, Vec<(f32, f32)>) {
-        let mut dims = Vec::with_capacity(items.len());
-        let mut content_w = 0.0f32;
-        for item in items {
-            match item {
-                SmallItem::Tok(t) => {
-                    let d = Canvas::measure(t.face, t.size, t.weight, &t.text);
-                    content_w += t.gap_before + d.0;
-                    dims.push(d);
-                }
-                SmallItem::FgPill { text, size, gap_before } => {
-                    let bw = fg_pill_width(*size, k, text);
-                    content_w += *gap_before + bw;
-                    dims.push((bw, 0.0));
-                }
-            }
-        }
-        let pad_l = 10.0 * k;
-        let pad_r = 8.0 * k;
-        (pad_l + content_w + pad_r, dims)
-    };
-
-    let mut items = build_items(k);
-    let (mut total_w, mut dims) = measure_total(&items, k);
-    if total_w > max_w {
-        k *= (max_w / total_w).clamp(0.45, 1.0);
-        items = build_items(k);
-        (total_w, dims) = measure_total(&items, k);
-    }
-
-    let w = total_w.ceil().min(output.0.max(1) as f32) as u32;
-    let h = (26.0 * k).ceil().max(18.0) as u32;
-    let wf = w as f32;
-    let hf = h as f32;
-    let radius = (7.0 * k).min(hf * 0.45);
-
-    let mut c = Canvas::new(w, h);
-    paint_glass_backdrop(&mut c, wf, hf, radius, theme, opacity);
-    let stripe_a = stripe_alpha(opacity);
-    if stripe_a > 0.0 {
-        c.fill_left_accent_stripe(0.0, 0.0, wf, hf, radius, (2.0 * k).max(2.0), theme.accent, stripe_a);
-    }
-
-    let mut x = 10.0 * k;
-    for (item, &(_tw, th)) in items.iter().zip(&dims) {
-        match item {
-            SmallItem::Tok(t) => {
-                x += t.gap_before;
-                let y = (hf - th) * 0.5;
-                x += c.text(t.face, x, y, t.size, t.weight, t.color, 1.0, Align::Left, strong_shadow, &t.text);
-            }
-            SmallItem::FgPill { text, size, gap_before } => {
-                x += *gap_before;
-                x += draw_fg_pill(&mut c, x, hf * 0.5, *size, k, text, strong_shadow);
-            }
-        }
-    }
-    c
+    paint_minimal_with_margin(opts, input, output, panels::painted_margin(output.1))
 }
 
-enum BarItem {
-    Tokens(Vec<Token>),
-    FgPill { text: String, size: f32 },
-    Sparkline { width: f32 },
-    Badge { text: String, bg: [u8; 3], fg: [u8; 3] },
-}
-
-/// Paints the `Bar` MangoHud / Steam-Deck horizontal strip, width-aware across 1080p / 1440p /
-/// 4K / 21:9 ultrawide so it never clips. Sequence: `FPS → [FG pill] → ms → 1%L`.
-pub(super) fn paint_bar(opts: PanelOpts, input: &PanelInput, output: (u32, u32)) -> Canvas {
-    let theme = panels::colour();
-    let opacity = panels::opacity();
-    let strong_shadow = glass_alpha(opacity) <= 0.0;
-    let max_w = (output.0 as f32 * 0.92).max(260.0);
-
-    let build_items = |k: f32, spark_w: f32| -> Vec<Vec<BarItem>> {
-        let fps_str = input
-            .title_fps
-            .map_or_else(|| "--".to_owned(), |v| format!("{v:.0}"));
-        let ms_str = input
-            .title_ms
-            .map_or_else(|| "--.-".to_owned(), |v| format!("{v:.1}"));
-        let low1_str = input
-            .stats
-            .low_1_ms()
-            .map_or_else(|| "--".to_owned(), |one| format!("{:.0}", 1000.0 / one.max(0.001)));
-
-        let mut sections: Vec<Vec<BarItem>> = Vec::new();
-
-        // Section 1: XX FPS [#FFFFFF bold] + optional cobalt FG pill (`FG 118` / `FG ~120`)
-        let mut fps_sec = vec![BarItem::Tokens(vec![
-            Token {
-                text: fps_str,
-                face: Face::Mono,
-                size: 14.0 * k,
-                weight: 700,
-                color: O_WHITE,
-                gap_before: 0.0,
-            },
-            Token {
-                text: "FPS".into(),
-                face: Face::Ui,
-                size: 11.0 * k,
-                weight: 600,
-                color: O_LABEL,
-                gap_before: 3.5 * k,
-            },
-        ])];
-        if let Some(fg_out) = fg_output_text(opts, input) {
-            fps_sec.push(BarItem::FgPill {
-                text: fg_out,
-                size: 11.0 * k,
-            });
-        }
-        sections.push(fps_sec);
-
-        // Section 2: XX.X ms (#B4C5FF)
-        sections.push(vec![BarItem::Tokens(vec![
-            Token {
-                text: ms_str,
-                face: Face::Mono,
-                size: 12.0 * k,
-                weight: 600,
-                color: O_MS,
-                gap_before: 0.0,
-            },
-            Token {
-                text: "ms".into(),
-                face: Face::Ui,
-                size: 11.0 * k,
-                weight: 400,
-                color: O_LABEL,
-                gap_before: 3.0 * k,
-            },
-        ])]);
-
-        // Section 3: 1%L XX (plus p99 ms when available)
-        let mut low_tokens = vec![
-            Token {
-                text: larp_core::i18n::text("perf.1pct_low").into(),
-                face: Face::Ui,
-                size: 11.0 * k,
-                weight: 600,
-                color: O_LABEL,
-                gap_before: 0.0,
-            },
-            Token {
-                text: low1_str,
-                face: Face::Mono,
-                size: 12.0 * k,
-                weight: 600,
-                color: O_WHITE,
-                gap_before: 3.5 * k,
-            },
-        ];
-        if let Some(p99) = input.stats.p99_ms {
-            low_tokens.push(Token {
-                text: "p99".into(),
-                face: Face::Ui,
-                size: 10.5 * k,
-                weight: 600,
-                color: O_LABEL,
-                gap_before: 6.0 * k,
-            });
-            low_tokens.push(Token {
-                text: format!("{p99:.1}"),
-                face: Face::Mono,
-                size: 11.5 * k,
-                weight: 600,
-                color: O_MS,
-                gap_before: 3.0 * k,
-            });
-        }
-        sections.push(vec![BarItem::Tokens(low_tokens)]);
-
-        // Section 4: Compact sparkline (gated by panel_graph)
-        if opts.graph && spark_w > 0.0 {
-            sections.push(vec![BarItem::Sparkline { width: spark_w * k }]);
-        }
-
-        // Section 5: GPU busy XX% (gated by panel_vram; omitted when unknown)
-        if opts.vram
-            && let Some(busy) = input.gpu_busy
-        {
-            sections.push(vec![BarItem::Tokens(vec![
-                Token {
-                    text: larp_core::i18n::text("perf.queue_busy").into(),
-                    face: Face::Ui,
-                    size: 11.0 * k,
-                    weight: 600,
-                    color: O_LABEL,
-                    gap_before: 0.0,
-                },
-                Token {
-                    text: format!("{busy:.0}%"),
-                    face: Face::Mono,
-                    size: 12.0 * k,
-                    weight: 600,
-                    color: O_WHITE,
-                    gap_before: 4.0 * k,
-                },
-            ])]);
-        }
-
-        // Section 5b: CPU XX% (sampled off the render thread)
-        if let Some(cpu) = input.sys.sys_cpu_pct.or(input.sys.proc_cpu_pct) {
-            sections.push(vec![BarItem::Tokens(vec![
-                Token {
-                    text: "CPU".into(),
-                    face: Face::Ui,
-                    size: 11.0 * k,
-                    weight: 600,
-                    color: O_LABEL,
-                    gap_before: 0.0,
-                },
-                Token {
-                    text: format!("{cpu:.0}%"),
-                    face: Face::Mono,
-                    size: 12.0 * k,
-                    weight: 600,
-                    color: O_WHITE,
-                    gap_before: 3.5 * k,
-                },
-            ])]);
-        }
-
-        // Section 6: VRAM X.X/Y.Y GiB [inline pressure badge] (gated by panel_vram)
-        if opts.vram
-            && let Some(vram) = &input.vram
-        {
-            let pressure = vram_pressure(Some(vram));
-            let mut vram_section = vec![BarItem::Tokens(vec![
-                Token {
-                    text: larp_core::i18n::text("perf.local_budget").into(),
-                    face: Face::Ui,
-                    size: 11.0 * k,
-                    weight: 600,
-                    color: O_LABEL,
-                    gap_before: 0.0,
-                },
-                Token {
-                    text: dxgi_ratio_label(vram.used, vram.budget),
-                    face: Face::Mono,
-                    size: 12.0 * k,
-                    weight: 600,
-                    color: vram_pressure_color(pressure),
-                    gap_before: 4.0 * k,
-                },
-            ])];
-            if let Some((badge_text, badge_col)) = vram_pressure_badge(pressure) {
-                vram_section.push(BarItem::Badge {
-                    text: badge_text.into(),
-                    bg: badge_col,
-                    fg: badge_col,
-                });
-            }
-            sections.push(vram_section);
-        }
-
-        // Section 7: FG generator badge (gated by panel_fg)
-        if let Some(fg_text) = fg_chip_text(opts, input.fg_each, input.fg_backend) {
-            sections.push(vec![BarItem::Badge {
-                text: fg_text,
-                bg: O_FG,
-                fg: O_FG,
-            }]);
-        }
-
-        sections
-    };
-
-    let measure_sections = |sections: &[Vec<BarItem>], k: f32| -> f32 {
-        let pad_x = 9.0 * k;
-        let sep_gap = 6.0 * k;
-        let mut total = pad_x * 2.0;
-        for (si, sec) in sections.iter().enumerate() {
-            if si > 0 {
-                total += sep_gap * 2.0 + 1.0;
-            }
-            for (ii, item) in sec.iter().enumerate() {
-                if ii > 0 {
-                    total += 5.0 * k;
-                }
-                match item {
-                    BarItem::Tokens(toks) => {
-                        for t in toks {
-                            total += t.gap_before + Canvas::measure(t.face, t.size, t.weight, &t.text).0;
-                        }
-                    }
-                    BarItem::FgPill { text, size } => {
-                        total += fg_pill_width(*size, k, text);
-                    }
-                    BarItem::Sparkline { width } => total += *width,
-                    BarItem::Badge { text, .. } => {
-                        let tw = Canvas::measure(Face::Ui, 10.5 * k, 700, text).0;
-                        total += tw + 10.0 * k;
-                    }
-                }
-            }
-        }
-        total
-    };
-
-    // Progressive width-aware fitting: drop sparkline first if tight, then scale down.
-    let mut k = ui_scale(output.1);
-    let mut spark_w = 60.0f32;
-    let mut sections = build_items(k, spark_w);
-    let mut total_w = measure_sections(&sections, k);
-
-    if total_w > max_w && opts.graph {
-        spark_w = 0.0;
-        sections = build_items(k, spark_w);
-        total_w = measure_sections(&sections, k);
-    }
-    if total_w > max_w {
-        k *= (max_w / total_w).clamp(0.45, 1.0);
-        sections = build_items(k, spark_w);
-        total_w = measure_sections(&sections, k);
-    }
-
-    let w = total_w.ceil().min(output.0.max(1) as f32) as u32;
-    let h = (30.0 * k).ceil().max(22.0) as u32;
-    let wf = w as f32;
-    let hf = h as f32;
-    let radius = (7.5 * k).min(hf * 0.48);
-
-    let mut c = Canvas::new(w, h);
-    paint_glass_backdrop(&mut c, wf, hf, radius, theme, opacity);
-    let sa = stripe_alpha(opacity);
-    if sa > 0.0 {
-        c.fill_top_accent_bar(0.0, 0.0, wf, hf, radius, (2.0 * k).max(1.5), theme.accent, sa * 0.90);
-    }
-
-    let sep_gap = 6.0 * k;
-    let mut x = 9.0 * k;
-    let hitch_thresh = input.stats.hitch_threshold_ms.map(|t| t as f32);
-    for (si, sec) in sections.iter().enumerate() {
-        if si > 0 {
-            x += sep_gap;
-            let div_h = hf * 0.50;
-            c.fill_rect(x, (hf - div_h) * 0.5, 1.0, div_h, [225, 226, 237], 0.14);
-            x += 1.0 + sep_gap;
-        }
-        for (ii, item) in sec.iter().enumerate() {
-            if ii > 0 {
-                x += 5.0 * k;
-            }
-            match item {
-                BarItem::Tokens(toks) => {
-                    for t in toks {
-                        x += t.gap_before;
-                        let (_, th) = Canvas::measure(t.face, t.size, t.weight, &t.text);
-                        let y = (hf - th) * 0.5;
-                        x += c.text(
-                            t.face,
-                            x,
-                            y,
-                            t.size,
-                            t.weight,
-                            t.color,
-                            1.0,
-                            Align::Left,
-                            strong_shadow,
-                            &t.text,
-                        );
-                    }
-                }
-                BarItem::FgPill { text, size } => {
-                    x += draw_fg_pill(&mut c, x, hf * 0.5, *size, k, text, strong_shadow);
-                }
-                BarItem::Sparkline { width } => {
-                    let sh = (18.0 * k).min(hf - 6.0 * k).max(10.0);
-                    let sy = (hf - sh) * 0.5;
-                    c.draw_area_graph(x, sy, *width, sh, &input.times, hitch_thresh, theme.accent, O_HITCH, true);
-                    x += *width;
-                }
-                BarItem::Badge { text, bg, fg } => {
-                    let font_sz = 10.5 * k;
-                    let (tw, th) = Canvas::measure(Face::Ui, font_sz, 700, text);
-                    let bw = tw + 10.0 * k;
-                    let bh = (th + 4.0 * k).min(hf - 6.0 * k).max(th + 2.0);
-                    let by = (hf - bh) * 0.5;
-                    let br = bh * 0.45;
-                    c.fill_rounded_rect(x, by, bw, bh, br, *bg, 0.20);
-                    c.stroke_rounded_rect(x, by, bw, bh, br, 1.0, *bg, 0.55);
-                    c.text(
-                        Face::Ui,
-                        x + 5.0 * k,
-                        by + (bh - th) * 0.5,
-                        font_sz,
-                        700,
-                        *fg,
-                        1.0,
-                        Align::Left,
-                        strong_shadow,
-                        text,
-                    );
-                    x += bw;
-                }
-            }
-        }
-    }
-
-    c
-}
-
-/// Paints the live benchmark HUD pill in obsidian/cobalt restraint:
-/// `BENCH  3/6 coast  ·  SAMPLING 62%  ·  61.4 FPS`
-pub(super) fn paint_bench_pill(
-    snap: &super::super::bench::BenchHudSnapshot,
+pub(super) fn paint_minimal_with_margin(
+    opts: PanelOpts,
+    input: &PanelInput,
     output: (u32, u32),
+    margin: u32,
 ) -> Canvas {
-    use super::super::bench::{
-        BenchHudPhase, format_fps_label, format_phase_label, format_zone_label,
-    };
-    use super::paint::O_AMBER;
+    let base_w: f32 = if opts.small_detail { 230.0 } else { 161.0 };
+    let show_fg = opts.fg && input.fg_each > 1;
+    let nom_w = base_w + if show_fg { 60.0 } else { 0.0 };
+    let nom_h = 26.0;
 
-    // Fixed obsidian/cobalt restraint matching the project theme regardless of vendor auto-tint.
-    let cobalt_theme = panels::Theme {
-        key: panels::COLOURS[0].0,
-        background: panels::COLOURS[0].1,
-        accent: panels::ACCENTS[0].1,
+    let Some(fit) = compute_fit(nom_w, nom_h, output, margin, false, false) else {
+        return Canvas::new(0, 0);
     };
-    let phase_color = match snap.phase {
-        BenchHudPhase::WaitFadeIn | BenchHudPhase::Settle | BenchHudPhase::Warmup => O_AMBER,
-        BenchHudPhase::Sampling => cobalt_theme.accent,
-        BenchHudPhase::Done => O_FG,
-    };
-    let zone_text = format_zone_label(snap);
-    let phase_text = format_phase_label(snap);
-    let fps_text = format_fps_label(snap.running_fps);
-    let max_w = (output.0 as f32 * 0.92).max(200.0);
+    if fit.below_geom_floor() {
+        return paint_fps_only(input, output, margin);
+    }
 
-    let mut k = ui_scale(output.1);
-    let build_tokens = |k: f32| -> Vec<Token> {
-        vec![
-            Token {
-                text: "BENCH".into(),
-                face: Face::Ui,
-                size: 11.0 * k,
-                weight: 700,
-                color: cobalt_theme.accent,
-                gap_before: 0.0,
-            },
-            Token {
-                text: zone_text.clone(),
-                face: Face::Ui,
-                size: 12.0 * k,
-                weight: 600,
-                color: O_WHITE,
-                gap_before: 9.0 * k,
-            },
-            Token {
-                text: "\u{00b7}".into(),
-                face: Face::Ui,
-                size: 12.0 * k,
-                weight: 700,
-                color: O_LABEL,
-                gap_before: 8.0 * k,
-            },
-            Token {
-                text: phase_text.clone(),
-                face: Face::Mono,
-                size: 11.5 * k,
-                weight: 700,
-                color: phase_color,
-                gap_before: 8.0 * k,
-            },
-            Token {
-                text: "\u{00b7}".into(),
-                face: Face::Ui,
-                size: 12.0 * k,
-                weight: 700,
-                color: O_LABEL,
-                gap_before: 8.0 * k,
-            },
-            Token {
-                text: fps_text.clone(),
-                face: Face::Mono,
-                size: 13.0 * k,
-                weight: 700,
-                color: O_WHITE,
-                gap_before: 8.0 * k,
-            },
-            Token {
-                text: "FPS".into(),
-                face: Face::Ui,
-                size: 10.5 * k,
-                weight: 600,
-                color: O_LABEL,
-                gap_before: 3.5 * k,
-            },
-        ]
-    };
+    let k = fit.k;
+    let theme = panels::colour();
+    let opacity = panels::opacity();
+    let strong_shadow = glass_alpha(opacity) <= 0.0;
+    let mut c = Canvas::new(fit.px_w, fit.px_h);
+    let (wf, hf) = (fit.px_w as f32, fit.px_h as f32);
+    paint_glass_backdrop(&mut c, wf, hf, (13.0 * k).min(hf * 0.5), theme, opacity);
 
-    let measure_total = |tokens: &[Token], k: f32| -> (f32, Vec<(f32, f32)>) {
-        let mut dims = Vec::with_capacity(tokens.len());
-        let mut content_w = 0.0f32;
-        for t in tokens {
-            let d = Canvas::measure(t.face, t.size, t.weight, &t.text);
-            content_w += t.gap_before + d.0;
-            dims.push(d);
+    let fps_s = fmt_fps_int(input.title_fps);
+    let ms_s = fmt_ms_1(input.title_ms);
+
+    // x=10..78: F title FPS + L FPS
+    draw_value_unit_cell(
+        &mut c,
+        10.0 * k,
+        0.0,
+        68.0 * k,
+        hf,
+        k,
+        &fps_s,
+        None,
+        "FPS",
+        16.0,
+        700,
+        O_WHITE,
+        strong_shadow,
+    );
+
+    // dot x=84 y=13
+    draw_dot(&mut c, 84.0 * k, 13.0 * k, k);
+
+    // x=90..151: V ms + L ms
+    draw_value_unit_cell(
+        &mut c,
+        90.0 * k,
+        0.0,
+        61.0 * k,
+        hf,
+        k,
+        &ms_s,
+        None,
+        "ms",
+        13.0,
+        600,
+        O_MS,
+        strong_shadow,
+    );
+
+    if opts.small_detail {
+        // dot x=157 y=13
+        draw_dot(&mut c, 157.0 * k, 13.0 * k, k);
+        // x=163..220: L 1% + V low FPS
+        let low_s = fmt_low_fps(input.stats.low_1_ms());
+        draw_kv_cell(
+            &mut c,
+            163.0 * k,
+            0.0,
+            57.0 * k,
+            hf,
+            k,
+            "1%",
+            &low_s,
+            None,
+            false,
+            O_WHITE,
+            strong_shadow,
+        );
+    }
+
+    if show_fg {
+        let full = format!("FG \u{00D7}{}", input.fg_each);
+        let chip_w = 54.0 * k;
+        let max_tw = (chip_w - 10.0 * k).max(4.0);
+        let txt = if Canvas::measure(Face::Ui, 10.0 * k, 700, &full).0 <= max_tw {
+            full.as_str()
+        } else {
+            "FG"
+        };
+        draw_chip(
+            &mut c,
+            (base_w - 4.0) * k,
+            4.0 * k,
+            chip_w,
+            18.0 * k,
+            k,
+            O_FG,
+            O_FG,
+            opacity,
+            txt,
+        );
+    }
+
+    c
+}
+
+/// Planned Bar column visibility and nominal width (pure geometry, testable without GDI).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct BarPlan {
+    pub(super) show_graph: bool,
+    pub(super) show_vram: bool,
+    pub(super) show_ram: bool,
+    pub(super) show_fg: bool,
+    pub(super) show_scaler: bool,
+    pub(super) nom_w: f32,
+    pub(super) nom_h: f32,
+}
+
+impl BarPlan {
+    pub(super) fn nominal_width(
+        show_graph: bool,
+        show_vram: bool,
+        show_ram: bool,
+        show_fg: bool,
+        show_scaler: bool,
+    ) -> f32 {
+        // 12..100 (88) + 100..184 (84) + 184..262 (78) + 600..684 CPU (84) + 24 outer margins = 358
+        let mut w = 12.0 + 88.0 + 84.0 + 78.0 + 84.0 + 12.0;
+        if show_graph {
+            w += 136.0;
         }
-        (12.0 * k + content_w + 11.0 * k, dims)
+        if show_vram {
+            w += 202.0; // GPU 84 + VRAM 118
+        }
+        if show_ram {
+            w += 114.0;
+        }
+        if show_fg {
+            w += 60.0;
+        }
+        if show_scaler {
+            w += 130.0;
+        }
+        w
+    }
+
+    pub(super) fn build(opts: PanelOpts, has_fg: bool, has_scaler: bool, output: (u32, u32)) -> Option<(Self, super::paint::FitResult)> {
+        let mut show_graph = opts.graph;
+        let mut show_vram = opts.vram;
+        let mut show_ram = true;
+        let show_fg = opts.fg && has_fg;
+        let mut show_scaler = has_scaler;
+
+        loop {
+            let nom_w = Self::nominal_width(show_graph, show_vram, show_ram, show_fg, show_scaler);
+            let fit = compute_fit(nom_w, 28.0, output, 0, false, true)?;
+            if !fit.below_geom_floor() {
+                return Some((
+                    Self {
+                        show_graph,
+                        show_vram,
+                        show_ram,
+                        show_fg,
+                        show_scaler,
+                        nom_w,
+                        nom_h: 28.0,
+                    },
+                    fit,
+                ));
+            }
+            // Constrained-width simplification order (§3): scaler -> RAM -> graph -> VRAM.
+            if show_scaler {
+                show_scaler = false;
+            } else if show_ram {
+                show_ram = false;
+            } else if show_graph {
+                show_graph = false;
+            } else if show_vram {
+                show_vram = false;
+            } else {
+                return None;
+            }
+        }
+    }
+}
+
+/// Top-edge horizontal `Bar` (`940×28`, radius `6`, bottom accent rule).
+/// Simplifies scaler -> RAM -> graph -> VRAM before falling back to Minimal (top-edge) -> FPS-only -> hide.
+pub(super) fn paint_bar(opts: PanelOpts, input: &PanelInput, output: (u32, u32)) -> Canvas {
+    let has_fg = input.fg_each > 1;
+    let has_scaler = input.extra.upscale.is_some();
+    let Some((plan, fit)) = BarPlan::build(opts, has_fg, has_scaler, output) else {
+        return paint_minimal_with_margin(opts, input, output, 0);
     };
 
-    let mut tokens = build_tokens(k);
-    let (mut total_w, mut dims) = measure_total(&tokens, k);
-    if total_w > max_w {
-        k *= (max_w / total_w).clamp(0.45, 1.0);
-        tokens = build_tokens(k);
-        (total_w, dims) = measure_total(&tokens, k);
-    }
+    let k = fit.k;
+    let theme = panels::colour();
+    let opacity = panels::opacity();
+    let strong_shadow = glass_alpha(opacity) <= 0.0;
+    let mut c = Canvas::new(fit.px_w, fit.px_h);
+    let (wf, hf) = (fit.px_w as f32, fit.px_h as f32);
+    paint_glass_backdrop(&mut c, wf, hf, (6.0 * k).min(hf * 0.45), theme, opacity);
+    draw_bar_bottom_rule(&mut c, wf, hf, k, theme, opacity);
 
-    let w = total_w.ceil().min(output.0.max(1) as f32) as u32;
-    let h = (28.0 * k).ceil().max(20.0) as u32;
-    let wf = w as f32;
-    let hf = h as f32;
-    let radius = (8.0 * k).min(hf * 0.45);
-
-    let mut c = Canvas::new(w, h);
-    paint_glass_backdrop(&mut c, wf, hf, radius, cobalt_theme, 0.88);
-    c.fill_left_accent_stripe(0.0, 0.0, wf, hf, radius, (3.0 * k).max(2.5), phase_color, 0.94);
-
+    let div_h = 14.0 * k;
+    let div_y = ((hf - div_h) * 0.5).round();
     let mut x = 12.0 * k;
-    for (t, &(_tw, th)) in tokens.iter().zip(&dims) {
-        x += t.gap_before;
-        let y = (hf - th) * 0.5;
-        x += c.text(t.face, x, y, t.size, t.weight, t.color, 1.0, Align::Left, false, &t.text);
+    let mut first = true;
+    let mut draw_sep = |c: &mut Canvas, at_x: f32| {
+        if !first {
+            c.fill_rect(at_x.round(), div_y, 1.0, div_h, O_BORDER, 0.14);
+        }
+        first = false;
+    };
+
+    // 1. 12..100 (w=88): FPS
+    draw_sep(&mut c, x);
+    let fps_s = fmt_fps_int(input.title_fps);
+    draw_value_unit_cell(
+        &mut c,
+        x + 4.0 * k,
+        0.0,
+        80.0 * k,
+        hf,
+        k,
+        &fps_s,
+        None,
+        "FPS",
+        16.0,
+        700,
+        O_WHITE,
+        strong_shadow,
+    );
+    x += 88.0 * k;
+
+    // 2. 100..184 (w=84): title ms
+    draw_sep(&mut c, x);
+    let ms_s = fmt_ms_1(input.title_ms);
+    draw_value_unit_cell(
+        &mut c,
+        x + 4.0 * k,
+        0.0,
+        76.0 * k,
+        hf,
+        k,
+        &ms_s,
+        None,
+        "ms",
+        13.0,
+        600,
+        O_MS,
+        strong_shadow,
+    );
+    x += 84.0 * k;
+
+    // 3. 184..262 (w=78): 1% low FPS (independent of Minimal's SmallDetail)
+    draw_sep(&mut c, x);
+    let low_s = fmt_low_fps(input.stats.low_1_ms());
+    draw_kv_cell(
+        &mut c,
+        x + 4.0 * k,
+        0.0,
+        70.0 * k,
+        hf,
+        k,
+        "1%",
+        &low_s,
+        None,
+        false,
+        O_WHITE,
+        strong_shadow,
+    );
+    x += 78.0 * k;
+
+    // 4. 262..398 (w=136): sparkline at (x+4, 5, 128, 18)
+    if plan.show_graph {
+        draw_sep(&mut c, x);
+        let hitch_thresh = input.stats.hitch_threshold_ms.map(|t| t as f32);
+        c.draw_area_graph(
+            x + 4.0 * k,
+            5.0 * k,
+            128.0 * k,
+            18.0 * k,
+            &input.times,
+            hitch_thresh,
+            None,
+            k,
+            true,
+        );
+        x += 136.0 * k;
     }
+
+    // 5. 398..482 (w=84): GPU busy %  &  6. 482..600 (w=118): VRAM used GiB
+    if plan.show_vram {
+        draw_sep(&mut c, x);
+        let gpu_s = input
+            .gpu_busy
+            .filter(|v| v.is_finite())
+            .map_or_else(|| EM_DASH.to_owned(), |v| format!("{v:.0}%"));
+        draw_kv_cell(
+            &mut c,
+            x + 4.0 * k,
+            0.0,
+            76.0 * k,
+            hf,
+            k,
+            "GPU",
+            &gpu_s,
+            None,
+            false,
+            O_TEXT,
+            strong_shadow,
+        );
+        x += 84.0 * k;
+
+        draw_sep(&mut c, x);
+        let pressure = vram_pressure(input.vram.as_ref());
+        let (vram_s, vram_short) = match &input.vram {
+            Some(v) if v.budget > 0 => (
+                format!("{:.1} GiB", gib(v.used)),
+                Some(format!("{:.1}G", gib(v.used))),
+            ),
+            _ => (EM_DASH.to_owned(), None),
+        };
+        draw_kv_cell(
+            &mut c,
+            x + 4.0 * k,
+            0.0,
+            110.0 * k,
+            hf,
+            k,
+            "VRAM",
+            &vram_s,
+            vram_short.as_deref(),
+            false,
+            vram_pressure_color(pressure),
+            strong_shadow,
+        );
+        x += 118.0 * k;
+    }
+
+    // 7. 600..684 (w=84): process CPU %
+    draw_sep(&mut c, x);
+    let cpu_s = input
+        .sys
+        .proc_cpu_pct
+        .filter(|v| v.is_finite())
+        .map_or_else(|| EM_DASH.to_owned(), |v| format!("{v:.0}%"));
+    draw_kv_cell(
+        &mut c,
+        x + 4.0 * k,
+        0.0,
+        76.0 * k,
+        hf,
+        k,
+        "CPU",
+        &cpu_s,
+        None,
+        false,
+        O_MS,
+        strong_shadow,
+    );
+    x += 84.0 * k;
+
+    // 8. 684..798 (w=114): RAM working set GiB
+    if plan.show_ram {
+        draw_sep(&mut c, x);
+        let (ram_s, ram_short) = if input.sys.ram_ws_bytes > 0 {
+            (
+                format!("{:.1} GiB", gib(input.sys.ram_ws_bytes)),
+                Some(format!("{:.1}G", gib(input.sys.ram_ws_bytes))),
+            )
+        } else {
+            (EM_DASH.to_owned(), None)
+        };
+        draw_kv_cell(
+            &mut c,
+            x + 4.0 * k,
+            0.0,
+            106.0 * k,
+            hf,
+            k,
+            "RAM",
+            &ram_s,
+            ram_short.as_deref(),
+            false,
+            O_TEXT,
+            strong_shadow,
+        );
+        x += 114.0 * k;
+    }
+
+    // Optional FG chip (60 dp before scaler, 54×18 chip at y=5)
+    if plan.show_fg {
+        let full = format!("FG \u{00D7}{}", input.fg_each);
+        let chip_w = 54.0 * k;
+        let max_tw = (chip_w - 10.0 * k).max(4.0);
+        let txt = if Canvas::measure(Face::Ui, 10.0 * k, 700, &full).0 <= max_tw {
+            full.as_str()
+        } else {
+            "FG"
+        };
+        draw_chip(
+            &mut c,
+            x + 3.0 * k,
+            5.0 * k,
+            chip_w,
+            18.0 * k,
+            k,
+            O_FG,
+            O_FG,
+            opacity,
+            txt,
+        );
+        x += 60.0 * k;
+    }
+
+    // 9. 798..928 (w=130): scaler + scale chip at (x+4, 5, 122, 18)
+    if plan.show_scaler
+        && let Some(u) = input.extra.upscale
+    {
+        let chip_w = 122.0 * k;
+        let label = format_scaler_chip(u, (chip_w - 10.0 * k).max(4.0), k);
+        draw_chip(
+            &mut c,
+            x + 4.0 * k,
+            5.0 * k,
+            chip_w,
+            18.0 * k,
+            k,
+            O_CYAN,
+            O_CYAN,
+            opacity,
+            &label,
+        );
+    }
+
+    c
+}
+
+/// Formats the zone label for Bench pill while ellipsizing ONLY the zone name
+/// so the `{index}/{count}` prefix (or route fallback) stays intact.
+fn fit_bench_zone(snap: &BenchHudSnapshot, max_w: f32, size: f32) -> String {
+    if snap.zone_count > 0 && snap.zone_index > 0 {
+        let prefix = format!("{}/{}", snap.zone_index, snap.zone_count);
+        if snap.zone_name.is_empty() {
+            return prefix;
+        }
+        let full = format!("{prefix} {}", snap.zone_name);
+        if Canvas::measure(Face::Ui, size, 600, &full).0 <= max_w {
+            return full;
+        }
+        let pref_sp = format!("{prefix} ");
+        let pref_w = Canvas::measure(Face::Ui, size, 600, &pref_sp).0;
+        let rem = max_w - pref_w;
+        if rem <= 10.0 {
+            return prefix;
+        }
+        let fitted_name = fit_text(Face::Ui, size, 600, &snap.zone_name, rem);
+        format!("{pref_sp}{fitted_name}")
+    } else if !snap.route_name.is_empty() {
+        fit_text(Face::Ui, size, 600, &snap.route_name, max_w)
+    } else {
+        "route".to_owned()
+    }
+}
+
+/// Live bottom-center Benchmark pill (`480×30`, radius `15`) using `panels::colour()`
+/// and `panels::opacity()`. Compact fallback `256×30`, then scales or hides rather than clipping.
+pub(super) fn paint_bench_pill(snap: &BenchHudSnapshot, output: (u32, u32)) -> Canvas {
+    let margin = panels::bench_margin(output.1);
+    let theme = panels::colour();
+    let opacity = panels::opacity();
+    let strong_shadow = glass_alpha(opacity) <= 0.0;
+
+    // Pick full (480x30) if geom_cap >= 0.60, else compact (256x30).
+    let (compact_mode, fit) = match compute_fit(480.0, 30.0, output, margin, false, false) {
+        Some(f) if !f.below_geom_floor() => (false, f),
+        _ => match compute_fit(256.0, 30.0, output, margin, false, false) {
+            Some(f) if f.k >= 0.35 => (true, f),
+            _ => return Canvas::new(0, 0),
+        },
+    };
+
+    let k = fit.k;
+    let mut c = Canvas::new(fit.px_w, fit.px_h);
+    let (wf, hf) = (fit.px_w as f32, fit.px_h as f32);
+    paint_glass_backdrop(&mut c, wf, hf, (15.0 * k).min(hf * 0.5), theme, opacity);
+
+    let (phase_text_col, rail_col) = match snap.phase {
+        BenchHudPhase::WaitFadeIn | BenchHudPhase::Settle | BenchHudPhase::Warmup => {
+            (O_AMBER, O_AMBER)
+        }
+        BenchHudPhase::Sampling => (O_WHITE, theme.accent),
+        BenchHudPhase::Done => (O_FG, O_FG),
+    };
+
+    let phase_s = format_phase_label(snap);
+    let fps_s = format!("{} FPS", format_fps_label(snap.running_fps));
+    let row_y = 5.0 * k;
+    let row_h = 18.0 * k;
+
+    if !compact_mode {
+        // B BENCH x=12..60
+        draw_chip(
+            &mut c,
+            12.0 * k,
+            row_y,
+            48.0 * k,
+            row_h,
+            k,
+            theme.accent,
+            O_WHITE,
+            opacity,
+            "BENCH",
+        );
+        // L zone x=66..244 (w=178)
+        let zone_s = fit_bench_zone(snap, 178.0 * k, 11.0 * k);
+        draw_text_mid(
+            &mut c,
+            Face::Ui,
+            66.0 * k,
+            row_y,
+            row_h,
+            11.0 * k,
+            600,
+            O_TEXT,
+            1.0,
+            Align::Left,
+            strong_shadow,
+            &zone_s,
+        );
+        // S phase x=250..370 (w=120)
+        let phase_fit = fit_text(Face::Ui, 12.0 * k, 700, &phase_s, 120.0 * k);
+        draw_text_mid(
+            &mut c,
+            Face::Ui,
+            250.0 * k,
+            row_y,
+            row_h,
+            12.0 * k,
+            700,
+            phase_text_col,
+            1.0,
+            Align::Left,
+            strong_shadow,
+            &phase_fit,
+        );
+        // M running FPS x=376..468 right
+        draw_text_mid(
+            &mut c,
+            Face::Mono,
+            468.0 * k,
+            row_y,
+            row_h,
+            11.0 * k,
+            600,
+            O_WHITE,
+            1.0,
+            Align::Right,
+            strong_shadow,
+            &fps_s,
+        );
+        // Phase progress rail (18, 25, 444, 2)
+        if let Some(frac) = progress_fraction(snap) {
+            c.draw_progress_bar(18.0 * k, 25.0 * k, 444.0 * k, (2.0 * k).max(1.0), frac, rail_col, None, false);
+        }
+    } else {
+        // Compact 256×30: zone index 12..70, phase 74..174, FPS 178..244, rail w=220
+        let idx_s = fit_text(Face::Ui, 11.0 * k, 600, &format_zone_index(snap), 58.0 * k);
+        draw_text_mid(
+            &mut c,
+            Face::Ui,
+            12.0 * k,
+            row_y,
+            row_h,
+            11.0 * k,
+            600,
+            O_TEXT,
+            1.0,
+            Align::Left,
+            strong_shadow,
+            &idx_s,
+        );
+        let phase_fit = fit_text(Face::Ui, 11.0 * k, 700, &phase_s, 100.0 * k);
+        draw_text_mid(
+            &mut c,
+            Face::Ui,
+            74.0 * k,
+            row_y,
+            row_h,
+            11.0 * k,
+            700,
+            phase_text_col,
+            1.0,
+            Align::Left,
+            strong_shadow,
+            &phase_fit,
+        );
+        draw_text_mid(
+            &mut c,
+            Face::Mono,
+            244.0 * k,
+            row_y,
+            row_h,
+            10.5 * k,
+            600,
+            O_WHITE,
+            1.0,
+            Align::Right,
+            strong_shadow,
+            &fps_s,
+        );
+        if let Some(frac) = progress_fraction(snap) {
+            c.draw_progress_bar(18.0 * k, 25.0 * k, 220.0 * k, (2.0 * k).max(1.0), frac, rail_col, None, false);
+        }
+    }
+
     c
 }

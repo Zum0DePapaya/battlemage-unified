@@ -1,14 +1,11 @@
 //! Live in-game benchmark HUD pill (`LARP_BENCH_ROUTE`).
 //!
 //! Zero overhead when inactive: [`current`] and [`is_active`] check a single
-//! `AtomicBool` and never touch [`SNAPSHOT`] while no route is running. When a
-//! route is active, the runner pushes lightweight snapshots at ~4–10 Hz (or on
-//! phase changes) to a below-normal background worker thread that paints an
-//! obsidian/cobalt pill into the dedicated [`super::Place::Bench`] slot
-//! (bottom-center, clear of F10 menu, F9 HUD, and pipeline warm banner).
+//! `AtomicBool` and never touch [`SNAPSHOT`] while no route is running.
+//! Painting is serviced by the single shared below-normal worker in
+//! [`super::painted`] at up to 4 Hz even while F9 is `Off`.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::PaintedStrip;
@@ -51,13 +48,29 @@ pub struct BenchHudSnapshot {
 }
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Incremented on start (`false -> true`) and on [`clear`]. Only activation
+/// epoch changes invalidate an already-painted Bench strip at draw time.
+static ACTIVATION_EPOCH: AtomicU64 = AtomicU64::new(0);
+/// Incremented on every [`update`] so the shared worker detects new content.
+static CONTENT_REV: AtomicU64 = AtomicU64::new(0);
 static SNAPSHOT: Mutex<Option<BenchHudSnapshot>> = Mutex::new(None);
-static WORKER: Mutex<Option<SyncSender<(BenchHudSnapshot, (u32, u32))>>> = Mutex::new(None);
 
 /// Returns whether a benchmark HUD pill is currently active.
 #[inline]
 pub fn is_active() -> bool {
     ACTIVE.load(Ordering::Acquire)
+}
+
+/// Current activation epoch (incremented on start and [`clear`]).
+#[inline]
+pub(crate) fn activation_epoch() -> u64 {
+    ACTIVATION_EPOCH.load(Ordering::Acquire)
+}
+
+/// Current content revision (incremented on every [`update`]).
+#[inline]
+pub(crate) fn content_revision() -> u64 {
+    CONTENT_REV.load(Ordering::Acquire)
 }
 
 /// Returns the latest benchmark HUD snapshot, or `None` immediately when inactive
@@ -81,18 +94,43 @@ pub fn format_zone_label(snap: &BenchHudSnapshot) -> String {
     }
 }
 
+/// Formats the compact zone index only (`3/6`), or route name fallback when no zone is active.
+pub(crate) fn format_zone_index(snap: &BenchHudSnapshot) -> String {
+    if snap.zone_count > 0 && snap.zone_index > 0 {
+        format!("{}/{}", snap.zone_index, snap.zone_count)
+    } else if !snap.route_name.is_empty() {
+        snap.route_name.clone()
+    } else {
+        "route".to_owned()
+    }
+}
+
+/// Valid phase progress fraction in `0.0..=1.0`, or `None` when the progress rail
+/// should be hidden (`WaitFadeIn`, or non-finite / out-of-range progress).
+pub(crate) fn progress_fraction(snap: &BenchHudSnapshot) -> Option<f32> {
+    match snap.phase {
+        BenchHudPhase::WaitFadeIn => None,
+        BenchHudPhase::Done => Some(1.0),
+        BenchHudPhase::Settle | BenchHudPhase::Warmup | BenchHudPhase::Sampling => {
+            (snap.progress_pct.is_finite() && (0.0..=100.0).contains(&snap.progress_pct))
+                .then_some(snap.progress_pct / 100.0)
+        }
+    }
+}
+
 /// Formats the phase label with integer progress percentage (e.g. `SAMPLING 62%`).
+/// Hides the percentage for `WaitFadeIn`, `Done`, and invalid/non-finite progress.
 pub fn format_phase_label(snap: &BenchHudSnapshot) -> String {
     match snap.phase {
         BenchHudPhase::WaitFadeIn => "WAIT".to_owned(),
-        BenchHudPhase::Done => "DONE 100%".to_owned(),
+        BenchHudPhase::Done => "DONE".to_owned(),
         BenchHudPhase::Settle | BenchHudPhase::Warmup | BenchHudPhase::Sampling => {
-            let pct = if snap.progress_pct.is_finite() {
-                snap.progress_pct.clamp(0.0, 100.0).round() as u32
+            if snap.progress_pct.is_finite() && (0.0..=100.0).contains(&snap.progress_pct) {
+                let pct = snap.progress_pct.round() as u32;
+                format!("{} {pct}%", snap.phase.label())
             } else {
-                0
-            };
-            format!("{} {pct}%", snap.phase.label())
+                snap.phase.label().to_owned()
+            }
         }
     }
 }
@@ -104,32 +142,24 @@ pub fn format_fps_label(running_fps: Option<f64>) -> String {
         .map_or_else(|| "--.-".to_owned(), |v| format!("{v:.1}"))
 }
 
-/// Publishes a fresh benchmark HUD snapshot and submits it non-blockingly to the
-/// background painting worker so the title's script thread is never stalled.
+/// Publishes the latest benchmark HUD snapshot so the shared HUD worker picks it
+/// up on its next poll without ever dropping the newest update.
 pub fn update(snapshot: BenchHudSnapshot) {
-    *SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner()) = Some(snapshot.clone());
-    ACTIVE.store(true, Ordering::Release);
-    let output = super::painted::output();
-    let mut held = WORKER.lock().unwrap_or_else(|e| e.into_inner());
-    if held.is_none() {
-        *held = spawn_worker();
+    *SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner()) = Some(snapshot);
+    CONTENT_REV.fetch_add(1, Ordering::Release);
+    if !ACTIVE.swap(true, Ordering::AcqRel) {
+        ACTIVATION_EPOCH.fetch_add(1, Ordering::Release);
     }
-    if let Some(tx) = held.as_ref() {
-        match tx.try_send((snapshot, output)) {
-            Ok(()) | Err(TrySendError::Full(_)) => {}
-            Err(TrySendError::Disconnected(_)) => *held = None,
-        }
-    }
+    super::painted::wake();
 }
 
-/// Hides the benchmark HUD pill, drops the background worker, and resets the
-/// fast-path atomic flag so steady play pays zero cost afterwards.
+/// Hides the benchmark HUD pill immediately and invalidates any previously painted
+/// Bench strip via [`ACTIVATION_EPOCH`].
 pub fn clear() {
     ACTIVE.store(false, Ordering::Release);
+    ACTIVATION_EPOCH.fetch_add(1, Ordering::Release);
     *SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    let mut held = WORKER.lock().unwrap_or_else(|e| e.into_inner());
-    *held = None;
-    super::hide_bench();
+    super::painted::wake();
 }
 
 /// Renders one benchmark pill directly into a straight-alpha [`PaintedStrip`].
@@ -137,73 +167,76 @@ pub fn render_pill_strip(snap: &BenchHudSnapshot, output: (u32, u32)) -> Option<
     super::painted::render_bench_strip(snap, output)
 }
 
-fn spawn_worker() -> Option<SyncSender<(BenchHudSnapshot, (u32, u32))>> {
-    let (to, from) = std::sync::mpsc::sync_channel::<(BenchHudSnapshot, (u32, u32))>(1);
-    std::thread::Builder::new()
-        .name("larp-bench-hud".into())
-        .spawn(move || paint_loop(from))
-        .ok()
-        .map(|_| to)
-}
-
-fn paint_loop(from: Receiver<(BenchHudSnapshot, (u32, u32))>) {
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::System::Threading::{
-            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
-        };
-        // SAFETY: lowering our own worker thread priority so HUD rasterization
-        // never preempts title/render threads during benchmarking.
-        unsafe {
-            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-        }
-    }
-    while let Ok(mut item) = from.recv() {
-        while let Ok(newer) = from.try_recv() {
-            item = newer;
-        }
-        if !ACTIVE.load(Ordering::Acquire) {
-            continue;
-        }
-        let Some(strip) = render_pill_strip(&item.0, item.1) else {
-            continue;
-        };
-        let held = WORKER.lock().unwrap_or_else(|e| e.into_inner());
-        if held.is_some() && ACTIVE.load(Ordering::Acquire) {
-            let painter: super::Painter = Arc::new(move |w, h| {
-                (strip.width > 0 && strip.height > 0 && strip.width <= w && strip.height <= h)
-                    .then(|| Arc::clone(&strip))
-            });
-            super::show_painted_bench(painter);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn inactive_fast_path_returns_none() {
+    fn inactive_fast_path_returns_none_and_epochs_advance() {
         clear();
         assert!(!is_active());
+        assert_eq!(current(), None);
+        let ep0 = activation_epoch();
+        let rev0 = content_revision();
+
+        let snap = BenchHudSnapshot {
+            route_name: "virage-reference".to_owned(),
+            zone_index: 1,
+            zone_count: 6,
+            zone_name: "coast".to_owned(),
+            phase: BenchHudPhase::Sampling,
+            progress_pct: 10.0,
+            running_fps: Some(60.0),
+        };
+        update(snap.clone());
+        assert!(is_active());
+        let ep1 = activation_epoch();
+        assert!(ep1 > ep0, "start must advance activation epoch");
+        let rev1 = content_revision();
+        assert!(rev1 > rev0);
+
+        // Subsequent updates bump content revision without invalidating activation epoch.
+        let mut snap2 = snap;
+        snap2.progress_pct = 75.0;
+        update(snap2.clone());
+        assert_eq!(activation_epoch(), ep1);
+        assert!(content_revision() > rev1);
+        assert_eq!(current(), Some(snap2));
+
+        // Clear advances activation epoch immediately.
+        clear();
+        assert!(!is_active());
+        assert!(activation_epoch() > ep1);
         assert_eq!(current(), None);
     }
 
     #[test]
-    fn phase_and_zone_formatting_matches_pill_spec() {
+    fn phase_and_zone_formatting_handles_valid_and_invalid_progress() {
         let mut snap = BenchHudSnapshot {
             route_name: "virage-reference".to_owned(),
             zone_index: 3,
             zone_count: 6,
             zone_name: "coast".to_owned(),
-            phase: BenchHudPhase::Settle,
-            progress_pct: 42.4,
+            phase: BenchHudPhase::WaitFadeIn,
+            progress_pct: 50.0,
             running_fps: None,
         };
         assert_eq!(format_zone_label(&snap), "3/6 coast");
-        assert_eq!(format_phase_label(&snap), "SETTLE 42%");
+        assert_eq!(format_phase_label(&snap), "WAIT");
+        assert_eq!(progress_fraction(&snap), None);
         assert_eq!(format_fps_label(snap.running_fps), "--.-");
+
+        snap.phase = BenchHudPhase::Settle;
+        snap.progress_pct = 42.4;
+        assert_eq!(format_phase_label(&snap), "SETTLE 42%");
+        assert!((progress_fraction(&snap).unwrap() - 0.424).abs() < 1e-4);
+
+        // Non-finite and out-of-range progress must hide both number and rail (never 0%).
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.0, 101.0] {
+            snap.progress_pct = bad;
+            assert_eq!(format_phase_label(&snap), "SETTLE", "bad={bad}");
+            assert_eq!(progress_fraction(&snap), None, "bad={bad}");
+        }
 
         snap.phase = BenchHudPhase::Warmup;
         snap.progress_pct = 80.0;
@@ -217,7 +250,8 @@ mod tests {
 
         snap.phase = BenchHudPhase::Done;
         snap.progress_pct = 100.0;
-        assert_eq!(format_phase_label(&snap), "DONE 100%");
+        assert_eq!(format_phase_label(&snap), "DONE");
+        assert_eq!(progress_fraction(&snap), Some(1.0));
 
         snap.zone_index = 0;
         assert_eq!(format_zone_label(&snap), "virage-reference");

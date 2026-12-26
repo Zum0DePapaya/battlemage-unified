@@ -76,6 +76,44 @@ fn dist_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
     ((px - qx).powi(2) + (py - qy).powi(2)).sqrt()
 }
 
+/// Groups per-core utilization percentages into at most `max_bars` consecutive
+/// proportional buckets (arithmetic mean per bucket) when `values.len() > max_bars`.
+/// Returns `(grouped_values, was_grouped)`.
+pub(crate) fn group_core_loads(values: &[f32], max_bars: usize) -> (Vec<f32>, bool) {
+    let n = values.len();
+    if n == 0 {
+        return (Vec::new(), false);
+    }
+    let cap = max_bars.max(1);
+    if n <= cap {
+        let cleaned = values
+            .iter()
+            .map(|&v| if v.is_finite() { v.clamp(0.0, 100.0) } else { 0.0 })
+            .collect();
+        return (cleaned, false);
+    }
+    let mut out = Vec::with_capacity(cap);
+    for g in 0..cap {
+        let start = g * n / cap;
+        let end = ((g + 1) * n / cap).max(start + 1).min(n);
+        let mut sum = 0.0f64;
+        for &v in &values[start..end] {
+            if v.is_finite() {
+                sum += f64::from(v.clamp(0.0, 100.0));
+            }
+        }
+        out.push((sum / (end - start) as f64) as f32);
+    }
+    (out, true)
+}
+
+/// Computes the maximum number of core bars that fit inside a recessed core bar
+/// box of total width `w` (physical pixels): `floor((inner_w + 1) / 2.5)`.
+pub(crate) fn max_core_bar_count(w: f32) -> usize {
+    let inner_w = (w - 4.0).max(1.0);
+    (((inner_w + 1.0) / 2.5).floor() as usize).max(1)
+}
+
 impl Canvas {
     pub fn new(w: u32, h: u32) -> Canvas {
         Canvas {
@@ -242,7 +280,7 @@ impl Canvas {
     }
 
     /// Crisp accent bar clipped cleanly inside the top edge of a rounded card.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code, clippy::too_many_arguments)]
     pub fn fill_top_accent_bar(
         &mut self,
         x: f32,
@@ -282,7 +320,7 @@ impl Canvas {
     }
 
     /// Crisp left accent stripe clipped cleanly inside the left edge of a rounded pill/card.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code, clippy::too_many_arguments)]
     pub fn fill_left_accent_stripe(
         &mut self,
         x: f32,
@@ -322,7 +360,7 @@ impl Canvas {
     }
 
     /// Anti-aliased circular progress ring gauge starting clockwise from 12 o'clock.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code, clippy::too_many_arguments)]
     pub fn draw_ring_gauge(
         &mut self,
         cx: f32,
@@ -369,6 +407,9 @@ impl Canvas {
     }
 
     /// Compact vertical per-core utilization bars inside a subtle recessed slot.
+    /// True-zero: 0% utilization draws only the faint track with zero colored fill.
+    /// When logical processors exceed `floor((inner_w + 1) / 2.5)`, groups consecutive
+    /// indices proportionally and returns `true` so the caller can label `"LP groups"`.
     pub fn draw_core_bars(
         &mut self,
         x: f32,
@@ -377,22 +418,31 @@ impl Canvas {
         h: f32,
         values: &[f32],
         color: [u8; 3],
-    ) {
+    ) -> bool {
         if w < 6.0 || h < 6.0 || values.is_empty() {
-            return;
+            return false;
         }
         self.fill_rounded_rect(x, y, w, h, 3.0, [12, 14, 22], 0.55);
         self.stroke_rounded_rect(x, y, w, h, 3.0, 1.0, [225, 226, 237], 0.09);
         let pad = 2.0;
         let inner_w = (w - pad * 2.0).max(1.0);
         let inner_h = (h - pad * 2.0).max(1.0);
-        let n = values.len();
+        let max_bars = max_core_bar_count(w);
+        let (bars, grouped) = group_core_loads(values, max_bars);
+        let n = bars.len();
         let gap = if n > 16 { 1.0 } else { 1.5 };
-        let bar_w = ((inner_w - gap * (n.saturating_sub(1)) as f32) / n as f32).max(1.5);
-        for (i, &pct) in values.iter().enumerate() {
-            let frac = (pct / 100.0).clamp(0.03, 1.0);
+        let bar_w = ((inner_w - gap * (n.saturating_sub(1)) as f32) / n as f32).max(1.0);
+        for (i, &pct) in bars.iter().enumerate() {
             let bx = x + pad + i as f32 * (bar_w + gap);
-            let bh = (inner_h * frac).max(1.5);
+            self.fill_rect(bx, y + pad, bar_w, inner_h, [255, 255, 255], 0.05);
+            if !(pct.is_finite() && pct > 0.0) {
+                continue;
+            }
+            let frac = (pct / 100.0).clamp(0.0, 1.0);
+            let bh = inner_h * frac;
+            if bh <= 0.0 {
+                continue;
+            }
             let by = y + pad + inner_h - bh;
             let bar_col = if pct >= 95.0 {
                 [248, 113, 113]
@@ -401,9 +451,9 @@ impl Canvas {
             } else {
                 color
             };
-            self.fill_rect(bx, y + pad, bar_w, inner_h, [255, 255, 255], 0.05);
             self.fill_rect(bx, by, bar_w, bh, bar_col, 0.92);
         }
+        grouped
     }
 
     /// Anti-aliased filled circle.
@@ -428,9 +478,10 @@ impl Canvas {
         }
     }
 
-    /// Smooth filled-area frame-time graph with pacing-health coloring (Emerald <=18 ms,
-    /// Amber 18–35 ms, Crimson >35 ms / hitch), 82% vertical ceiling buffer on full-size graphs,
-    /// and faint 16.7 / 33.3 ms reference guides.
+    /// Cyan frame-time trace graph with linear cyan area fill (`0.20 -> 0`),
+    /// optional amber dashed `1%` low guide + right-gutter `"1%"` label (full graph),
+    /// and amber peak-tip coloring strictly above `hitch_threshold_ms` within 4 dp
+    /// vertically of each peak. No invented refresh-rate guide lines.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_area_graph(
         &mut self,
@@ -440,112 +491,122 @@ impl Canvas {
         h: f32,
         samples: &[f32],
         hitch_threshold_ms: Option<f32>,
-        _accent: [u8; 3],
-        hitch_color: [u8; 3],
+        low_1_ms: Option<f32>,
+        k: f32,
         compact: bool,
     ) {
+        const CYAN: [u8; 3] = [70, 211, 255];
+        const AMBER: [u8; 3] = [251, 191, 36];
+
         if w < 6.0 || h < 6.0 {
             return;
         }
-        let rad = if compact { 3.0 } else { 5.0 };
+        let k = k.max(0.25);
+        let rad = (if compact { 3.0 } else { 5.0 }) * k;
         self.fill_rounded_rect(x, y, w, h, rad, [12, 14, 22], if compact { 0.62 } else { 0.72 });
         self.stroke_rounded_rect(x, y, w, h, rad, 1.0, [225, 226, 237], 0.10);
 
-        let pad = if compact { 2.0 } else { 3.0 };
-        let (gx, gy, gw, gh) = (x + pad, y + pad, (w - 2.0 * pad).max(1.0), (h - 2.0 * pad).max(1.0));
-        // Reserve top 18% headroom on full-size graphs so spikes never collide with scale pills.
+        let pad = (if compact { 2.0 } else { 3.0 }) * k;
+        let valid_low = (!compact)
+            .then(|| low_1_ms.filter(|v| v.is_finite() && *v > 0.0))
+            .flatten();
+        let gutter_w = if valid_low.is_some() { 24.0 * k } else { 0.0 };
+        let gx = x + pad;
+        let gy = y + pad;
+        let gw = (w - 2.0 * pad - gutter_w).max(1.0);
+        let gh = (h - 2.0 * pad).max(1.0);
+        // Reserve top 18% headroom on full-size graphs.
         let plot_h = if compact { gh } else { gh * 0.82 };
+        let bottom_y = gy + gh;
 
-        if samples.is_empty() {
-            if !compact {
-                for ref_ms in [16.7f32, 33.3f32] {
-                    let ry = gy + gh - plot_h * (ref_ms / 33.3);
-                    self.fill_rect(gx, ry.round(), gw, 1.0, [225, 226, 237], 0.12);
-                }
-            }
+        // Keep chronological order of finite positive samples.
+        let valid: Vec<f32> = samples
+            .iter()
+            .copied()
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .collect();
+        if valid.is_empty() {
             return;
         }
 
-        let mut sorted: Vec<f32> = samples.iter().copied().filter(|v| v.is_finite() && *v > 0.0).collect();
-        if sorted.is_empty() {
-            if !compact {
-                for ref_ms in [16.7f32, 33.3f32] {
-                    let ry = gy + gh - plot_h * (ref_ms / 33.3);
-                    self.fill_rect(gx, ry.round(), gw, 1.0, [225, 226, 237], 0.12);
-                }
-            }
-            return;
-        }
-        sorted.sort_unstable_by(f32::total_cmp);
-        let median = sorted[sorted.len() / 2];
-        let max_ms = *sorted.last().unwrap_or(&33.3);
-        let hitch_thresh = hitch_threshold_ms
-            .filter(|t| t.is_finite() && *t > 0.0)
-            .unwrap_or_else(|| (1.5 * median).max(25.0));
-        // Scale ceiling smoothly so normal 60/120fps stays legible while spikes still pop.
-        let top_ms = max_ms.max(33.3).min(200.0);
-
-        // Faint 1px 16.7 ms and 33.3 ms reference lines inside full-size graphs.
-        if !compact {
-            for ref_ms in [16.7f32, 33.3f32] {
-                if ref_ms <= top_ms {
-                    let ry = gy + gh - plot_h * (ref_ms / top_ms);
-                    self.fill_rect(gx, ry.round(), gw, 1.0, [225, 226, 237], 0.12);
-                }
-            }
-        }
-
-        let pacing_col = |ms: f32, is_hitch: bool| -> [u8; 3] {
-            if is_hitch {
-                hitch_color
-            } else if ms > 35.0 {
-                [248, 113, 113] // #F87171 Crimson
-            } else if ms > 18.0 {
-                [251, 191, 36] // #FBBF24 Amber
-            } else {
-                [52, 211, 153] // #34D399 Emerald
-            }
+        // Proportional max-preserving bin downsampling when samples exceed plot columns.
+        let cols = (gw.floor() as usize).max(1);
+        let plotted: Vec<f32> = if valid.len() > cols {
+            let n = valid.len();
+            (0..cols)
+                .map(|b| {
+                    let start = b * n / cols;
+                    let end = ((b + 1) * n / cols).max(start + 1).min(n);
+                    valid[start..end]
+                        .iter()
+                        .copied()
+                        .fold(0.0f32, f32::max)
+                })
+                .collect()
+        } else {
+            valid
         };
 
-        let n = samples.len();
-        let step_x = if n > 1 { gw / (n - 1) as f32 } else { gw };
-        let pts: Vec<(f32, f32, bool, [u8; 3])> = samples
+        let max_vis = plotted.iter().copied().fold(0.0f32, f32::max);
+        let max_all = valid_low.map_or(max_vis, |l| max_vis.max(l));
+        let top_ms = (1.05 * max_all).max(1e-3);
+        let y_of = |ms: f32| bottom_y - plot_h * (ms / top_ms);
+
+        // 1. Behind stroke: amber dashed 1% low line (4dp on / 3dp off, 1 physical px high)
+        //    + right-gutter "1%" label centered vertically on the line, clamped inside well.
+        if let Some(low_ms) = valid_low {
+            let ly = y_of(low_ms).round().clamp(gy, (bottom_y - 1.0).max(gy));
+            let dash_on = (4.0 * k).max(1.0);
+            let dash_off = (3.0 * k).max(1.0);
+            let step = dash_on + dash_off;
+            let mut dx = gx;
+            let x_end = gx + gw;
+            while dx < x_end {
+                let seg_w = dash_on.min(x_end - dx);
+                self.fill_rect(dx, ly, seg_w, 1.0, AMBER, 0.70);
+                dx += step;
+            }
+            let lbl_sz = 10.0 * k;
+            let (_, lh) = Canvas::measure(Face::Ui, lbl_sz, 700, "1%");
+            let label_y = (ly - lh * 0.5).clamp(gy, (bottom_y - lh).max(gy)).round();
+            let label_x = gx + gw + gutter_w * 0.5;
+            self.text(
+                Face::Ui,
+                label_x,
+                label_y,
+                lbl_sz,
+                700,
+                AMBER,
+                0.95,
+                Align::Center,
+                false,
+                "1%",
+            );
+        }
+
+        // Build plotted points: x from inner left to last inner pixel; single point at right.
+        let m = plotted.len();
+        let x_span = (gw - 1.0).max(0.0);
+        let pts: Vec<(f32, f32, f32)> = plotted
             .iter()
             .enumerate()
             .map(|(i, &ms)| {
-                let px = if n > 1 { gx + i as f32 * step_x } else { gx + gw * 0.5 };
-                let norm = (ms.max(0.0) / top_ms).clamp(0.02, 1.0);
-                let py = gy + gh - plot_h * norm;
-                let is_hitch = ms > hitch_thresh;
-                (px, py, is_hitch, pacing_col(ms, is_hitch))
+                let px = if m == 1 {
+                    gx + x_span
+                } else {
+                    gx + i as f32 * x_span / (m - 1) as f32
+                };
+                let py = y_of(ms).clamp(gy, bottom_y);
+                (px, py, ms)
             })
             .collect();
 
-        // 1. Translucent vertical gradient fill under the polyline.
-        let ix0 = (gx.floor() as i32).max(0);
-        let ix1 = ((gx + gw).ceil() as i32).min(self.w as i32);
-        let iy_bot = ((gy + gh).ceil() as i32).min(self.h as i32);
-        let bottom_f = gy + gh;
-
-        for px in ix0..ix1 {
-            let sx = px as f32 + 0.5;
-            let (curve_y, is_hitch, fill_col) = if pts.len() == 1 {
-                (pts[0].1, pts[0].2, pts[0].3)
-            } else {
-                let rel = ((sx - gx) / step_x).clamp(0.0, (pts.len() - 1) as f32);
-                let i0 = (rel.floor() as usize).min(pts.len() - 1);
-                let i1 = (i0 + 1).min(pts.len() - 1);
-                let frac = rel - i0 as f32;
-                let cy = pts[i0].1 + (pts[i1].1 - pts[i0].1) * frac;
-                let bad = pts[i0].2 || pts[i1].2;
-                let col = if pts[i1].2 || (!pts[i0].2 && pts[i1].1 < pts[i0].1) {
-                    pts[i1].3
-                } else {
-                    pts[i0].3
-                };
-                (cy, bad, col)
-            };
-            let span = (bottom_f - curve_y).max(1.0);
+        // 2. Cyan area fill fading linearly from 0.20 at the trace to 0 at bottom.
+        let iy_bot = (bottom_y.ceil() as i32).min(self.h as i32);
+        if m == 1 {
+            let (px_f, curve_y, _) = pts[0];
+            let px = (px_f.floor() as i32).clamp(0, (self.w as i32) - 1);
+            let span = (bottom_y - curve_y).max(1.0);
             let iy_top = (curve_y.floor() as i32).max(gy.floor() as i32).max(0);
             for py in iy_top..iy_bot {
                 let sy = py as f32 + 0.5;
@@ -553,37 +614,105 @@ impl Canvas {
                     continue;
                 }
                 let t = ((sy - curve_y) / span).clamp(0.0, 1.0);
-                let top_a = if is_hitch { 0.40 } else { 0.28 };
-                let bot_a = if is_hitch { 0.08 } else { 0.04 };
-                let a = top_a + (bot_a - top_a) * t;
-                self.put(px, py, fill_col, a);
+                let a = 0.20 * (1.0 - t);
+                if a > 0.0 {
+                    self.put(px, py, CYAN, a);
+                }
+            }
+        } else {
+            let step_x = x_span / (m - 1) as f32;
+            let ix0 = (gx.floor() as i32).max(0);
+            let ix1 = ((gx + gw).ceil() as i32).min(self.w as i32);
+            for px in ix0..ix1 {
+                let sx = px as f32 + 0.5;
+                let rel = if step_x > 1e-6 {
+                    ((sx - gx) / step_x).clamp(0.0, (m - 1) as f32)
+                } else {
+                    0.0
+                };
+                let i0 = (rel.floor() as usize).min(m - 1);
+                let i1 = (i0 + 1).min(m - 1);
+                let frac = rel - i0 as f32;
+                let curve_y = pts[i0].1 + (pts[i1].1 - pts[i0].1) * frac;
+                let span = (bottom_y - curve_y).max(1.0);
+                let iy_top = (curve_y.floor() as i32).max(gy.floor() as i32).max(0);
+                for py in iy_top..iy_bot {
+                    let sy = py as f32 + 0.5;
+                    if sy < curve_y {
+                        continue;
+                    }
+                    let t = ((sy - curve_y) / span).clamp(0.0, 1.0);
+                    let a = 0.20 * (1.0 - t);
+                    if a > 0.0 {
+                        self.put(px, py, CYAN, a);
+                    }
+                }
             }
         }
 
-        // 2. Crisp anti-aliased top stroke along the curve segments.
-        let half_w = if compact { 0.65 } else { 0.85 };
-        for seg in pts.windows(2) {
-            let (ax, ay, ha, ca) = seg[0];
-            let (bx, by, hb, cb) = seg[1];
-            let col = if hb {
-                cb
-            } else if ha {
-                ca
-            } else if by < ay {
-                cb
-            } else {
-                ca
-            };
+        // 3. Anti-aliased 1.3dp cyan top stroke along the trace.
+        let half_w = (0.65 * k).max(0.5);
+        let draw_seg = |this: &mut Canvas, ax: f32, ay: f32, bx: f32, by: f32, col: [u8; 3]| {
             let sx0 = (ax.min(bx) - half_w - 1.0).floor() as i32;
             let sx1 = (ax.max(bx) + half_w + 1.0).ceil() as i32;
             let sy0 = (ay.min(by) - half_w - 1.0).floor() as i32;
             let sy1 = (ay.max(by) + half_w + 1.0).ceil() as i32;
-            for py in sy0.max(0)..sy1.min(self.h as i32) {
-                for px in sx0.max(0)..sx1.min(self.w as i32) {
+            for py in sy0.max(0)..sy1.min(this.h as i32) {
+                for px in sx0.max(0)..sx1.min(this.w as i32) {
                     let d = dist_segment(px as f32 + 0.5, py as f32 + 0.5, ax, ay, bx, by);
                     let cov = (half_w + 0.5 - d).clamp(0.0, 1.0);
                     if cov > 0.0 {
-                        self.put(px, py, col, 0.96 * cov);
+                        this.put(px, py, col, 0.96 * cov);
+                    }
+                }
+            }
+        };
+
+        if m == 1 {
+            self.fill_circle(pts[0].0, pts[0].1, half_w + 0.35, CYAN, 0.96);
+        } else {
+            for seg in pts.windows(2) {
+                draw_seg(self, seg[0].0, seg[0].1, seg[1].0, seg[1].1, CYAN);
+            }
+        }
+
+        // 4. Amber peak-tip coloring strictly above hitch_threshold_ms and within 4dp vertically
+        //    of each qualifying peak endpoint, intersected linearly along adjacent segments.
+        if let Some(thresh_ms) = hitch_threshold_ms.filter(|t| t.is_finite() && *t > 0.0) {
+            let y_thresh = y_of(thresh_ms);
+            let tip_depth = 4.0 * k;
+            if m == 1 {
+                if pts[0].2 > thresh_ms {
+                    self.fill_circle(pts[0].0, pts[0].1, half_w + 0.35, AMBER, 0.96);
+                }
+            } else {
+                for i in 0..m {
+                    let (ax, ay, ms) = pts[i];
+                    if ms <= thresh_ms {
+                        continue;
+                    }
+                    // Recolor only y in [ay, min(y_thresh, ay + 4dp)].
+                    let y_limit = y_thresh.min(ay + tip_depth);
+                    if y_limit < ay {
+                        continue;
+                    }
+                    for neighbor in [i.checked_sub(1), (i + 1 < m).then_some(i + 1)]
+                        .into_iter()
+                        .flatten()
+                    {
+                        let (bx, by, _) = pts[neighbor];
+                        let (ex, ey) = if by <= y_limit {
+                            (bx, by)
+                        } else {
+                            let dy = by - ay;
+                            let t = if dy.abs() > 1e-6 {
+                                ((y_limit - ay) / dy).clamp(0.0, 1.0)
+                            } else {
+                                0.0
+                            };
+                            (ax + t * (bx - ax), y_limit)
+                        };
+                        draw_seg(self, ax, ay, ex, ey, AMBER);
                     }
                 }
             }
@@ -1121,23 +1250,119 @@ mod tests {
     }
 
     #[test]
-    fn area_graph_uses_passed_ring_hitch_threshold_and_headroom() {
-        let mut c = Canvas::new(120, 32);
-        let samples = vec![30.0f32; 120];
-        // Passed ring threshold is 25 ms -> 30 ms must color as hitch (red).
-        c.draw_area_graph(0.0, 0.0, 120.0, 32.0, &samples, Some(25.0), [0, 200, 255], [248, 113, 113], false);
-        let has_hitch_red = c.px.chunks_exact(4).any(|p| p[0] > 100 && p[2] < 100 && p[3] > 50);
-        assert!(has_hitch_red, "passed 25 ms ring threshold must color 30 ms frames as hitches");
+    fn area_graph_draws_dashes_gutter_amber_tips_only_above_threshold_and_handles_edges() {
+        let is_amber = |p: &[u8]| p[0] > 140 && p[1] > 100 && p[2] < 80 && p[3] > 60;
+        let is_cyan = |p: &[u8]| p[2] > 140 && p[1] > 110 && p[0] < 100 && p[3] > 60;
 
-        // Even with a huge spike (150 ms), top rows inside graph must remain clear of the red stroke (82% ceiling).
-        let mut c2 = Canvas::new(120, 40);
+        // 1. Flat trace at 16 ms with threshold 25 ms and 1% low 20 ms:
+        //    no amber tips on the trace, dashed 1% line + gutter label present.
+        let mut flat = Canvas::new(260, 52);
+        let samples = vec![16.0f32; 120];
+        flat.draw_area_graph(0.0, 0.0, 260.0, 52.0, &samples, Some(25.0), Some(20.0), 1.0, false);
+        assert!(flat.px.chunks_exact(4).any(is_cyan), "trace must be cyan");
+        // Right gutter (x >= 233) must have amber "1%" label pixels.
+        let gutter_amber = (233..257).any(|x| {
+            (3..49).any(|y| {
+                let i = (y * 260 + x) * 4;
+                is_amber(&flat.px[i..i + 4])
+            })
+        });
+        assert!(gutter_amber, "right gutter must draw amber 1% label when low_1_ms is valid");
+
+        // Check dash-on / dash-off alternation along the 1% line row.
+        let mut dash_row_on = 0usize;
+        let mut dash_row_off = 0usize;
+        for y in 3..49 {
+            let mut on = 0usize;
+            let mut off = 0usize;
+            for x in 10..200 {
+                let i = (y * 260 + x) * 4;
+                if is_amber(&flat.px[i..i + 4]) {
+                    on += 1;
+                } else {
+                    off += 1;
+                }
+            }
+            if on > 20 && off > 20 {
+                dash_row_on = on;
+                dash_row_off = off;
+                break;
+            }
+        }
+        assert!(
+            dash_row_on > 20 && dash_row_off > 20,
+            "1% guide must be dashed (on={dash_row_on}, off={dash_row_off})"
+        );
+
+        // 2. Isolated outlier spike (150 ms) with threshold 30 ms, no 1% low:
+        //    amber appears near the peak tip, NEVER in the lower fill column, and top 18% headroom stays clear.
+        let mut spike_c = Canvas::new(260, 64);
         let mut spike = vec![16.0f32; 120];
         spike[60] = 150.0;
-        c2.draw_area_graph(0.0, 0.0, 120.0, 40.0, &spike, Some(30.0), [37, 99, 235], [248, 113, 113], false);
-        let top_row_has_red = (0..120).any(|x| {
-            let i = (4 * 120 + x) * 4;
-            c2.px[i] > 150 && c2.px[i + 1] < 120
+        spike_c.draw_area_graph(0.0, 0.0, 260.0, 64.0, &spike, Some(30.0), None, 1.0, false);
+        let has_amber_tip = (100..160).any(|x| {
+            (10..24).any(|y| {
+                let i = (y * 260 + x) * 4;
+                is_amber(&spike_c.px[i..i + 4])
+            })
         });
-        assert!(!top_row_has_red, "82% ceiling must keep top buffer clear of spikes");
+        assert!(has_amber_tip, "isolated outlier spike must have an amber peak tip");
+        let lower_col_amber = (100..160).any(|x| {
+            (38..60).any(|y| {
+                let i = (y * 260 + x) * 4;
+                is_amber(&spike_c.px[i..i + 4])
+            })
+        });
+        assert!(!lower_col_amber, "amber must NEVER color the lower column or fill below peak tip");
+        let top_headroom_amber = (0..260).any(|x| {
+            let i = (5 * 260 + x) * 4;
+            is_amber(&spike_c.px[i..i + 4])
+        });
+        assert!(!top_headroom_amber, "top 18% headroom must remain clear of spikes");
+
+        // 3. Single sample plots at right edge; downsampling preserves spikes; empty graph leaves empty well.
+        let mut single = Canvas::new(120, 40);
+        single.draw_area_graph(0.0, 0.0, 120.0, 40.0, &[16.7], Some(25.0), None, 1.0, false);
+        let right_has_cyan = (110..118).any(|x| {
+            (3..37).any(|y| {
+                let i = (y * 120 + x) * 4;
+                is_cyan(&single.px[i..i + 4])
+            })
+        });
+        assert!(right_has_cyan, "single sample must plot at right edge");
+
+        let mut down = Canvas::new(60, 32);
+        let mut many = vec![16.0f32; 240];
+        many[120] = 90.0;
+        down.draw_area_graph(0.0, 0.0, 60.0, 32.0, &many, Some(25.0), None, 1.0, true);
+        assert!(down.px.chunks_exact(4).any(is_amber), "downsampling must preserve spike tip");
+
+        let mut empty = Canvas::new(120, 40);
+        empty.draw_area_graph(0.0, 0.0, 120.0, 40.0, &[], Some(25.0), Some(20.0), 1.0, false);
+        assert!(!empty.px.chunks_exact(4).any(is_cyan), "empty graph must not plot trace");
+        assert!(!empty.px.chunks_exact(4).any(is_amber), "empty graph must not plot amber");
+    }
+
+    #[test]
+    fn core_bars_are_true_zero_and_group_proportionally() {
+        // Zero utilization must NOT draw colored fill (only faint white track).
+        let mut c = Canvas::new(100, 34);
+        let grouped = c.draw_core_bars(0.0, 0.0, 100.0, 34.0, &[0.0, 0.0, 0.0, 0.0], [180, 197, 255]);
+        assert!(!grouped);
+        let has_blue_fill = c
+            .px
+            .chunks_exact(4)
+            .any(|p| p[2] > 100 && p[2] > p[0].saturating_add(20));
+        assert!(!has_blue_fill, "0% core bars must not draw a 3% minimum colored fill");
+
+        // Grouping when logical processors exceed max_core_bar_count.
+        let max_b = max_core_bar_count(40.0); // inner_w=36 -> floor(37/2.5) = 14
+        assert_eq!(max_b, 14);
+        let vals: Vec<f32> = (0..32).map(|i| if i < 16 { 20.0 } else { 80.0 }).collect();
+        let (grouped_vals, was_grouped) = group_core_loads(&vals, max_b);
+        assert!(was_grouped);
+        assert_eq!(grouped_vals.len(), 14);
+        assert!((grouped_vals[0] - 20.0).abs() < 1e-3);
+        assert!((grouped_vals[13] - 80.0).abs() < 1e-3);
     }
 }

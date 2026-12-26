@@ -687,7 +687,10 @@ fn scheduler() -> Option<&'static Scheduler> {
             .count();
         tracing::debug!(workers = started, "dstorage: workers");
         #[cfg(feature = "diagnostics")]
-        larp_gpu::on_report(stats::report);
+        {
+            larp_gpu::overlay::perf::set_storage_diagnostics_supported();
+            larp_gpu::on_report(stats::report);
+        }
     });
     Some(scheduler)
 }
@@ -701,6 +704,8 @@ impl Scheduler {
 /// Keeps BCPack requests' decoded bytes in `dir` (a folder of the cache)
 /// across runs ([`store`]).
 pub fn use_cache(dir: std::path::PathBuf) {
+    #[cfg(feature = "diagnostics")]
+    larp_gpu::overlay::perf::set_storage_diagnostics_supported();
     store::open(dir);
 }
 
