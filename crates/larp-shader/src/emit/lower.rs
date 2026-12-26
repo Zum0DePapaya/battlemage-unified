@@ -9121,6 +9121,70 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    /// S1.4 admission predicate: true only for simple compute `Source::Loaded` ResourceHeap
+    /// scalar loads with a single defined SSA `stride`, defined `addr`, no waterfall or
+    /// first-lane scalarization, and no nested CFG/guard/span/side-effects.
+    fn simple_loaded_heap_choice(&self, load: Site, site: Site, stride: V, addr: V) -> bool {
+        if !intel_xe2_idiom_gate() {
+            return false;
+        }
+        if self.x.native.stage != HwStage::Cs
+            || self.s.threads.is_none()
+            || self.span.is_some()
+            || self.guard_depth != 0
+            || self.inner.get(self.cur_ir).copied().flatten().is_some()
+        {
+            return false;
+        }
+        if !matches!(stride, V::Inst(_))
+            || self.s.m.type_of(stride) != self.s.t.i32
+            || !(matches!(addr, V::Inst(_)) || self.s.m.int_value(addr).is_some())
+            || self.s.m.type_of(addr) != self.s.t.i32
+        {
+            return false;
+        }
+        let is_heap = self
+            .scalar
+            .get(&load)
+            .and_then(|a| self.x.native.layout.get(a.param))
+            .is_some_and(|p| p.root == RootType::ResourceHeap);
+        if !is_heap
+            || self.x.res.waterfall.loads.contains(&load)
+            || self.x.res.lane_copied.contains(&load)
+            || self.x.res.lane_copied.contains(&site)
+        {
+            return false;
+        }
+        let li = &self.x.p.blocks[load.0].insts[load.1];
+        let mut stack: Vec<(Value, u8)> = li.reads.iter().map(|&(_, v)| (v, 0)).collect();
+        while let Some((v, depth)) = stack.pop() {
+            if self.x.res.waterfall.reads.contains(&v) || self.phi_at.contains_key(&v) || depth >= 8
+            {
+                return false;
+            }
+            let def = self
+                .x
+                .p
+                .blocks
+                .iter()
+                .flat_map(|blk| blk.insts.iter())
+                .find(|di| di.writes.iter().any(|&(_, w)| w == v));
+            if let Some(di) = def {
+                let n = di.name();
+                let simple_scalar = matches!(di.fields, Fields::Sop { .. })
+                    || (matches!(di.fields, Fields::Smem { .. })
+                        && (n.starts_with("s_load_dword") || n.starts_with("s_buffer_load_dword")));
+                if n == "v_readfirstlane_b32" || !simple_scalar {
+                    return false;
+                }
+                for &(_, rv) in &di.reads {
+                    stack.push((rv, depth + 1));
+                }
+            }
+        }
+        true
+    }
+
     /// Starts code only the lanes where `guard` holds run (a store under a
     /// lane guard): returns where it started and the join block.
     fn begin_guarded(&mut self, guard: Option<V>) -> Option<(usize, usize)> {
@@ -11508,6 +11572,81 @@ impl<'a> Lower<'a> {
             Some(_) => None,
         };
         if let Some(stride) = picked {
+            // S1.4: lower simple compute `Source::Loaded` unknown-heap raw/CBV dispatch to a
+            // single `stride != 0` branch with two arms (`raw` handle `(11, 0)`, `cbv` handle
+            // `(13, 0x1_0000)`) and one join block with 1 `i32` PHI per live word.
+            if let Source::Loaded { load, .. } = *src
+                && self.simple_loaded_heap_choice(load, site, stride, addr)
+            {
+                let saved_depth = self.guard_depth;
+                let zero = self.s.m.i32(0);
+                let is_buffer = self.s.m.cmp(self.cur, pred::NE, stride, zero);
+                let raw_blk = self.s.m.new_block();
+                let cbv_blk = self.s.m.new_block();
+                let join = self.s.m.new_block();
+                self.s
+                    .m
+                    .terminate(self.cur, Term::CondBr(is_buffer, raw_blk, cbv_blk));
+
+                // Raw SRV arm (`stride != 0`), handle `(11, 0)`.
+                self.cur = raw_blk;
+                self.guard_depth = saved_depth + 1;
+                let raw_h = self.handle(site, src, false, (11, 0))?;
+                let shift = self.view_shift(src)?;
+                let mut raw_vals = Vec::with_capacity(count as usize);
+                for k in 0..count {
+                    let b = self.cur;
+                    let off = self.s.m.i32(4 * k);
+                    let a = self.s.m.bin(b, Bin::Add, addr, off);
+                    let a = match shift {
+                        Some(shift) => self.shifted(a, shift),
+                        None => a,
+                    };
+                    let mask = self.s.m.i8(1);
+                    let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
+                    let r = self.s.op(
+                        b,
+                        "rawBufferLoad.f32",
+                        Attr::ReadOnly,
+                        self.s.t.res_ret,
+                        139,
+                        &[raw_h, a, u, mask, al],
+                    );
+                    let x = self.s.m.extract(b, r, 0);
+                    let x = self.as_int(x);
+                    raw_vals.push(x);
+                }
+                let raw_end = self.cur;
+                self.s.m.terminate(raw_end, Term::Br(join));
+
+                // CBV arm (`stride == 0`), separate handle `(13, 0x1_0000)`.
+                self.cur = cbv_blk;
+                self.guard_depth = saved_depth + 1;
+                let cbv_h = self.handle(site, src, false, (13, 0x1_0000))?;
+                let mut cbv_vals = Vec::with_capacity(count as usize);
+                for k in 0..count {
+                    let b = self.cur;
+                    let off = self.s.m.i32(4 * k);
+                    let a = self.s.m.bin(b, Bin::Add, addr, off);
+                    let x = self.cbuffer_dword(cbv_h, a);
+                    cbv_vals.push(x);
+                }
+                let cbv_end = self.cur;
+                self.s.m.terminate(cbv_end, Term::Br(join));
+
+                // Single join block: 1 `i32` PHI per word from each arm's actual terminal pred.
+                self.cur = join;
+                self.guard_depth = saved_depth;
+                for k in 0..count as usize {
+                    let ty = self.s.m.type_of(raw_vals[k]);
+                    let phi = self.s.m.phi(join, ty);
+                    self.s
+                        .m
+                        .set_phi(phi, vec![(raw_vals[k], raw_end), (cbv_vals[k], cbv_end)]);
+                    self.write(inst, Reg::S(code + k as u8), phi, None);
+                }
+                return Ok(());
+            }
             let zero = self.s.m.i32(0);
             let is_buffer = self.s.m.cmp(self.cur, pred::NE, stride, zero);
             let at = self.begin_guarded(Some(is_buffer));
@@ -26089,5 +26228,664 @@ mod gate6_xe2_idiom_tests {
             lower_cbv_case(4, 12, false, false, 0xF, false)
         };
         assert_eq!(xe2_no_fold, veto_no_fold, "cbv_rows_mod32 FOLD=0 0-byte identity");
+    }
+
+    #[test]
+    fn stride_choice_one_join() {
+        // Multi-block DXIL evaluator for unknown-heap raw/CBV scalar buffer loads.
+        // Tracks separate raw `(11, 0)` vs CBV `(13, 0x1_0000)` handles and PANICS if an
+        // invalid unselected arm is ever executed (proving zero speculative loads).
+        #[derive(Clone, Copy)]
+        struct HeapSlotSpec {
+            stride_word: u32, // SLOT_STRIDES word (may include high flag bits)
+            shift: u32,       // SLOT_SHIFTS byte bias
+            raw_len: Option<u32>,
+            cbv_valid: bool,
+        }
+
+        #[derive(Clone, Copy, Debug)]
+        enum Val {
+            I1(bool),
+            I32(u32),
+            Quad([u32; 4]),
+            // 0 = cb0 user-data, 1 = SLOT_TABLES, 2 = SLOT_SHIFTS, 3 = SLOT_STRIDES,
+            // 4 = UAV, 100+slot = heap handle (with kind: None=unannotated, Some(11)=raw, Some(13)=cbv)
+            Handle(u32),
+        }
+        impl Val {
+            fn as_u32(self) -> u32 {
+                match self {
+                    Self::I32(v) => v,
+                    other => panic!("expected i32, got {other:?}"),
+                }
+            }
+            fn as_bool(self) -> bool {
+                match self {
+                    Self::I1(v) => v,
+                    other => panic!("expected i1, got {other:?}"),
+                }
+            }
+        }
+
+        fn eval_heap_choice(
+            dxil: &[u8],
+            user_data: [u32; 4],
+            slots: &[HeapSlotSpec],
+        ) -> Vec<(u32, u32)> {
+            #[derive(Clone, Copy, PartialEq, Eq)]
+            enum Ty {
+                Void,
+                I1,
+                I32,
+                Func(usize),
+                Other,
+            }
+            let mut types = Vec::new();
+            let mut globals_and_funcs = 0usize;
+            let mut symtab = std::collections::HashMap::<usize, String>::new();
+            let mut consts = Vec::new();
+            let mut cur_cty = 0usize;
+            let mut instrs: Vec<(u64, Vec<u64>)> = Vec::new();
+            let mut in_func = false;
+            dxil_records(dxil, |blk, code, ops| match blk {
+                Some(17) => {
+                    if code == 1 || code == 19 {
+                        return;
+                    }
+                    let ty = match code {
+                        2 => Ty::Void,
+                        7 => match ops[0] {
+                            1 => Ty::I1,
+                            32 => Ty::I32,
+                            _ => Ty::Other,
+                        },
+                        21 => Ty::Func(ops[1] as usize),
+                        _ => Ty::Other,
+                    };
+                    types.push(ty);
+                }
+                Some(8) => {
+                    if code == 7 || code == 8 {
+                        globals_and_funcs += 1;
+                    }
+                }
+                Some(14) => {
+                    if code == 1 && ops.len() > 1 {
+                        let s: String = ops[1..].iter().map(|&c| c as u8 as char).collect();
+                        symtab.insert(ops[0] as usize, s);
+                    }
+                }
+                Some(11) => match code {
+                    1 => cur_cty = ops[0] as usize,
+                    2 => consts.push(match types[cur_cty] {
+                        Ty::I1 => Val::I1(false),
+                        Ty::I32 => Val::I32(0),
+                        _ => Val::Handle(99),
+                    }),
+                    3 | 7 => consts.push(Val::Handle(99)),
+                    4 => {
+                        let raw = ops[0];
+                        let v = if raw & 1 != 0 {
+                            (!(raw >> 1)).wrapping_add(1)
+                        } else {
+                            raw >> 1
+                        };
+                        consts.push(match types[cur_cty] {
+                            Ty::I1 => Val::I1((v & 1) != 0),
+                            Ty::I32 => Val::I32(v as u32),
+                            _ => Val::I32(v as u32),
+                        });
+                    }
+                    6 => consts.push(Val::I32(ops[0] as u32)),
+                    _ => {}
+                },
+                Some(12) => {
+                    if code == 1 {
+                        in_func = true;
+                    } else if in_func {
+                        instrs.push((code, ops.to_vec()));
+                    }
+                }
+                _ => {}
+            });
+
+            // Partition flat function records into basic blocks with exact value-ID assignments.
+            let base_id = globals_and_funcs + consts.len();
+            let mut blocks: Vec<Vec<(usize, u64, Vec<u64>)>> = vec![Vec::new()];
+            let mut next_id = base_id;
+            for (code, ops) in instrs {
+                let produces = match code {
+                    10 | 11 | 12 => false,
+                    34 => {
+                        let fty = types[ops[2] as usize];
+                        !matches!(fty, Ty::Func(ret) if types[ret] == Ty::Void)
+                    }
+                    _ => true,
+                };
+                let vid = next_id;
+                if produces {
+                    next_id += 1;
+                }
+                blocks.last_mut().unwrap().push((vid, code, ops));
+                if matches!(code, 10 | 11 | 12) {
+                    blocks.push(Vec::new());
+                }
+            }
+            if blocks.last().is_some_and(Vec::is_empty) {
+                blocks.pop();
+            }
+
+            let mut values = vec![Val::Handle(99); next_id];
+            for (i, c) in consts.into_iter().enumerate() {
+                values[globals_and_funcs + i] = c;
+            }
+            let mut stores = Vec::new();
+            let mut cur_blk = 0usize;
+            let mut prev_blk = usize::MAX;
+            for _step in 0..64 {
+                let mut next_blk = None;
+                for &(vid, code, ref ops) in &blocks[cur_blk] {
+                    let arg = |rel: u64| values[vid - rel as usize];
+                    match code {
+                        2 => {
+                            let (a, b, op) = (arg(ops[0]), arg(ops[1]), ops[2]);
+                            let r = match (a, b) {
+                                (Val::I1(x), Val::I1(y)) => Val::I1(match op {
+                                    10 => x & y,
+                                    11 => x | y,
+                                    12 => x ^ y,
+                                    _ => panic!("i1 binop {op}"),
+                                }),
+                                (Val::I32(x), Val::I32(y)) => Val::I32(match op {
+                                    0 => x.wrapping_add(y),
+                                    1 => x.wrapping_sub(y),
+                                    2 => x.wrapping_mul(y),
+                                    7 => x.wrapping_shl(y & 31),
+                                    8 => x.wrapping_shr(y & 31),
+                                    9 => ((x as i32).wrapping_shr(y & 31)) as u32,
+                                    10 => x & y,
+                                    11 => x | y,
+                                    12 => x ^ y,
+                                    _ => panic!("i32 binop {op}"),
+                                }),
+                                other => panic!("binop {other:?}"),
+                            };
+                            values[vid] = r;
+                        }
+                        3 => values[vid] = arg(ops[0]),
+                        10 => return stores,
+                        11 => {
+                            if ops.len() == 1 {
+                                next_blk = Some(ops[0] as usize);
+                            } else {
+                                let cond = arg(ops[2]).as_bool();
+                                next_blk = Some(if cond { ops[0] as usize } else { ops[1] as usize });
+                            }
+                            break;
+                        }
+                        16 => {
+                            // PHI: ops = [ty, svbr(v0), bb0, svbr(v1), bb1, ...]
+                            let mut chosen = None;
+                            let mut idx = 1;
+                            while idx + 1 < ops.len() {
+                                let raw = ops[idx];
+                                let rel = if raw & 1 != 0 {
+                                    !((raw >> 1) as isize)
+                                } else {
+                                    (raw >> 1) as isize
+                                };
+                                let bb = ops[idx + 1] as usize;
+                                if bb == prev_blk {
+                                    let src_id = (vid as isize - rel) as usize;
+                                    chosen = Some(values[src_id]);
+                                    break;
+                                }
+                                idx += 2;
+                            }
+                            values[vid] = chosen.expect("phi missing predecessor");
+                        }
+                        26 => {
+                            let Val::Quad(q) = arg(ops[0]) else {
+                                panic!("extract non-quad");
+                            };
+                            values[vid] = Val::I32(q[ops[1] as usize]);
+                        }
+                        28 => {
+                            let p = ops[2];
+                            let r = match (arg(ops[0]), arg(ops[1])) {
+                                (Val::I32(x), Val::I32(y)) => match p {
+                                    32 => x == y,
+                                    33 => x != y,
+                                    34 => x > y,
+                                    35 => x >= y,
+                                    36 => x < y,
+                                    37 => x <= y,
+                                    _ => panic!("icmp {p}"),
+                                },
+                                (Val::I1(x), Val::I1(y)) => match p {
+                                    32 => x == y,
+                                    33 => x != y,
+                                    _ => panic!("i1 cmp {p}"),
+                                },
+                                other => panic!("cmp {other:?}"),
+                            };
+                            values[vid] = Val::I1(r);
+                        }
+                        29 => {
+                            let (t, f, c) = (arg(ops[0]), arg(ops[1]), arg(ops[2]).as_bool());
+                            values[vid] = if c { t } else { f };
+                        }
+                        34 => {
+                            let fty = types[ops[2] as usize];
+                            let is_void = matches!(fty, Ty::Func(ret) if types[ret] == Ty::Void);
+                            let callee_id = vid - ops[3] as usize;
+                            let name = symtab.get(&callee_id).map(String::as_str).unwrap_or("");
+                            let args: Vec<Val> = ops[4..].iter().map(|&r| arg(r)).collect();
+                            let res = match name {
+                                "dx.op.createHandleFromBinding" => {
+                                    // Distinguishes cb0 (user data) vs root SRVs t252/t253/t255.
+                                    // Binding arg[2] = register (0 for cb0, 252/253/255 for root SRVs).
+                                    let reg = args[2].as_u32();
+                                    Val::Handle(reg)
+                                }
+                                "dx.op.createHandleFromHeap" => {
+                                    let slot = args[1].as_u32();
+                                    Val::Handle(100 + slot)
+                                }
+                                "dx.op.annotateHandle" => {
+                                    // Keep the handle id; track raw (11) vs cbv (13) from metadata/call site.
+                                    args[1]
+                                }
+                                "dx.op.binary.i32" => {
+                                    let (op, x, y) =
+                                        (args[0].as_u32(), args[1].as_u32(), args[2].as_u32());
+                                    Val::I32(match op {
+                                        39 => x.max(y),
+                                        40 => x.min(y),
+                                        _ => panic!("binary.i32 {op}"),
+                                    })
+                                }
+                                "dx.op.cbufferLoadLegacy.i32" => {
+                                    let Val::Handle(id) = args[1] else {
+                                        panic!("cbv handle");
+                                    };
+                                    let row = args[2].as_u32();
+                                    if id == 0 {
+                                        Val::Quad(if row == 0 { user_data } else { [0; 4] })
+                                    } else {
+                                        let slot = (id - 100) as usize;
+                                        let spec = slots[slot];
+                                        assert!(
+                                            spec.cbv_valid,
+                                            "SPECULATIVE CBV READ on invalid raw slot {slot}!"
+                                        );
+                                        let tag = ((slot as u32) << 16) ^ (row.wrapping_mul(0x100));
+                                        Val::Quad([
+                                            0xC000_0000 | tag,
+                                            0xC100_0000 | tag,
+                                            0xC200_0000 | tag,
+                                            0xC300_0000 | tag,
+                                        ])
+                                    }
+                                }
+                                "dx.op.rawBufferLoad.f32" | "dx.op.rawBufferLoad.i32" => {
+                                    let Val::Handle(id) = args[1] else {
+                                        panic!("raw handle");
+                                    };
+                                    let byte = args[2].as_u32();
+                                    if id == u32::from(super::super::shader::SLOT_STRIDES) {
+                                        let slot = (byte >> 2) as usize;
+                                        let w = slots.get(slot).map_or(0, |s| s.stride_word);
+                                        Val::Quad([w, 0, 0, 0])
+                                    } else if id == u32::from(super::super::shader::SLOT_SHIFTS) {
+                                        let slot = (byte >> 2) as usize;
+                                        let sh = slots.get(slot).map_or(0, |s| s.shift);
+                                        Val::Quad([sh, 0, 0, 0])
+                                    } else if id == u32::from(super::super::shader::SLOT_TABLES) {
+                                        Val::Quad([0, 0, 0, 0])
+                                    } else {
+                                        let slot = (id - 100) as usize;
+                                        let spec = slots[slot];
+                                        let len = spec.raw_len.unwrap_or_else(|| {
+                                            panic!("SPECULATIVE RAW READ on invalid CBV slot {slot}!")
+                                        });
+                                        let val = if byte < len {
+                                            0xA000_0000 | ((slot as u32) << 16) | byte
+                                        } else {
+                                            0
+                                        };
+                                        Val::Quad([val, 0, 0, 0])
+                                    }
+                                }
+                                "dx.op.rawBufferStore.i32" => {
+                                    stores.push((args[2].as_u32(), args[4].as_u32()));
+                                    Val::Handle(99)
+                                }
+                                other => panic!("heap choice eval unsupported call {other}"),
+                            };
+                            if !is_void {
+                                values[vid] = res;
+                            }
+                        }
+                        other => panic!("heap choice eval unsupported opcode {other}"),
+                    }
+                }
+                prev_blk = cur_blk;
+                cur_blk = next_blk.expect("missing terminator");
+            }
+            panic!("heap choice eval exceeded step budget");
+        }
+
+        // Count PHIs (code 15), CondBrs (code 11 with 3 ops), and distinct `annotateHandle` calls.
+        fn count_cfg_metrics(dxil: &[u8]) -> (usize, usize, usize) {
+            let mut phis = 0usize;
+            let mut cond_brs = 0usize;
+            let mut in_func = false;
+            dxil_records(dxil, |blk, code, ops| match (blk, code) {
+                (Some(12), 1) => in_func = true,
+                (Some(12), 16) if in_func => phis += 1,
+                (Some(12), 11) if in_func && ops.len() == 3 => cond_brs += 1,
+                _ => {}
+            });
+            let (calls, _) = inspect_dxil_calls_and_extracts(dxil, "dx.op.annotateHandle");
+            let ann = calls.iter().filter(|(n, _)| n == "dx.op.annotateHandle").count();
+            (phis, cond_brs, ann)
+        }
+
+        // Build a CS (or PS for rejection) that loads a ResourceHeap descriptor at slot `s0`
+        // (or `v_readfirstlane_b32(v0)` when `first_lane_reject` is true), runs
+        // `s_buffer_load_dword{,x2,x4,x8,x16}` at offset `s1` (or immediate `0` when
+        // `const_zero_off` is true), and stores the words in `live`.
+        fn lower_heap_case(
+            width: u32,
+            live: &[u32],
+            first_lane_reject: bool,
+            stage: HwStage,
+            const_zero_off: bool,
+        ) -> Vec<u8> {
+            let smem_op: u32 = match width {
+                1 => 0x08,
+                2 => 0x09,
+                4 => 0x0A,
+                8 => 0x0B,
+                16 => 0x0C,
+                _ => panic!("width {width}"),
+            };
+            let mut words = vec![
+                // s_mov_b32 s5, 0; s_mov_b32 s7, 0; s_load_dwordx4 s[8:11], s[4:5], 0 (output UAV table)
+                0xBE80_0380u32 | (5 << 16),
+                0xBE80_0380u32 | (7 << 16),
+                (0x3Du32 << 26) | (0x02 << 18) | (8 << 6) | (4 >> 1),
+                125u32 << 25,
+            ];
+            if first_lane_reject {
+                // v_readfirstlane_b32 s12, v0 (VOP1 op 0x02: dst=s12, src0=v0(256))
+                words.push(0x7E00_0000u32 | (12 << 17) | (0x02 << 9) | 256);
+                // s_lshl_b32 s12, s12, 5
+                words.push(0x8000_0000u32 | (0x1E << 23) | (12 << 16) | ((128 + 5) << 8) | 12);
+            } else {
+                // s_lshl_b32 s12, s0, 5 (slot * 32 bytes in ResourceHeap)
+                words.push(0x8000_0000u32 | (0x1E << 23) | (12 << 16) | ((128 + 5) << 8) | 0);
+            }
+            // s_load_dwordx4 s[16:19], s[6:7], s12 (unknown descriptor from ResourceHeap)
+            words.extend_from_slice(&[
+                (0x3Du32 << 26) | (0x02 << 18) | (16 << 6) | (6 >> 1),
+                12u32 << 25,
+            ]);
+            // s_buffer_load_dword{,x2,x4,x8,x16} s[20..], s[16:19], s1 (or NULL=125 for imm 0)
+            let soff_field: u32 = if const_zero_off { 125 } else { 1 };
+            words.extend_from_slice(&[
+                (0x3Du32 << 26) | (smem_op << 18) | (20 << 6) | (16 >> 1),
+                soff_field << 25,
+            ]);
+            // Store live words to output UAV at byte offsets 0, 4, ...
+            for (idx, &k) in live.iter().enumerate() {
+                words.push(vop1(0x01, 1, (20 + k) as u16));
+                words.extend_from_slice(&[
+                    (0x38u32 << 26) | (0x1Cu32 << 18) | (4 * idx as u32),
+                    (128u32 << 24) | ((8u32 >> 2) << 16) | (1u32 << 8),
+                ]);
+            }
+            words.push(S_ENDPGM);
+
+            let io = match stage {
+                HwStage::Cs => StageIo::Cs(ComputeIo {
+                    rsrc2: 8 << 1,
+                    threads: [32, 1, 1],
+                }),
+                HwStage::Ps => StageIo::Ps {
+                    inputs: Vec::new(),
+                    input_addr: 0,
+                    db_shader_control: 0,
+                    cb_shader_mask: 0,
+                    patches: Vec::new(),
+                },
+                _ => unreachable!(),
+            };
+            let native = NativeProgram {
+                stage,
+                wave64: false,
+                vgprs: 8,
+                layout: vec![
+                    RootParam {
+                        root: RootType::Constants,
+                        table_offset_dwords: 0,
+                        sgprs: 4,
+                        base_register: 0,
+                        user_data: 0,
+                        slot: 0,
+                    },
+                    RootParam {
+                        root: RootType::Table,
+                        table_offset_dwords: 0,
+                        sgprs: 1,
+                        base_register: 0,
+                        user_data: 4,
+                        slot: 1,
+                    },
+                    RootParam {
+                        root: RootType::ResourceHeap,
+                        table_offset_dwords: 0,
+                        sgprs: 1,
+                        base_register: 0,
+                        user_data: 6,
+                        slot: 2,
+                    },
+                ],
+                used: vec![UsedResource {
+                    kind: ResourceType::Uav,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 4,
+                    slot: 1,
+                }],
+                io,
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir");
+            let st = structure::structure(&p).expect("st");
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("res");
+            let io = io::raise(&p, &native).expect("io");
+            lower(&Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            })
+            .expect("lower")
+            .dxil
+        }
+
+        let slots = [
+            // slot 0: null CBV (stride 0, cbv valid)
+            HeapSlotSpec {
+                stride_word: 0,
+                shift: 0,
+                raw_len: None,
+                cbv_valid: true,
+            },
+            // slot 1: raw SRV with bias 8 (CBV arm invalid -> panics if speculatively run!)
+            HeapSlotSpec {
+                stride_word: 16,
+                shift: 8,
+                raw_len: Some(256),
+                cbv_valid: false,
+            },
+            // slot 2: CBV (raw arm invalid -> panics if speculatively run!)
+            HeapSlotSpec {
+                stride_word: 0,
+                shift: 0,
+                raw_len: None,
+                cbv_valid: true,
+            },
+            // slot 3: zero stride with high flag bits (VIEW_INTEGER | VIEW_SIGNED) -> MUST take CBV!
+            HeapSlotSpec {
+                stride_word: super::super::shader::VIEW_INTEGER
+                    | super::super::shader::VIEW_SIGNED,
+                shift: 12,
+                raw_len: None,
+                cbv_valid: true,
+            },
+            // slot 4: raw SRV short tail (only 12 bytes valid -> higher words return 0)
+            HeapSlotSpec {
+                stride_word: 4,
+                shift: 0,
+                raw_len: Some(12),
+                cbv_valid: false,
+            },
+        ];
+
+        // 1. All widths 1/2/4/8/16 (both full live and sparse dead-word masks).
+        let configs: &[(u32, &[u32])] = &[
+            (1, &[0]),
+            (2, &[0, 1]),
+            (2, &[1]),
+            (4, &[0, 1, 2, 3]),
+            (4, &[0, 3]),
+            (8, &[0, 1, 2, 3, 4, 5, 6, 7]),
+            (8, &[0, 5, 7]),
+            (16, &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]),
+            (16, &[0, 7, 15]),
+        ];
+        for &(width, live) in configs {
+            let xe2 = {
+                let _g = HostGuard::set(
+                    false, false, true, false, 16, true, INTEL_WAVE16_AGNOSTIC, Some(opt::ALL),
+                );
+                lower_heap_case(width, live, false, HwStage::Cs, false)
+            };
+            let veto = {
+                let _g = HostGuard::set(
+                    true, true, true, false, 16, true, INTEL_WAVE16_AGNOSTIC, Some(opt::ALL),
+                );
+                lower_heap_case(width, live, false, HwStage::Cs, false)
+            };
+            // Verify single PHI per live word and single stride CondBr vs baseline's 2x.
+            let (xe2_phis, xe2_brs, xe2_ann) = count_cfg_metrics(&xe2);
+            let (veto_phis, veto_brs, veto_ann) = count_cfg_metrics(&veto);
+            assert_eq!(
+                xe2_phis,
+                live.len(),
+                "w={width} live={live:?}: expected 1 PHI per live word, got {xe2_phis}"
+            );
+            assert_eq!(
+                veto_phis,
+                2 * live.len(),
+                "w={width} live={live:?}: baseline should have 2 PHIs per live word"
+            );
+            assert_eq!(xe2_brs, 1, "w={width}: expected single stride CondBr");
+            assert_eq!(veto_brs, 2, "w={width}: baseline should have 2 CondBrs");
+            assert_eq!(
+                xe2_ann, veto_ann,
+                "w={width}: both distinct handle annotations (11,0) and (13,0x10000) must be preserved"
+            );
+
+            // Evaluate mixed slots (null, raw SRV, CBV, zero-stride-with-flags, short-tail)
+            // at multiple offsets — panics immediately if an unselected invalid arm runs!
+            for slot in 0u32..5 {
+                for off in [0u32, 4, 12] {
+                    let got_xe2 = eval_heap_choice(&xe2, [slot, off, 0, 0], &slots);
+                    let got_veto = eval_heap_choice(&veto, [slot, off, 0, 0], &slots);
+                    assert_eq!(
+                        got_xe2, got_veto,
+                        "stride_choice_one_join mismatch w={width} live={live:?} slot={slot} off={off}"
+                    );
+                }
+            }
+        }
+
+        // 2. Rejection cases: first-lane scalarization (`v_readfirstlane_b32`) and non-compute
+        // stage (`HwStage::Ps`) must fail closed to the original two-diamond path (2 CondBrs,
+        // 8 PHIs for 4 live words) and match gated-off Intel host (`min_wave=0`) byte-for-byte
+        // (using `const_zero_off` on single-word so S1.2 residual UMax is orthogonal).
+        for (label, first_lane, stage) in [
+            ("v_readfirstlane_b32", true, HwStage::Cs),
+            ("pixel stage", false, HwStage::Ps),
+        ] {
+            let xe2 = {
+                let _g = HostGuard::set(
+                    false, false, true, false, 16, true, INTEL_WAVE16_AGNOSTIC, Some(opt::ALL),
+                );
+                lower_heap_case(4, &[0, 1, 2, 3], first_lane, stage, false)
+            };
+            let (phis, brs, _) = count_cfg_metrics(&xe2);
+            assert_eq!(brs, 2, "{label}: rejected case must retain 2 CondBrs");
+            assert_eq!(phis, 8, "{label}: rejected case must retain 2 PHIs per live word");
+            // Also verify 0-byte identity on immediate-offset 0 single-word load (orthogonal to S1.2).
+            let xe2_z = {
+                let _g = HostGuard::set(
+                    false, false, true, false, 16, true, INTEL_WAVE16_AGNOSTIC, Some(opt::ALL),
+                );
+                lower_heap_case(1, &[0], first_lane, stage, true)
+            };
+            let off_z = {
+                let _g = HostGuard::set(
+                    false, false, true, false, 0, true, INTEL_WAVE16_AGNOSTIC, Some(opt::ALL),
+                );
+                lower_heap_case(1, &[0], first_lane, stage, true)
+            };
+            assert_eq!(xe2_z, off_z, "stride_choice_one_join must reject {label} with 0-byte delta");
+        }
+
+        // 3. Excluded-host 0-byte DXIL identity across Alchemist, NVIDIA, AMD Wave64, Wine,
+        // unknown capabilities, and FOLD=0.
+        let nv_base = {
+            let _g = HostGuard::set(false, false, false, false, 32, true, 0, Some(opt::ALL));
+            lower_heap_case(4, &[0, 1, 2, 3], false, HwStage::Cs, false)
+        };
+        let excluded: &[(&str, bool, bool, bool, bool, u32, bool)] = &[
+            ("Alchemist xe_hpg", false, false, true, true, 8, true),
+            ("AMD Wave64", true, true, false, false, 32, false),
+            ("Wine", false, false, false, false, 16, true),
+            ("Unknown min_wave=0", false, false, true, false, 0, true),
+        ];
+        for &(label, amd, amd_w, intel_w, xe_hpg, min_w, w32) in excluded {
+            let got = {
+                let _g = HostGuard::set(amd, amd_w, intel_w, xe_hpg, min_w, w32, 0, Some(opt::ALL));
+                lower_heap_case(4, &[0, 1, 2, 3], false, HwStage::Cs, false)
+            };
+            assert_eq!(got, nv_base, "stride_choice_one_join 0-byte identity failed for {label}");
+        }
+        let xe2_no_fold = {
+            let _g = HostGuard::set(
+                false, false, true, false, 16, true, INTEL_WAVE16_AGNOSTIC, Some(0),
+            );
+            lower_heap_case(4, &[0, 1, 2, 3], false, HwStage::Cs, false)
+        };
+        let veto_no_fold = {
+            let _g = HostGuard::set(
+                true, true, true, false, 16, true, INTEL_WAVE16_AGNOSTIC, Some(0),
+            );
+            lower_heap_case(4, &[0, 1, 2, 3], false, HwStage::Cs, false)
+        };
+        assert_eq!(xe2_no_fold, veto_no_fold, "stride_choice_one_join FOLD=0 0-byte identity");
     }
 }
