@@ -793,6 +793,9 @@ struct Lower<'a> {
     /// of two exchange dwords, whether the group has no upper half (32 threads or fewer), and per
     /// IR block whether every lane runs it (exchanges need both halves there).
     exchange: Option<(u32, bool, Vec<bool>)>,
+    /// Per IR block: whether `b` can reach itself along a non-empty CFG path
+    /// (`cyclic_blocks`), computed once per lowering attempt for cross-half exchange.
+    cyclic_blocks: Vec<bool>,
     /// With `exchange`: nothing is exchanged, each host wave acts as a wave
     /// of its own ([`with_local_waves`]).
     local: bool,
@@ -1267,6 +1270,93 @@ pub(super) fn own_loop_tests(st: &Structured) -> Option<Vec<bool>> {
         tests[d] = again && rejoin;
     }
     Some(tests)
+}
+
+/// Per IR block: whether `b` can reach itself along a non-empty path in `st.exits`
+/// (including self-loops and non-rejoining loops). Returns all `true` (fail closed)
+/// if any block has an indirect exit.
+fn cyclic_blocks(st: &Structured) -> Vec<bool> {
+    let n = st.exits.len();
+    let mut succ: Vec<([usize; 2], u8)> = vec![([0, 0], 0); n];
+    let mut pred: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (b, e) in st.exits.iter().enumerate() {
+        match *e {
+            LaneExit::Jump(t) => {
+                succ[b] = ([t, 0], 1);
+                pred[t].push(b);
+            }
+            LaneExit::Branch { taken, not_taken, .. } => {
+                succ[b] = ([taken, not_taken], 2);
+                pred[taken].push(b);
+                if not_taken != taken {
+                    pred[not_taken].push(b);
+                }
+            }
+            LaneExit::End => {}
+            LaneExit::Indirect => return vec![true; n],
+        }
+    }
+    // Iterative Kosaraju SCC (O(V + E)): `b` is cyclic iff it is in an SCC of
+    // size >= 2 or has a self-edge `b -> b`.
+    let mut visited = vec![false; n];
+    let mut order = Vec::with_capacity(n);
+    let mut stack: Vec<(usize, bool)> = Vec::with_capacity(n);
+    for start in 0..n {
+        if visited[start] {
+            continue;
+        }
+        stack.push((start, false));
+        while let Some((u, expanded)) = stack.pop() {
+            if expanded {
+                order.push(u);
+                continue;
+            }
+            if visited[u] {
+                continue;
+            }
+            visited[u] = true;
+            stack.push((u, true));
+            let (us, ucnt) = succ[u];
+            for &v in &us[..ucnt as usize] {
+                if !visited[v] {
+                    stack.push((v, false));
+                }
+            }
+        }
+    }
+    let mut comp_seen = vec![false; n];
+    let mut cyclic = vec![false; n];
+    let mut comp = Vec::new();
+    let mut rstack = Vec::new();
+    for &start in order.iter().rev() {
+        if comp_seen[start] {
+            continue;
+        }
+        comp.clear();
+        comp_seen[start] = true;
+        rstack.push(start);
+        while let Some(u) = rstack.pop() {
+            comp.push(u);
+            for &p in &pred[u] {
+                if !comp_seen[p] {
+                    comp_seen[p] = true;
+                    rstack.push(p);
+                }
+            }
+        }
+        if comp.len() > 1 {
+            for &u in &comp {
+                cyclic[u] = true;
+            }
+        } else {
+            let u = comp[0];
+            let (us, ucnt) = succ[u];
+            if us[..ucnt as usize].contains(&u) {
+                cyclic[u] = true;
+            }
+        }
+    }
+    cyclic
 }
 
 /// Per IR block: the lanes of a quad are in it together, all of them or none, so quad reads
@@ -4587,6 +4677,11 @@ impl<'a> Lower<'a> {
                     .saturating_mul(cs.threads[1])
                     .saturating_mul(cs.threads[2]),
                 _ => 0,
+            },
+            cyclic_blocks: if exchange.as_ref().is_some_and(|e| !e.1) && !LOCAL_WAVES.get() {
+                cyclic_blocks(x.st)
+            } else {
+                Vec::new()
             },
             local: exchange.is_some() && LOCAL_WAVES.get(),
             local_ok: false,
@@ -9157,6 +9252,30 @@ impl<'a> Lower<'a> {
         }
         let li = &self.x.p.blocks[load.0].insts[load.1];
         let mut stack: Vec<(Value, u8)> = li.reads.iter().map(|&(_, v)| (v, 0)).collect();
+        // Also seed provenance from the consuming SMEM instruction's actual non-null `soffset`
+        // read (excluding its descriptor registers) so data-offset `v_readfirstlane_b32`, PHIs,
+        // waterfall reads, or unclassified leaves fail closed while user-data offsets stay valid.
+        let ci = &self.x.p.blocks[site.0].insts[site.1];
+        let Fields::Smem { base, soffset, .. } = &ci.fields else {
+            return false;
+        };
+        let desc_base = match *base {
+            Operand::Scalar { code, .. } if code != NULL => Some(code),
+            _ => None,
+        };
+        match *soffset {
+            Operand::Scalar { code: NULL, .. } | Operand::Const(_) | Operand::Literal(_) => {}
+            Operand::Scalar { code, .. } => {
+                let is_desc_reg = desc_base.is_some_and(|b| code >= b && code < b.saturating_add(4));
+                if !is_desc_reg {
+                    let Some(sv) = ci.read(Reg::S(code)) else {
+                        return false;
+                    };
+                    stack.push((sv, 0));
+                }
+            }
+            _ => return false,
+        }
         while let Some((v, depth)) = stack.pop() {
             if self.x.res.waterfall.reads.contains(&v) || self.phi_at.contains_key(&v) || depth >= 8
             {
@@ -9179,6 +9298,18 @@ impl<'a> Lower<'a> {
                 }
                 for &(_, rv) in &di.reads {
                     stack.push((rv, depth + 1));
+                }
+            } else {
+                // Reject unclassified non-input leaves; only program scalar inputs (including
+                // ordinary user-data offsets) are permitted as provenance roots.
+                let is_scalar_input = self
+                    .x
+                    .p
+                    .inputs
+                    .iter()
+                    .any(|&(reg, iv)| iv == v && matches!(reg, Reg::S(_)));
+                if !is_scalar_input {
+                    return false;
                 }
             }
         }
@@ -14997,8 +15128,7 @@ impl<'a> Lower<'a> {
                         && self.all_lanes(self.cur_ir);
                     let full_physical_wave = pinned_half_local
                         && self.gone_slot.is_none()
-                        && own_loop_tests(self.x.st)
-                            .is_some_and(|t| !t.get(self.cur_ir).copied().unwrap_or(true));
+                        && !self.cyclic_blocks.get(self.cur_ir).copied().unwrap_or(true);
                     if guard.is_none() && super::shader_opt() & super::bitcode::opt::FIRST != 0 {
                         // Every lane is in EXEC: the console's first lane is
                         // lane 0, which the lower half of every console wave
@@ -26697,12 +26827,20 @@ mod gate6_xe2_idiom_tests {
 
         // Build a CS (or PS for rejection) that loads a ResourceHeap descriptor at slot `s0`
         // (or `v_readfirstlane_b32(v0)` when `first_lane_reject` is true), runs
+        #[derive(Clone, Copy)]
+        enum FirstLaneMode {
+            None,
+            DescriptorSlot,
+            DataOffset,
+        }
+
         // `s_buffer_load_dword{,x2,x4,x8,x16}` at offset `s1` (or immediate `0` when
-        // `const_zero_off` is true), and stores the words in `live`.
+        // `const_zero_off` is true, or `s13 = v_readfirstlane_b32(v0)` for `DataOffset`),
+        // and stores the words in `live`.
         fn lower_heap_case(
             width: u32,
             live: &[u32],
-            first_lane_reject: bool,
+            first_lane_reject: FirstLaneMode,
             stage: HwStage,
             const_zero_off: bool,
         ) -> Vec<u8> {
@@ -26721,22 +26859,35 @@ mod gate6_xe2_idiom_tests {
                 (0x3Du32 << 26) | (0x02 << 18) | (8 << 6) | (4 >> 1),
                 125u32 << 25,
             ];
-            if first_lane_reject {
-                // v_readfirstlane_b32 s12, v0 (VOP1 op 0x02: dst=s12, src0=v0(256))
-                words.push(0x7E00_0000u32 | (12 << 17) | (0x02 << 9) | 256);
-                // s_lshl_b32 s12, s12, 5
-                words.push(0x8000_0000u32 | (0x1E << 23) | (12 << 16) | ((128 + 5) << 8) | 12);
-            } else {
-                // s_lshl_b32 s12, s0, 5 (slot * 32 bytes in ResourceHeap)
-                words.push(0x8000_0000u32 | (0x1E << 23) | (12 << 16) | ((128 + 5) << 8) | 0);
+            match first_lane_reject {
+                FirstLaneMode::DescriptorSlot => {
+                    // v_readfirstlane_b32 s12, v0 (VOP1 op 0x02: dst=s12, src0=v0(256))
+                    words.push(0x7E00_0000u32 | (12 << 17) | (0x02 << 9) | 256);
+                    // s_lshl_b32 s12, s12, 5
+                    words.push(0x8000_0000u32 | (0x1E << 23) | (12 << 16) | ((128 + 5) << 8) | 12);
+                }
+                FirstLaneMode::None | FirstLaneMode::DataOffset => {
+                    // s_lshl_b32 s12, s0, 5 (slot * 32 bytes in ResourceHeap)
+                    words.push(0x8000_0000u32 | (0x1E << 23) | (12 << 16) | ((128 + 5) << 8) | 0);
+                }
+            }
+            if matches!(first_lane_reject, FirstLaneMode::DataOffset) {
+                // v_readfirstlane_b32 s13, v0 (data offset provenance only; descriptor stays simple)
+                words.push(0x7E00_0000u32 | (13 << 17) | (0x02 << 9) | 256);
             }
             // s_load_dwordx4 s[16:19], s[6:7], s12 (unknown descriptor from ResourceHeap)
             words.extend_from_slice(&[
                 (0x3Du32 << 26) | (0x02 << 18) | (16 << 6) | (6 >> 1),
                 12u32 << 25,
             ]);
-            // s_buffer_load_dword{,x2,x4,x8,x16} s[20..], s[16:19], s1 (or NULL=125 for imm 0)
-            let soff_field: u32 = if const_zero_off { 125 } else { 1 };
+            // s_buffer_load_dword{,x2,x4,x8,x16} s[20..], s[16:19], s1 (or NULL=125 or s13)
+            let soff_field: u32 = if matches!(first_lane_reject, FirstLaneMode::DataOffset) {
+                13
+            } else if const_zero_off {
+                125
+            } else {
+                1
+            };
             words.extend_from_slice(&[
                 (0x3Du32 << 26) | (smem_op << 18) | (20 << 6) | (16 >> 1),
                 soff_field << 25,
@@ -26883,13 +27034,13 @@ mod gate6_xe2_idiom_tests {
                 let _g = HostGuard::set(
                     false, false, true, false, 16, true, INTEL_WAVE16_AGNOSTIC, Some(opt::ALL),
                 );
-                lower_heap_case(width, live, false, HwStage::Cs, false)
+                lower_heap_case(width, live, FirstLaneMode::None, HwStage::Cs, false)
             };
             let veto = {
                 let _g = HostGuard::set(
                     true, true, true, false, 16, true, INTEL_WAVE16_AGNOSTIC, Some(opt::ALL),
                 );
-                lower_heap_case(width, live, false, HwStage::Cs, false)
+                lower_heap_case(width, live, FirstLaneMode::None, HwStage::Cs, false)
             };
             // Verify single PHI per live word and single stride CondBr vs baseline's 2x.
             let (xe2_phis, xe2_brs, xe2_ann) = count_cfg_metrics(&xe2);
@@ -26925,13 +27076,13 @@ mod gate6_xe2_idiom_tests {
             }
         }
 
-        // 2. Rejection cases: first-lane scalarization (`v_readfirstlane_b32`) and non-compute
-        // stage (`HwStage::Ps`) must fail closed to the original two-diamond path (2 CondBrs,
-        // 8 PHIs for 4 live words) and match gated-off Intel host (`min_wave=0`) byte-for-byte
-        // (using `const_zero_off` on single-word so S1.2 residual UMax is orthogonal).
-        for (label, first_lane, stage) in [
-            ("v_readfirstlane_b32", true, HwStage::Cs),
-            ("pixel stage", false, HwStage::Ps),
+        // 2. Rejection cases: descriptor-slot `v_readfirstlane_b32`, data-only `soffset`
+        // `s13 = v_readfirstlane_b32(v0)`, and non-compute stage (`HwStage::Ps`) must fail
+        // closed to the original two-diamond path (2 CondBrs, 8 PHIs for 4 live words).
+        for (label, first_lane, stage, check_const_zero) in [
+            ("v_readfirstlane_b32 descriptor", FirstLaneMode::DescriptorSlot, HwStage::Cs, true),
+            ("v_readfirstlane_b32 data soffset", FirstLaneMode::DataOffset, HwStage::Cs, false),
+            ("pixel stage", FirstLaneMode::None, HwStage::Ps, true),
         ] {
             let xe2 = {
                 let _g = HostGuard::set(
@@ -26942,27 +27093,62 @@ mod gate6_xe2_idiom_tests {
             let (phis, brs, _) = count_cfg_metrics(&xe2);
             assert_eq!(brs, 2, "{label}: rejected case must retain 2 CondBrs");
             assert_eq!(phis, 8, "{label}: rejected case must retain 2 PHIs per live word");
-            // Also verify 0-byte identity on immediate-offset 0 single-word load (orthogonal to S1.2).
-            let xe2_z = {
-                let _g = HostGuard::set(
-                    false, false, true, false, 16, true, INTEL_WAVE16_AGNOSTIC, Some(opt::ALL),
+            if check_const_zero {
+                // Also verify 0-byte identity on immediate-offset 0 single-word load (orthogonal to S1.2).
+                let xe2_z = {
+                    let _g = HostGuard::set(
+                        false, false, true, false, 16, true, INTEL_WAVE16_AGNOSTIC, Some(opt::ALL),
+                    );
+                    lower_heap_case(1, &[0], first_lane, stage, true)
+                };
+                let off_z = {
+                    let _g = HostGuard::set(
+                        false, false, true, false, 0, true, INTEL_WAVE16_AGNOSTIC, Some(opt::ALL),
+                    );
+                    lower_heap_case(1, &[0], first_lane, stage, true)
+                };
+                assert_eq!(xe2_z, off_z, "stride_choice_one_join must reject {label} with 0-byte delta");
+            } else {
+                // Data-offset case keeps dynamic `s13` soffset; verify 0-byte identity with `RAW_FUSE` off
+                // (so S1.2 residual UMax is orthogonal) and confirm both diamonds survive identically.
+                let xe2_d = {
+                    let _g = HostGuard::set(
+                        false,
+                        false,
+                        true,
+                        false,
+                        16,
+                        true,
+                        INTEL_WAVE16_AGNOSTIC,
+                        Some(opt::ALL & !opt::RAW_FUSE),
+                    );
+                    lower_heap_case(4, &[0, 1, 2, 3], first_lane, stage, false)
+                };
+                let off_d = {
+                    let _g = HostGuard::set(
+                        false,
+                        false,
+                        true,
+                        false,
+                        0,
+                        true,
+                        INTEL_WAVE16_AGNOSTIC,
+                        Some(opt::ALL & !opt::RAW_FUSE),
+                    );
+                    lower_heap_case(4, &[0, 1, 2, 3], first_lane, stage, false)
+                };
+                assert_eq!(
+                    xe2_d, off_d,
+                    "stride_choice_one_join must reject {label} with 0-byte delta"
                 );
-                lower_heap_case(1, &[0], first_lane, stage, true)
-            };
-            let off_z = {
-                let _g = HostGuard::set(
-                    false, false, true, false, 0, true, INTEL_WAVE16_AGNOSTIC, Some(opt::ALL),
-                );
-                lower_heap_case(1, &[0], first_lane, stage, true)
-            };
-            assert_eq!(xe2_z, off_z, "stride_choice_one_join must reject {label} with 0-byte delta");
+            }
         }
 
         // 3. Excluded-host 0-byte DXIL identity across Alchemist, NVIDIA, AMD Wave64, Wine,
         // unknown capabilities, and FOLD=0.
         let nv_base = {
             let _g = HostGuard::set(false, false, false, false, 32, true, 0, Some(opt::ALL));
-            lower_heap_case(4, &[0, 1, 2, 3], false, HwStage::Cs, false)
+            lower_heap_case(4, &[0, 1, 2, 3], FirstLaneMode::None, HwStage::Cs, false)
         };
         let excluded: &[(&str, bool, bool, bool, bool, u32, bool)] = &[
             ("Alchemist xe_hpg", false, false, true, true, 8, true),
@@ -26973,7 +27159,7 @@ mod gate6_xe2_idiom_tests {
         for &(label, amd, amd_w, intel_w, xe_hpg, min_w, w32) in excluded {
             let got = {
                 let _g = HostGuard::set(amd, amd_w, intel_w, xe_hpg, min_w, w32, 0, Some(opt::ALL));
-                lower_heap_case(4, &[0, 1, 2, 3], false, HwStage::Cs, false)
+                lower_heap_case(4, &[0, 1, 2, 3], FirstLaneMode::None, HwStage::Cs, false)
             };
             assert_eq!(got, nv_base, "stride_choice_one_join 0-byte identity failed for {label}");
         }
@@ -26981,13 +27167,13 @@ mod gate6_xe2_idiom_tests {
             let _g = HostGuard::set(
                 false, false, true, false, 16, true, INTEL_WAVE16_AGNOSTIC, Some(0),
             );
-            lower_heap_case(4, &[0, 1, 2, 3], false, HwStage::Cs, false)
+            lower_heap_case(4, &[0, 1, 2, 3], FirstLaneMode::None, HwStage::Cs, false)
         };
         let veto_no_fold = {
             let _g = HostGuard::set(
                 true, true, true, false, 16, true, INTEL_WAVE16_AGNOSTIC, Some(0),
             );
-            lower_heap_case(4, &[0, 1, 2, 3], false, HwStage::Cs, false)
+            lower_heap_case(4, &[0, 1, 2, 3], FirstLaneMode::None, HwStage::Cs, false)
         };
         assert_eq!(xe2_no_fold, veto_no_fold, "stride_choice_one_join FOLD=0 0-byte identity");
     }
@@ -27110,13 +27296,22 @@ mod gate6_xe2_idiom_tests {
             }
         }
 
+        #[derive(Clone, Copy)]
+        enum GuardReadsMode {
+            PrologueOnly,
+            TwoSameGuard,
+            TwoDifferentGuards,
+        }
+
         // 2. Real Wave64-on-Wave32 compute shader lowering with TWO guarded `v_readfirstlane_b32`
-        // reads under the same EXEC guard (exercising BOTH fresh ballot miss AND cached ballot hit!).
-        fn lower_wavewide_first(
+        // reads under the same EXEC guard (exercising BOTH fresh ballot miss AND cached ballot hit!),
+        // plus prologue-only baseline and different-guard miss control.
+        fn lower_wavewide_first_mode(
             wave64: bool,
             threads: [u32; 3],
             nested_branch: bool,
             own_loop_test: bool,
+            mode: GuardReadsMode,
         ) -> super::Lowered {
             // s0 = mask_lo, s1 = mask_hi (from constants); s4 = output UAV table.
             // v0 = tid_x.
@@ -27148,25 +27343,46 @@ mod gate6_xe2_idiom_tests {
                 words.extend_from_slice(&vop3(0x0C1, 106, 256 + 0, 2, 0));
                 words.push(0xBE80_0000u32 | (18 << 16) | (0x24 << 8) | 106);
             }
-            // Guard: v_cmp_ge_u32 vcc, v0, s0 (selects lanes tid >= s0)
-            words.extend_from_slice(&vop3(0x0C6, 106, 256 + 0, 0, 0));
-            if wave64 {
-                // s_and_saveexec_b64 s[12:13], vcc
-                words.push(0xBE80_0000u32 | (12 << 16) | (0x24 << 8) | 106);
-            } else {
-                // s_and_saveexec_b32 s12, vcc_lo
-                words.push(0xBE80_0000u32 | (12 << 16) | (0x3C << 8) | 106);
-            }
-            // First guarded v_readfirstlane_b32 s14, v1 (CACHE MISS -> fresh ballot)
-            words.push(0x7E00_0000u32 | (14 << 17) | (0x02 << 9) | (256 + 1));
-            // Second guarded v_readfirstlane_b32 s15, v2 (CACHE HIT -> cached half ballot!)
-            words.push(0x7E00_0000u32 | (15 << 17) | (0x02 << 9) | (256 + 2));
-            if wave64 {
-                // s_mov_b64 exec, s[12:13]
-                words.push(0xBE80_0400u32 | (126 << 16) | 12);
-            } else {
-                // s_mov_b32 exec_lo, s12
-                words.push(0xBE80_0300u32 | (126 << 16) | 12);
+            match mode {
+                GuardReadsMode::PrologueOnly => {
+                    // Store s20 so the prologue exchange stays live without any guarded reads.
+                    words.push(vop1(0x01, 3, 20));
+                    words.push(vop1(0x01, 4, 20));
+                }
+                GuardReadsMode::TwoSameGuard => {
+                    // Guard: v_cmp_ge_u32 vcc, v0, s0 (selects lanes tid >= s0)
+                    words.extend_from_slice(&vop3(0x0C6, 106, 256 + 0, 0, 0));
+                    if wave64 {
+                        // s_and_saveexec_b64 s[12:13], vcc
+                        words.push(0xBE80_0000u32 | (12 << 16) | (0x24 << 8) | 106);
+                    } else {
+                        // s_and_saveexec_b32 s12, vcc_lo
+                        words.push(0xBE80_0000u32 | (12 << 16) | (0x3C << 8) | 106);
+                    }
+                    // First guarded v_readfirstlane_b32 s14, v1 (CACHE MISS -> fresh ballot)
+                    words.push(0x7E00_0000u32 | (14 << 17) | (0x02 << 9) | (256 + 1));
+                    // Second guarded v_readfirstlane_b32 s15, v2 (CACHE HIT -> cached half ballot!)
+                    words.push(0x7E00_0000u32 | (15 << 17) | (0x02 << 9) | (256 + 2));
+                    if wave64 {
+                        // s_mov_b64 exec, s[12:13]
+                        words.push(0xBE80_0400u32 | (126 << 16) | 12);
+                    } else {
+                        // s_mov_b32 exec_lo, s12
+                        words.push(0xBE80_0300u32 | (126 << 16) | 12);
+                    }
+                }
+                GuardReadsMode::TwoDifferentGuards => {
+                    // Guard 1: v_cmp_ge_u32 vcc, v0, s0 -> s_and_saveexec_b64 -> read v1 -> restore
+                    words.extend_from_slice(&vop3(0x0C6, 106, 256 + 0, 0, 0));
+                    words.push(0xBE80_0000u32 | (12 << 16) | (0x24 << 8) | 106);
+                    words.push(0x7E00_0000u32 | (14 << 17) | (0x02 << 9) | (256 + 1));
+                    words.push(0xBE80_0400u32 | (126 << 16) | 12);
+                    // Guard 2 (distinct guard -> CACHE MISS): v_cmp_ge_u32 vcc, v0, s1
+                    words.extend_from_slice(&vop3(0x0C6, 106, 256 + 0, 1, 0));
+                    words.push(0xBE80_0000u32 | (12 << 16) | (0x24 << 8) | 106);
+                    words.push(0x7E00_0000u32 | (15 << 17) | (0x02 << 9) | (256 + 2));
+                    words.push(0xBE80_0400u32 | (126 << 16) | 12);
+                }
             }
             if own_loop_test {
                 // s_cbranch_execnz back to loop_hdr_words (per-lane exit loop!)
@@ -27179,9 +27395,11 @@ mod gate6_xe2_idiom_tests {
                 // restore exec from s[16:17]
                 words.push(0xBE80_0400u32 | (126 << 16) | 16);
             }
-            // Store s14 to UAV[0] and s15 to UAV[4]
-            words.push(vop1(0x01, 3, 14));
-            words.push(vop1(0x01, 4, 15));
+            if !matches!(mode, GuardReadsMode::PrologueOnly) {
+                // Store s14 to UAV[0] and s15 to UAV[4]
+                words.push(vop1(0x01, 3, 14));
+                words.push(vop1(0x01, 4, 15));
+            }
             words.extend_from_slice(&[
                 (0x38u32 << 26) | (0x1Cu32 << 18),
                 (128u32 << 24) | ((8u32 >> 2) << 16) | (3u32 << 8),
@@ -27246,7 +27464,11 @@ mod gate6_xe2_idiom_tests {
             .expect("lower")
         }
 
-        // Hit + Miss on pinned Wave32 64-thread WaveWide compute shader:
+        let lower_wavewide_first = |wave64, threads, nested, own_loop| {
+            lower_wavewide_first_mode(wave64, threads, nested, own_loop, GuardReadsMode::TwoSameGuard)
+        };
+
+        // 2a. Cache-OFF control (`INTEL_WAVE16_AGNOSTIC` only):
         let xe2 = {
             let _g = HostGuard::set(
                 false, false, true, false, 16, true, INTEL_WAVE16_AGNOSTIC, Some(opt::ALL),
@@ -27264,9 +27486,9 @@ mod gate6_xe2_idiom_tests {
         assert_eq!(veto.wave_size, Some(32));
         let (x_bal, x_fbl, x_rlf, x_rla, x_bar) = count_wave_ops(&xe2.dxil);
         let (v_bal, v_fbl, v_rlf, v_rla, v_bar) = count_wave_ops(&veto.dxil);
-        assert_eq!(x_bal, v_bal, "ballot count (cache hit/miss) must stay unchanged");
-        assert_eq!(x_bar, v_bar, "exchange barrier count must stay unchanged");
-        assert_eq!(x_rla, v_rla, "WaveReadLaneAt count must stay unchanged");
+        assert_eq!(x_bal, v_bal, "ballot count (cache-off) must stay unchanged");
+        assert_eq!(x_bar, v_bar, "exchange barrier count (cache-off) must stay unchanged");
+        assert_eq!(x_rla, v_rla, "WaveReadLaneAt count (cache-off) must stay unchanged");
         assert!(
             x_fbl < v_fbl,
             "S1.3 must drop impossible high-word FirstbitLo: xe2={x_fbl} vs veto={v_fbl}"
@@ -27276,7 +27498,126 @@ mod gate6_xe2_idiom_tests {
             "S1.3 full-wave path must drop WaveReadLaneFirst broadcasts: xe2={x_rlf} vs veto={v_rlf}"
         );
 
-        // Per-lane loop test (`own_loop_tests == true`): `full_physical_wave` is FALSE, so
+        // 2b. Cache-ON (`INTEL_WAVE16_AGNOSTIC | INTEL_WAVE64_BALLOT_CACHE`):
+        // Measure prologue separately, then verify 1 guard ballot + 1 presence exchange + 2 value
+        // exchanges (3 exchanges = 6 barriers above prologue) for 2 same-guard reads on BOTH
+        // admitted and veto hosts, plus a guard-miss case (2 guard ballots, 4 exchanges = 8 barriers).
+        let forms_cached = INTEL_WAVE16_AGNOSTIC | super::INTEL_WAVE64_BALLOT_CACHE;
+        let pro = {
+            let _g = HostGuard::set(
+                false, false, true, false, 16, true, forms_cached, Some(opt::ALL),
+            );
+            lower_wavewide_first_mode(
+                true,
+                [64, 1, 1],
+                false,
+                false,
+                GuardReadsMode::PrologueOnly,
+            )
+        };
+        let (p_bal, _, _, p_rla, p_bar) = count_wave_ops(&pro.dxil);
+
+        let xe2_cached = {
+            let _g = HostGuard::set(
+                false, false, true, false, 16, true, forms_cached, Some(opt::ALL),
+            );
+            lower_wavewide_first_mode(
+                true,
+                [64, 1, 1],
+                false,
+                false,
+                GuardReadsMode::TwoSameGuard,
+            )
+        };
+        let veto_cached = {
+            let _g = HostGuard::set(
+                true, true, true, false, 16, true, forms_cached, Some(opt::ALL),
+            );
+            lower_wavewide_first_mode(
+                true,
+                [64, 1, 1],
+                false,
+                false,
+                GuardReadsMode::TwoSameGuard,
+            )
+        };
+        assert_eq!(xe2_cached.wave_size, Some(32), "cached S1.3 must preserve WaveSize(32)");
+        assert_eq!(veto_cached.wave_size, Some(32), "cached veto must preserve WaveSize(32)");
+        let (xc_bal, xc_fbl, xc_rlf, xc_rla, xc_bar) = count_wave_ops(&xe2_cached.dxil);
+        let (vc_bal, vc_fbl, vc_rlf, vc_rla, vc_bar) = count_wave_ops(&veto_cached.dxil);
+        assert_eq!(
+            xc_bal - p_bal,
+            1,
+            "cached 2 same-guard reads must emit exactly 1 guard ballot above prologue"
+        );
+        assert_eq!(xc_bal, vc_bal, "cached ballot count must match veto");
+        assert_eq!(
+            xc_bar - p_bar,
+            6,
+            "cached 2 same-guard reads must emit 1 presence + 2 value exchanges (6 barriers above prologue)"
+        );
+        assert_eq!(xc_bar, vc_bar, "cached exchange barrier count must match veto");
+        assert_eq!(xc_rla - p_rla, 2, "2 guarded reads must emit 2 WaveReadLaneAt ops");
+        assert_eq!(xc_rla, vc_rla);
+        assert!(
+            xc_fbl < vc_fbl,
+            "cached S1.3 must drop impossible high FirstbitLo: xe2={xc_fbl} vs veto={vc_fbl}"
+        );
+        assert!(
+            xc_rlf < vc_rlf,
+            "cached S1.3 full-wave path must drop WaveReadLaneFirst: xe2={xc_rlf} vs veto={vc_rlf}"
+        );
+        assert!(
+            xc_bar < x_bar,
+            "cache-ON must use fewer exchange barriers than cache-OFF: {xc_bar} vs {x_bar}"
+        );
+
+        // Guard-miss case under cache-ON (two distinct guards -> 2 guard ballots, 4 exchanges = 8 barriers):
+        let xe2_miss = {
+            let _g = HostGuard::set(
+                false, false, true, false, 16, true, forms_cached, Some(opt::ALL),
+            );
+            lower_wavewide_first_mode(
+                true,
+                [64, 1, 1],
+                false,
+                false,
+                GuardReadsMode::TwoDifferentGuards,
+            )
+        };
+        let veto_miss = {
+            let _g = HostGuard::set(
+                true, true, true, false, 16, true, forms_cached, Some(opt::ALL),
+            );
+            lower_wavewide_first_mode(
+                true,
+                [64, 1, 1],
+                false,
+                false,
+                GuardReadsMode::TwoDifferentGuards,
+            )
+        };
+        assert_eq!(xe2_miss.wave_size, Some(32));
+        let (xm_bal, xm_fbl, xm_rlf, xm_rla, xm_bar) = count_wave_ops(&xe2_miss.dxil);
+        let (vm_bal, vm_fbl, vm_rlf, vm_rla, vm_bar) = count_wave_ops(&veto_miss.dxil);
+        assert_eq!(
+            xm_bal - p_bal,
+            2,
+            "cache-miss (2 distinct guards) must emit 2 guard ballots above prologue"
+        );
+        assert_eq!(xm_bal, vm_bal);
+        assert_eq!(
+            xm_bar - p_bar,
+            8,
+            "cache-miss (2 distinct guards) must emit 2 presence + 2 value exchanges (8 barriers)"
+        );
+        assert_eq!(xm_bar, vm_bar);
+        assert_eq!(xm_rla - p_rla, 2);
+        assert_eq!(xm_rla, vm_rla);
+        assert!(xm_fbl < vm_fbl);
+        assert!(xm_rlf < vm_rlf);
+
+        // 2c. Per-lane loop test (`own_loop_tests == true`): `full_physical_wave` is FALSE, so
         // `waveReadLaneFirst` fallback MUST be retained (only impossible high FirstbitLo dropped).
         let xe2_loop = {
             let _g = HostGuard::set(
@@ -27302,6 +27643,149 @@ mod gate6_xe2_idiom_tests {
             xl_fbl <= vl_fbl,
             "fresh path in unproven loop should drop or keep FirstbitLo: xe2={xl_fbl} vs veto={vl_fbl}"
         );
+
+        // 2d. P1-B two-exit cyclic CFG counterexample (`D -> {E1, U}`, `U -> {D, E2}`):
+        // `D` has `all_lanes == true` and `own_loop_tests == false` (no common rejoin exit),
+        // yet `D` is cyclic (`cyclic_blocks[D] == true`), so `full_physical_wave` MUST be FALSE
+        // and the `WaveReadLaneFirst` fallback broadcast MUST be retained (while word-0
+        // FirstbitLo simplification stays intact).
+        {
+            let mut words = vec![
+                // Entry (prologue):
+                0xBE80_0380u32 | (5 << 16),
+                (0x3Du32 << 26) | (0x02 << 18) | (8 << 6) | (4 >> 1),
+                125u32 << 25,
+                (0x25u32 << 25) | (1 << 17) | (0 << 9) | (128 + 10),
+                (0x25u32 << 25) | (2 << 17) | (0 << 9) | (128 + 20),
+                // Trigger WaveWide cross-half exchange:
+            ];
+            words.extend_from_slice(&vop3(0x360, 20, 256 + 0, 128, 0));
+            // Block D (cyclic loop header with per-lane branch to E1 or U):
+            let d_words = words.len();
+            words.extend_from_slice(&vop3(0x0C6, 106, 256 + 0, 0, 0)); // v_cmp_ge_u32 vcc, v0, s0
+            words.push(0xBE80_0000u32 | (12 << 16) | (0x24 << 8) | 106); // s_and_saveexec_b64 s[12:13], vcc
+            words.push(0x7E00_0000u32 | (14 << 17) | (0x02 << 9) | (256 + 1)); // v_readfirstlane_b32 s14, v1
+            words.push(0x7E00_0000u32 | (15 << 17) | (0x02 << 9) | (256 + 2)); // v_readfirstlane_b32 s15, v2
+            words.push(0xBE80_0400u32 | (126 << 16) | 12); // s_mov_b64 exec, s[12:13]
+            words.push(vop1(0x01, 3, 14));
+            words.push(vop1(0x01, 4, 15));
+            words.extend_from_slice(&[
+                (0x38u32 << 26) | (0x1Cu32 << 18),
+                (128u32 << 24) | ((8u32 >> 2) << 16) | (3u32 << 8),
+                (0x38u32 << 26) | (0x1Cu32 << 18) | 4,
+                (128u32 << 24) | ((8u32 >> 2) << 16) | (4u32 << 8),
+            ]);
+            // Per-lane exit branch `D -> {E1, U}`:
+            words.extend_from_slice(&vop3(0x0C1, 106, 256 + 0, 1, 0)); // v_cmp_lt_u32 vcc, v0, s1
+            words.push(0xBE80_0000u32 | (16 << 16) | (0x24 << 8) | 106); // s_and_saveexec_b64 s[16:17], vcc
+            let br_e1_idx = words.len();
+            words.push(0); // patched: s_cbranch_execz -> E1
+            // Block U (uniform branch `U -> {D, E2}`):
+            words.push(0xBF07_8002); // s_cmp_lg_u32 s2, 0
+            let rel_d = (d_words as i32 - words.len() as i32 - 1) as u16;
+            words.push(0xBF85_0000u32 | u32::from(rel_d)); // s_cbranch_scc1 -> D
+            // Block E2 (distinct exit 2):
+            words.push(S_ENDPGM);
+            // Block E1 (distinct exit 1):
+            let e1_words = words.len();
+            words[br_e1_idx] = 0xBF88_0000u32 | u32::from((e1_words as i32 - br_e1_idx as i32 - 1) as u16);
+            words.push(S_ENDPGM);
+
+            let native = NativeProgram {
+                stage: HwStage::Cs,
+                wave64: true,
+                vgprs: 8,
+                layout: vec![
+                    RootParam {
+                        root: RootType::Constants,
+                        table_offset_dwords: 0,
+                        sgprs: 4,
+                        base_register: 0,
+                        user_data: 0,
+                        slot: 0,
+                    },
+                    RootParam {
+                        root: RootType::Table,
+                        table_offset_dwords: 0,
+                        sgprs: 1,
+                        base_register: 0,
+                        user_data: 4,
+                        slot: 1,
+                    },
+                ],
+                used: vec![UsedResource {
+                    kind: ResourceType::Uav,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 4,
+                    slot: 1,
+                }],
+                io: StageIo::Cs(ComputeIo {
+                    rsrc2: 5 << 1,
+                    threads: [64, 1, 1],
+                }),
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            let p = ir::build_on(&native.code, native.wave64, native.vgprs, true).expect("ir");
+            let st = structure::structure(&p).expect("st");
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("res");
+            let io = io::raise(&p, &native).expect("io");
+            let d_blk = p
+                .blocks
+                .iter()
+                .position(|blk| blk.insts.iter().any(|i| i.name() == "v_readfirstlane_b32"))
+                .expect("block D with v_readfirstlane_b32");
+            assert!(
+                super::all_lane_blocks(&st).expect("all_lane_blocks")[d_blk],
+                "two-exit cyclic counterexample requires all_lanes[D] == true"
+            );
+            assert!(
+                !super::own_loop_tests(&st).expect("own_loop_tests")[d_blk],
+                "two-exit cyclic counterexample requires own_loop_tests[D] == false (no rejoin)"
+            );
+            assert!(
+                super::cyclic_blocks(&st)[d_blk],
+                "cyclic_blocks[D] must detect the non-rejoining D -> U -> D cycle"
+            );
+            let parts = Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            };
+            let xe2_cyc = {
+                let _g = HostGuard::set(
+                    false, false, true, false, 16, true, forms_cached, Some(opt::ALL),
+                );
+                lower(&parts).expect("lower xe2 two-exit cycle")
+            };
+            let veto_cyc = {
+                let _g = HostGuard::set(
+                    true, true, true, false, 16, true, forms_cached, Some(opt::ALL),
+                );
+                lower(&parts).expect("lower veto two-exit cycle")
+            };
+            assert_eq!(xe2_cyc.wave_size, Some(32));
+            let (_, xk_fbl, xk_rlf, _, xk_bar) = count_wave_ops(&xe2_cyc.dxil);
+            let (_, vk_fbl, vk_rlf, _, vk_bar) = count_wave_ops(&veto_cyc.dxil);
+            assert_eq!(xk_bar, vk_bar);
+            assert_eq!(
+                xk_rlf, vk_rlf,
+                "two-exit cyclic CFG must retain WaveReadLaneFirst fallback broadcast"
+            );
+            assert!(
+                xk_fbl < vk_fbl,
+                "two-exit cyclic CFG must keep word-0 FirstbitLo simplification: xe2={xk_fbl} vs veto={vk_fbl}"
+            );
+        }
 
         // 3. Rejection cases: partial group (32 threads -> small, no exchange), non-64 group
         // (128 threads), unpinned/non-Wave64 (32-lane guest), and nested divergent branch

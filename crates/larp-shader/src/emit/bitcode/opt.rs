@@ -589,6 +589,25 @@ impl Module {
     }
 
     fn optimise_with_branches(&mut self, passes: u32, branches: AmdBranches) {
+        self.optimise_inner(passes, branches, None);
+    }
+
+    #[cfg(test)]
+    fn optimise_with_limits(&mut self, passes: u32, limits: HeapLimits) {
+        let branches = AmdBranches::for_shader(
+            crate::emit::host_amd_windows(),
+            crate::emit::lower::host_is_intel(),
+            crate::emit::by_hash::current_hash(),
+        );
+        self.optimise_inner(passes, branches, Some(limits));
+    }
+
+    fn optimise_inner(
+        &mut self,
+        passes: u32,
+        branches: AmdBranches,
+        override_limits: Option<HeapLimits>,
+    ) {
         let effects = (passes & (FOLD | REUSE | FACTS | LOADS | FIXED | DEAD | RAW_FUSE) != 0)
             .then(|| self.effects());
         let mut dead_clean = false;
@@ -600,7 +619,7 @@ impl Module {
             // branch that goes one way leaves blocks with one way in.
             for _ in 0..4 {
                 let mut changed = false;
-                if passes & FOLD != 0 && self.fold_known_zero_xe2() {
+                if passes & FOLD != 0 && self.fold_known_zero_xe2(effects, passes & DEAD != 0) {
                     changed = true;
                     dead_clean = false;
                 }
@@ -658,18 +677,25 @@ impl Module {
                     dead_clean = false;
                 }
             }
-            let limits = (passes & BOUNDED_BIAS != 0).then(|| HeapLimits {
-                title: crate::emit::view_title_limit(),
-                heap: crate::emit::view_heap_limit(),
+            let limits = (passes & BOUNDED_BIAS != 0).then(|| {
+                override_limits.unwrap_or_else(|| HeapLimits {
+                    title: crate::emit::view_title_limit(),
+                    heap: crate::emit::view_heap_limit(),
+                })
             });
-            if self.fuse_raw_loads(effects, limits) {
+            let allow_xe2_dyn_pair = passes & FOLD != 0
+                && passes & DEAD != 0
+                && crate::emit::lower::intel_xe2_idiom_gate();
+            if self.fuse_raw_loads(effects, limits, allow_xe2_dyn_pair) {
                 dead_clean = false;
             }
         }
         if passes & UMIN_FOLD != 0 && self.fold_bounded_umins() {
             dead_clean = false;
         }
-        if passes & (FOLD | RAW_FUSE) == (FOLD | RAW_FUSE) && self.fold_residual_carry_umax() {
+        if passes & (FOLD | RAW_FUSE | DEAD) == (FOLD | RAW_FUSE | DEAD)
+            && self.fold_residual_carry_umax()
+        {
             dead_clean = false;
         }
         if passes & LEGACY_MUL_CLEAN != 0 && self.clean_legacy_mul() {
@@ -2107,10 +2133,10 @@ impl Module {
         }
     }
 
-    /// Keeps the instructions with an effect, the branch conditions, and what
-    /// they read, transitively; empties unreachable blocks and returns
-    /// reachability (leaving function/table cleanup to [`Self::optimise`]).
-    fn drop_dead_insts(&mut self, effects: &[Effect]) -> Vec<bool> {
+    /// Computes `(reached_blocks, live_insts)` by backward marking from side-effecting
+    /// instructions and branch terminators in reachable blocks. Shared by [`Self::drop_dead_insts`]
+    /// and live-only Xe2 planning passes.
+    fn live_insts(&self, effects: &[Effect]) -> (Vec<bool>, Vec<bool>) {
         debug_assert_eq!(effects.len(), self.funcs.len(), "stale effects table");
         let reached = self.reached();
         let mut live = vec![false; self.insts.len()];
@@ -2141,6 +2167,14 @@ impl Module {
                 mark(&mut live, &mut work, v)
             });
         }
+        (reached, live)
+    }
+
+    /// Keeps the instructions with an effect, the branch conditions, and what
+    /// they read, transitively; empties unreachable blocks and returns
+    /// reachability (leaving function/table cleanup to [`Self::optimise`]).
+    fn drop_dead_insts(&mut self, effects: &[Effect]) -> Vec<bool> {
+        let (reached, live) = self.live_insts(effects);
         for (b, blk) in self.blocks.iter_mut().enumerate() {
             if reached[b] {
                 blk.body.retain(|&i| live[i as usize]);
@@ -2528,7 +2562,8 @@ impl Module {
         if n == 0 {
             return false;
         }
-        let reached = self.reached();
+        let effects = self.effects();
+        let (reached, live) = self.live_insts(&effects);
 
         // 1. Collect def blocks, module-wide use counts, and terminator uses across reachable blocks.
         let mut def_block = vec![usize::MAX; n];
@@ -2557,14 +2592,15 @@ impl Module {
             }
         }
 
-        // 2. Mark direct raw-SRV load addresses (and their original `UMin` clamp inputs) for live loads.
+        // 2. Mark direct raw-SRV load addresses (and their original `UMin` clamp inputs) for
+        //    truly live loads (reaching an effect or terminator, not mere syntactic uses).
         let mut raw_addr_target = vec![false; n];
         for (b, blk) in self.blocks.iter().enumerate() {
             if !reached[b] {
                 continue;
             }
             for &id in &blk.body {
-                if use_count[id as usize] == 0 {
+                if !live[id as usize] {
                     continue;
                 }
                 let Op::Call(f, args) = &self.insts[id as usize].op else {
@@ -2599,7 +2635,7 @@ impl Module {
                 continue;
             }
             for &sel_id in &blk.body {
-                if !raw_addr_target[sel_id as usize] {
+                if !raw_addr_target[sel_id as usize] || !live[sel_id as usize] {
                     continue;
                 }
                 if self.int_bits(self.insts[sel_id as usize].ty) != Some(32) {
@@ -2762,170 +2798,407 @@ impl Module {
         }
     }
 
-    /// Strict known-zero-bits proof for defined 32-bit integers (`S1.5`): rejects `undef`,
-    /// non-32-bit values, oversized or unproven dynamic shifts, and div/rem with unproven
-    /// or zero divisors. Returns `Some(zero_mask)` only when the proof cone is defined.
-    fn known_zero_bits_defined(&self, v: V, depth: u32) -> Option<u32> {
+    /// Strict definedness proof (`S1.5`): returns `true` ONLY when `v` is guaranteed free of
+    /// `undef` and `poison` across its entire dependency cone within `depth`. Fails closed
+    /// (`false`) on depth exhaustion, cycles, unknown producers, `undef`, out-of-range/dynamic
+    /// shifts, unproven/zero divisors, `FpToUi`/`FpToSi`, `Op::Load`, and unvetted calls/extracts.
+    /// Traverses narrow casts, `Select` conditions, and PHI operands; allows vetted defined data
+    /// extracts from raw loads without treating the load's required `undef` `elem_off` as poison.
+    fn is_guaranteed_defined(
+        &self,
+        v: V,
+        depth: u32,
+        visiting: &mut Vec<u32>,
+        proven: &mut FxHashMap<u32, ()>,
+    ) -> bool {
         match v {
-            V::Const(c) => match &self.consts.get(c as usize)? {
-                (ty, Const::Int(x)) if self.int_bits(*ty) == Some(32) => Some(!(*x as u32)),
-                _ => None,
+            V::Const(c) => match self.consts.get(c as usize) {
+                Some((_, Const::Int(_) | Const::Float(_))) => true,
+                Some((_, Const::Aggregate(elems))) => {
+                    elems.iter().all(|&ec| self.is_guaranteed_defined(V::Const(ec), depth, visiting, proven))
+                }
+                _ => false,
             },
-            V::Global(_) | V::Func(_) => None,
+            V::Global(_) | V::Func(_) => false,
             V::Inst(id) => {
-                let inst = self.insts.get(id as usize)?;
-                if self.int_bits(inst.ty) != Some(32) {
-                    return None;
+                if proven.contains_key(&id) {
+                    return true;
                 }
-                let is_undef = |x: V| {
-                    matches!(x, V::Const(ci) if matches!(self.consts.get(ci as usize).map(|(_, k)| k), Some(Const::Undef)))
+                if depth == 0 || visiting.contains(&id) {
+                    return false;
+                }
+                let Some(inst) = self.insts.get(id as usize) else {
+                    return false;
                 };
-                if depth == 0 {
-                    return match &inst.op {
-                        Op::Bin(Bin::Shl | Bin::LShr | Bin::AShr | Bin::UDiv | Bin::URem, _, _) => {
-                            None
-                        }
-                        _ => Some(0),
-                    };
-                }
-                match &inst.op {
-                    Op::Bin(Bin::And, a, b) => {
-                        let za = self.known_zero_bits_defined(*a, depth - 1)?;
-                        let zb = self.known_zero_bits_defined(*b, depth - 1)?;
-                        Some(za | zb)
-                    }
-                    Op::Bin(Bin::Or | Bin::Xor, a, b) => {
-                        let za = self.known_zero_bits_defined(*a, depth - 1)?;
-                        let zb = self.known_zero_bits_defined(*b, depth - 1)?;
-                        Some(za & zb)
-                    }
-                    Op::Bin(Bin::Shl, a, b) => {
-                        let (32, k) = self.int_k(*b)? else { return None };
-                        let k = u32::try_from(k).ok().filter(|&k| k < 32)?;
-                        let za = self.known_zero_bits_defined(*a, depth - 1)?;
-                        let low = if k == 0 { 0 } else { u32::MAX >> (32 - k) };
-                        Some((za << k) | low)
-                    }
-                    Op::Bin(Bin::LShr, a, b) => {
-                        let (32, k) = self.int_k(*b)? else { return None };
-                        let k = u32::try_from(k).ok().filter(|&k| k < 32)?;
-                        let za = self.known_zero_bits_defined(*a, depth - 1)?;
-                        let high = if k == 0 { 0 } else { !0u32 << (32 - k) };
-                        Some((za >> k) | high)
-                    }
-                    Op::Bin(Bin::AShr, a, b) => {
-                        let (32, k) = self.int_k(*b)? else { return None };
-                        let _ = u32::try_from(k).ok().filter(|&k| k < 32)?;
-                        let _ = self.known_zero_bits_defined(*a, depth - 1)?;
-                        Some(0)
-                    }
-                    Op::Bin(Bin::Add, a, b) => {
-                        let za = self.known_zero_bits_defined(*a, depth - 1)?;
-                        let zb = self.known_zero_bits_defined(*b, depth - 1)?;
-                        // Exact upper bound on carry-in at every bit `k`: if neither `a[k]` nor
-                        // `b[k]` can be 1 and no carry can enter bit `k`, bit `k` of `a + b` is 0.
-                        let pa = u64::from(!za);
-                        let pb = u64::from(!zb);
-                        let carry_possible = ((pa + pb) ^ pa ^ pb) as u32;
-                        Some(za & zb & !carry_possible)
-                    }
-                    Op::Bin(Bin::Sub, a, b) => {
-                        let za = self.known_zero_bits_defined(*a, depth - 1)?;
-                        let zb = self.known_zero_bits_defined(*b, depth - 1)?;
-                        let tz = za.trailing_ones().min(zb.trailing_ones());
-                        Some(if tz == 0 {
-                            0
-                        } else if tz >= 32 {
-                            !0
+                visiting.push(id);
+                let ok = match &inst.op {
+                    Op::Bin(op, a, b) => {
+                        let ops_ok = self.is_guaranteed_defined(*a, depth - 1, visiting, proven)
+                            && self.is_guaranteed_defined(*b, depth - 1, visiting, proven);
+                        if !ops_ok {
+                            false
+                        } else if let Some(w) = self.int_bits(inst.ty) {
+                            match op {
+                                Bin::Shl | Bin::LShr | Bin::AShr => self
+                                    .int_k(*b)
+                                    .is_some_and(|(bw, k)| bw == w && k < u64::from(w)),
+                                Bin::UDiv | Bin::URem => {
+                                    self.int_k(*b).is_some_and(|(bw, d)| bw == w && d != 0)
+                                }
+                                Bin::SDiv => {
+                                    let neg_one = if w >= 64 { u64::MAX } else { (1u64 << w) - 1 };
+                                    self.int_k(*b)
+                                        .is_some_and(|(bw, d)| bw == w && d != 0 && d != neg_one)
+                                }
+                                Bin::Add | Bin::Sub | Bin::Mul | Bin::And | Bin::Or | Bin::Xor => {
+                                    true
+                                }
+                            }
+                        } else if self.types.get(inst.ty.0 as usize) == Some(&TypeDef::Float) {
+                            matches!(op, Bin::Add | Bin::Sub | Bin::Mul | Bin::SDiv | Bin::URem)
                         } else {
-                            (1u32 << tz) - 1
-                        })
-                    }
-                    Op::Bin(Bin::Mul, a, b) => {
-                        let za = self.known_zero_bits_defined(*a, depth - 1)?;
-                        let zb = self.known_zero_bits_defined(*b, depth - 1)?;
-                        let tz = (za.trailing_ones() + zb.trailing_ones()).min(32);
-                        Some(if tz == 0 {
-                            0
-                        } else if tz >= 32 {
-                            !0
-                        } else {
-                            (1u32 << tz) - 1
-                        })
-                    }
-                    Op::Bin(Bin::UDiv | Bin::URem, a, b) => {
-                        let (32, d) = self.int_k(*b)? else { return None };
-                        if d == 0 {
-                            return None;
+                            false
                         }
-                        let _ = self.known_zero_bits_defined(*a, depth - 1)?;
-                        Some(0)
+                    }
+                    Op::Cmp(_, a, b) => {
+                        self.is_guaranteed_defined(*a, depth - 1, visiting, proven)
+                            && self.is_guaranteed_defined(*b, depth - 1, visiting, proven)
                     }
                     Op::Select(cond, a, b) => {
-                        if is_undef(*cond) {
-                            return None;
-                        }
-                        let za = self.known_zero_bits_defined(*a, depth - 1)?;
-                        let zb = self.known_zero_bits_defined(*b, depth - 1)?;
-                        Some(za & zb)
+                        self.is_guaranteed_defined(*cond, depth - 1, visiting, proven)
+                            && self.is_guaranteed_defined(*a, depth - 1, visiting, proven)
+                            && self.is_guaranteed_defined(*b, depth - 1, visiting, proven)
                     }
-                    Op::Cast(Cast::ZExt, x) => {
-                        if is_undef(*x) {
-                            return None;
+                    Op::Cast(cast, x) => match cast {
+                        Cast::Trunc
+                        | Cast::ZExt
+                        | Cast::SExt
+                        | Cast::Bitcast
+                        | Cast::UiToFp
+                        | Cast::SiToFp
+                        | Cast::FpTrunc => {
+                            self.is_guaranteed_defined(*x, depth - 1, visiting, proven)
                         }
-                        let w = self.int_bits(self.type_of(*x))?;
-                        if w < 32 {
-                            Some(!((1u32 << w) - 1))
+                        Cast::FpToUi | Cast::FpToSi => false,
+                    },
+                    Op::Phi(incoming) => {
+                        !incoming.is_empty()
+                            && incoming.iter().all(|&(iv, _)| {
+                                self.is_guaranteed_defined(iv, depth - 1, visiting, proven)
+                            })
+                    }
+                    Op::Extract(V::Inst(agg_id), comp) => {
+                        if visiting.contains(agg_id) {
+                            false
+                        } else if let Some(agg) = self.insts.get(*agg_id as usize) {
+                            match &agg.op {
+                                Op::Call(f, args) => {
+                                    let fname = self
+                                        .funcs
+                                        .get(*f as usize)
+                                        .map_or("", |fd| fd.name.as_str());
+                                    match fname {
+                                        "dx.op.rawBufferLoad.f32" | "dx.op.rawBufferLoad.i32" => {
+                                            // Required `elem_off` (`args[3]`) is `undef` for raw
+                                            // loads and is NOT data poison; verify handle is
+                                            // non-undef, byte offset `args[2]` is defined, and
+                                            // extracted component `comp` is inside the load mask.
+                                            *comp < 4
+                                                && args.len() == 6
+                                                && self.int_k(args[0]) == Some((32, 139))
+                                                && matches!(args[1], V::Inst(_))
+                                                && self.is_undef(args[3])
+                                                && self.int_k(args[4]).is_some_and(|(bw, m)| {
+                                                    bw == 8 && (m & (1u64 << *comp)) != 0
+                                                })
+                                                && self.int_k(args[5]).is_some()
+                                                && self.is_guaranteed_defined(
+                                                    args[2],
+                                                    depth - 1,
+                                                    visiting,
+                                                    proven,
+                                                )
+                                        }
+                                        "dx.op.cbufferLoadLegacy.i32"
+                                        | "dx.op.cbufferLoadLegacy.f32" => {
+                                            *comp < 4
+                                                && args.len() == 3
+                                                && self.int_k(args[0]) == Some((32, 59))
+                                                && matches!(args[1], V::Inst(_))
+                                                && self.is_guaranteed_defined(
+                                                    args[2],
+                                                    depth - 1,
+                                                    visiting,
+                                                    proven,
+                                                )
+                                        }
+                                        "dx.op.bufferLoad.f32" | "dx.op.bufferLoad.i32" => {
+                                            *comp < 4
+                                                && args.len() == 4
+                                                && self.int_k(args[0]) == Some((32, 68))
+                                                && matches!(args[1], V::Inst(_))
+                                                && self.is_guaranteed_defined(
+                                                    args[2],
+                                                    depth - 1,
+                                                    visiting,
+                                                    proven,
+                                                )
+                                                && (self.is_undef(args[3])
+                                                    || self.is_guaranteed_defined(
+                                                        args[3],
+                                                        depth - 1,
+                                                        visiting,
+                                                        proven,
+                                                    ))
+                                        }
+                                        "dx.op.binaryWithTwoOutputs.i32" => {
+                                            *comp < 2
+                                                && args.len() == 3
+                                                && matches!(
+                                                    self.int_k(args[0]),
+                                                    Some((32, 41 | 42))
+                                                )
+                                                && self.is_guaranteed_defined(
+                                                    args[1],
+                                                    depth - 1,
+                                                    visiting,
+                                                    proven,
+                                                )
+                                                && self.is_guaranteed_defined(
+                                                    args[2],
+                                                    depth - 1,
+                                                    visiting,
+                                                    proven,
+                                                )
+                                        }
+                                        "dx.op.binaryWithCarryOrBorrow.i32" => {
+                                            *comp < 2
+                                                && args.len() == 3
+                                                && matches!(
+                                                    self.int_k(args[0]),
+                                                    Some((32, 44 | 45))
+                                                )
+                                                && self.is_guaranteed_defined(
+                                                    args[1],
+                                                    depth - 1,
+                                                    visiting,
+                                                    proven,
+                                                )
+                                                && self.is_guaranteed_defined(
+                                                    args[2],
+                                                    depth - 1,
+                                                    visiting,
+                                                    proven,
+                                                )
+                                        }
+                                        _ => false,
+                                    }
+                                }
+                                _ => false,
+                            }
                         } else {
-                            None
+                            false
                         }
-                    }
-                    Op::Cast(Cast::Bitcast | Cast::FpToUi | Cast::FpToSi | Cast::Trunc | Cast::SExt, x) => {
-                        if is_undef(*x) {
-                            return None;
-                        }
-                        Some(0)
                     }
                     Op::Call(f, args) => {
-                        if let Some((a, b)) = self.match_umin_args(*f, args) {
-                            let za = self.known_zero_bits_defined(a, depth - 1)?;
-                            let zb = self.known_zero_bits_defined(b, depth - 1)?;
-                            let high_from = |x: V| match self.int_k(x) {
-                                Some((32, 0)) => !0,
-                                Some((32, k)) => {
-                                    let lz = (k as u32).leading_zeros();
-                                    if lz == 0 { 0 } else { !0u32 << (32 - lz) }
-                                }
-                                _ => 0,
-                            };
-                            Some((za & zb) | high_from(a) | high_from(b))
-                        } else {
-                            Some(0)
+                        let fname = self.funcs.get(*f as usize).map_or("", |fd| fd.name.as_str());
+                        match fname {
+                            "dx.op.binary.i32" => {
+                                args.len() == 3
+                                    && matches!(self.int_k(args[0]), Some((32, 37..=40)))
+                                    && self.is_guaranteed_defined(args[1], depth - 1, visiting, proven)
+                                    && self.is_guaranteed_defined(args[2], depth - 1, visiting, proven)
+                            }
+                            "dx.op.unaryBits.i32" => {
+                                args.len() == 2
+                                    && matches!(self.int_k(args[0]), Some((32, 30..=34)))
+                                    && self.is_guaranteed_defined(args[1], depth - 1, visiting, proven)
+                            }
+                            "dx.op.tertiary.i32" => {
+                                args.len() == 4
+                                    && matches!(self.int_k(args[0]), Some((32, 46..=52)))
+                                    && self.is_guaranteed_defined(args[1], depth - 1, visiting, proven)
+                                    && self.is_guaranteed_defined(args[2], depth - 1, visiting, proven)
+                                    && self.is_guaranteed_defined(args[3], depth - 1, visiting, proven)
+                            }
+                            "dx.op.threadId.i32"
+                            | "dx.op.groupId.i32"
+                            | "dx.op.threadIdInGroup.i32" => {
+                                args.len() == 2
+                                    && matches!(self.int_k(args[0]), Some((32, 93..=95)))
+                                    && self.int_k(args[1]).is_some()
+                            }
+                            "dx.op.flattenedThreadIdInGroup.i32" => {
+                                args.len() == 1 && self.int_k(args[0]) == Some((32, 96))
+                            }
+                            "dx.op.waveGetLaneIndex" | "dx.op.waveGetLaneCount" => {
+                                args.len() == 1
+                                    && matches!(self.int_k(args[0]), Some((32, 111 | 112)))
+                            }
+                            "dx.op.loadInput.i32" | "dx.op.loadInput.f32" => {
+                                args.len() >= 4
+                                    && self.int_k(args[0]) == Some((32, 4))
+                                    && self.int_k(args[1]).is_some()
+                                    && self.int_k(args[2]).is_some()
+                                    && self.int_k(args[3]).is_some()
+                            }
+                            _ => false,
                         }
                     }
-                    Op::Extract(agg, _) => {
-                        if is_undef(*agg) {
-                            return None;
-                        }
-                        Some(0)
-                    }
-                    Op::Load(_) | Op::Phi(_) => Some(0),
-                    _ => None,
+                    _ => false,
+                };
+                visiting.pop();
+                if ok {
+                    proven.insert(id, ());
                 }
+                ok
             }
         }
+    }
+
+    /// Bit-knowledge helper for values already proven defined by [`Self::is_guaranteed_defined`],
+    /// including exact carry-in bit propagation for `Add`.
+    fn known_zero_bits_exact(&self, v: V, depth: u32) -> u32 {
+        if depth == 0 {
+            return 0;
+        }
+        if let Some((32, c)) = self.int_k(v) {
+            return !(c as u32);
+        }
+        let V::Inst(id) = v else {
+            return 0;
+        };
+        let Some(inst) = self.insts.get(id as usize) else {
+            return 0;
+        };
+        if self.int_bits(inst.ty) != Some(32) {
+            return 0;
+        }
+        match &inst.op {
+            Op::Bin(Bin::And, a, b) => {
+                self.known_zero_bits_exact(*a, depth - 1)
+                    | self.known_zero_bits_exact(*b, depth - 1)
+            }
+            Op::Bin(Bin::Or | Bin::Xor, a, b) => {
+                self.known_zero_bits_exact(*a, depth - 1)
+                    & self.known_zero_bits_exact(*b, depth - 1)
+            }
+            Op::Bin(Bin::Shl, a, b) => {
+                let Some((32, k)) = self.int_k(*b) else {
+                    return 0;
+                };
+                let Ok(k) = u32::try_from(k) else {
+                    return 0;
+                };
+                if k >= 32 {
+                    return 0;
+                }
+                let low = if k == 0 { 0 } else { u32::MAX >> (32 - k) };
+                (self.known_zero_bits_exact(*a, depth - 1) << k) | low
+            }
+            Op::Bin(Bin::LShr, a, b) => {
+                let Some((32, k)) = self.int_k(*b) else {
+                    return 0;
+                };
+                let Ok(k) = u32::try_from(k) else {
+                    return 0;
+                };
+                if k >= 32 {
+                    return 0;
+                }
+                let high = if k == 0 { 0 } else { !0u32 << (32 - k) };
+                (self.known_zero_bits_exact(*a, depth - 1) >> k) | high
+            }
+            Op::Bin(Bin::Add, a, b) => {
+                let za = self.known_zero_bits_exact(*a, depth - 1);
+                let zb = self.known_zero_bits_exact(*b, depth - 1);
+                // Exact upper bound on carry-in at every bit `k`: if neither `a[k]` nor
+                // `b[k]` can be 1 and no carry can enter bit `k`, bit `k` of `a + b` is 0.
+                let pa = u64::from(!za);
+                let pb = u64::from(!zb);
+                let carry_possible = ((pa + pb) ^ pa ^ pb) as u32;
+                za & zb & !carry_possible
+            }
+            Op::Bin(Bin::Sub, a, b) => {
+                let za = self.known_zero_bits_exact(*a, depth - 1);
+                let zb = self.known_zero_bits_exact(*b, depth - 1);
+                let tz = za.trailing_ones().min(zb.trailing_ones());
+                if tz == 0 {
+                    0
+                } else if tz >= 32 {
+                    !0
+                } else {
+                    (1u32 << tz) - 1
+                }
+            }
+            Op::Bin(Bin::Mul, a, b) => {
+                let za = self.known_zero_bits_exact(*a, depth - 1);
+                let zb = self.known_zero_bits_exact(*b, depth - 1);
+                let tz = (za.trailing_ones() + zb.trailing_ones()).min(32);
+                if tz == 0 {
+                    0
+                } else if tz >= 32 {
+                    !0
+                } else {
+                    (1u32 << tz) - 1
+                }
+            }
+            Op::Select(_, a, b) => {
+                self.known_zero_bits_exact(*a, depth - 1)
+                    & self.known_zero_bits_exact(*b, depth - 1)
+            }
+            Op::Cast(Cast::ZExt, x) => match self.int_bits(self.type_of(*x)) {
+                Some(w) if w < 32 => !((1u32 << w) - 1),
+                _ => 0,
+            },
+            Op::Call(f, args) => {
+                if let Some((a, b)) = self.match_umin_args(*f, args) {
+                    let za = self.known_zero_bits_exact(a, depth - 1);
+                    let zb = self.known_zero_bits_exact(b, depth - 1);
+                    let high_from = |x: V| match self.int_k(x) {
+                        Some((32, 0)) => !0,
+                        Some((32, k)) => {
+                            let lz = (k as u32).leading_zeros();
+                            if lz == 0 { 0 } else { !0u32 << (32 - lz) }
+                        }
+                        _ => 0,
+                    };
+                    (za & zb) | high_from(a) | high_from(b)
+                } else {
+                    0
+                }
+            }
+            _ => 0,
+        }
+    }
+
+    /// Strict known-zero-bits proof for defined 32-bit integers (`S1.5`): separates
+    /// guaranteed definedness ([`Self::is_guaranteed_defined`], fail-closed on depth exhaustion,
+    /// cycles, unknown producers, and undef/poison) from bit knowledge
+    /// ([`Self::known_zero_bits_exact`]).
+    fn known_zero_bits_defined(&self, v: V, depth: u32) -> Option<u32> {
+        if self.int_bits(self.type_of(v)) != Some(32) {
+            return None;
+        }
+        let mut visiting = Vec::new();
+        let mut proven = FxHashMap::default();
+        if !self.is_guaranteed_defined(v, depth, &mut visiting, &mut proven) {
+            return None;
+        }
+        Some(self.known_zero_bits_exact(v, depth))
     }
 
     /// S1.5 pre-fusion `FOLD` consumer of strict known-zero bits (gated on `T₁`):
     /// (a) Half transport: `And(x, 0xffff)` -> `x` when `x` is `LShr(_, 16)` or `ZExt(<=16)`
     ///     with `known_zero_bits_defined(x, 8) & 0xffff_0000 == 0xffff_0000`, outside handle-index
     ///     cones, and single-use or already live through replacement uses.
-    /// (b) Short SRV straddle: `Cmp(EQ, And(byte, 3), 3)` -> `false` ONLY for the read-only
-    ///     raw SRV data-select form `select(straddles, shl(as_int(extract(rawBufferLoad(h, next,
+    /// (b) Short SRV straddle (only when `allow_short_straddle`, i.e., `DEAD` is enabled):
+    ///     `Cmp(EQ, And(byte, 3), 3)` -> `false` ONLY for the truly live read-only raw SRV
+    ///     data-select form `select(straddles, shl(as_int(extract(rawBufferLoad(h, next,
     ///     undef, 1, 4), 0)), 8), 0)` with single-use load/extract/shift/select, no status
     ///     extract, no other observer, no store/atomic (NEVER `buffer_store_short`), and
     ///     `(known_zero_bits_defined(byte, 8) & 3) != 0` proven after bias.
-    fn fold_known_zero_xe2(&mut self) -> bool {
+    fn fold_known_zero_xe2(&mut self, effects: &[Effect], allow_short_straddle: bool) -> bool {
         if !crate::emit::lower::intel_xe2_idiom_gate() || self.blocks.is_empty() {
             return false;
         }
@@ -2933,8 +3206,11 @@ impl Module {
         if n == 0 {
             return false;
         }
+        let (reached, live) = self.live_insts(effects);
 
-        // 1. Mark every instruction in any heap/binding handle-index backward cone.
+        // 1. Mark every instruction in any heap/binding handle-index backward cone using
+        //    exact handle op + arity (`createHandleFromHeap` -> arg 1,
+        //    `createHandleFromBinding` -> arg 2).
         let mut handle_cone = vec![false; n];
         let mut cone_work = Vec::new();
         for inst in &self.insts {
@@ -2942,15 +3218,24 @@ impl Module {
                 continue;
             };
             let fname = self.funcs.get(*f as usize).map_or("", |fd| fd.name.as_str());
-            if fname.starts_with("dx.op.createHandleFromHeap")
-                || fname.starts_with("dx.op.createHandleFromBinding")
-            {
-                if let Some(&V::Inst(idx)) = args.get(1)
-                    && !handle_cone[idx as usize]
+            let idx_arg = match fname {
+                "dx.op.createHandleFromHeap"
+                    if args.len() == 4 && self.int_k(args[0]) == Some((32, 218)) =>
                 {
-                    handle_cone[idx as usize] = true;
-                    cone_work.push(idx);
+                    Some(args[1])
                 }
+                "dx.op.createHandleFromBinding"
+                    if args.len() == 4 && self.int_k(args[0]) == Some((32, 217)) =>
+                {
+                    Some(args[2])
+                }
+                _ => None,
+            };
+            if let Some(V::Inst(idx)) = idx_arg
+                && !handle_cone[idx as usize]
+            {
+                handle_cone[idx as usize] = true;
+                cone_work.push(idx);
             }
         }
         while let Some(u) = cone_work.pop() {
@@ -3014,11 +3299,14 @@ impl Module {
         let mut changed = false;
 
         for b in 0..self.blocks.len() {
+            if !reached[b] {
+                continue;
+            }
             let body_len = self.blocks[b].body.len();
             for idx in 0..body_len {
                 let i = self.blocks[b].body[idx];
                 let ii = i as usize;
-                if handle_cone[ii] {
+                if handle_cone[ii] || !live[ii] {
                     continue;
                 }
                 match &self.insts[ii].op {
@@ -3065,8 +3353,9 @@ impl Module {
                         }
                     }
                     // (b) Short SRV straddle: `Cmp(EQ, And(byte, 3), 3)` -> `false` for
-                    // read-only SRV data-select form only (NEVER `buffer_store_short`).
-                    Op::Cmp(pred::EQ, a, b_op) => {
+                    // truly live read-only SRV data-select form only when `DEAD` is enabled
+                    // (NEVER `buffer_store_short`).
+                    Op::Cmp(pred::EQ, a, b_op) if allow_short_straddle => {
                         let within = if self.int_k(*b_op) == Some((32, 3)) {
                             *a
                         } else if self.int_k(*a) == Some((32, 3)) {
@@ -3105,6 +3394,9 @@ impl Module {
                         let Some(sel_id) = single_use_inst[ii] else {
                             continue;
                         };
+                        if !live[sel_id as usize] {
+                            continue;
+                        }
                         let Op::Select(V::Inst(cond_id), V::Inst(shl_id), false_arm) =
                             self.insts[sel_id as usize].op
                         else {
@@ -3113,7 +3405,10 @@ impl Module {
                         if cond_id != i || self.int_k(false_arm) != Some((32, 0)) {
                             continue;
                         }
-                        if term_used[shl_id as usize] || use_count[shl_id as usize] != 1 {
+                        if term_used[shl_id as usize]
+                            || use_count[shl_id as usize] != 1
+                            || !live[shl_id as usize]
+                        {
                             continue;
                         }
                         let Op::Bin(Bin::Shl, V::Inst(hi_id), sh_k) =
@@ -3121,7 +3416,7 @@ impl Module {
                         else {
                             continue;
                         };
-                        if self.int_k(sh_k) != Some((32, 8)) {
+                        if self.int_k(sh_k) != Some((32, 8)) || !live[hi_id as usize] {
                             continue;
                         }
                         let ext_id = match self.insts[hi_id as usize].op {
@@ -3134,16 +3429,22 @@ impl Module {
                             Op::Extract(_, _) => hi_id,
                             _ => continue,
                         };
-                        if term_used[ext_id as usize] || use_count[ext_id as usize] != 1 {
+                        if term_used[ext_id as usize]
+                            || use_count[ext_id as usize] != 1
+                            || !live[ext_id as usize]
+                        {
                             continue;
                         }
                         let Op::Extract(V::Inst(load_id), 0) = self.insts[ext_id as usize].op
                         else {
                             continue;
                         };
-                        // Load must be single-use (only `ext_id`): guarantees no status extract,
-                        // no other observer, and no shared high load.
-                        if term_used[load_id as usize] || use_count[load_id as usize] != 1 {
+                        // Load must be truly live and single-use (only `ext_id`): guarantees no
+                        // status extract, no other observer, and no shared high load.
+                        if term_used[load_id as usize]
+                            || use_count[load_id as usize] != 1
+                            || !live[load_id as usize]
+                        {
                             continue;
                         }
                         let Op::Call(f, args) = &self.insts[load_id as usize].op else {
@@ -3997,7 +4298,12 @@ impl Module {
     /// on the same handle and base into wider 2..=4 dword `align = 4` loads when
     /// contiguous, proven non-wrapping in `u32`, free of intervening `Effect::Writes`,
     /// within [`RAW_FUSE_MAX_WINDOW`] instructions, and without residency status reads.
-    fn fuse_raw_loads(&mut self, effects: &[Effect], limits: Option<HeapLimits>) -> bool {
+    fn fuse_raw_loads(
+        &mut self,
+        effects: &[Effect],
+        limits: Option<HeapLimits>,
+        allow_xe2_dyn_pair: bool,
+    ) -> bool {
         debug_assert_eq!(effects.len(), self.funcs.len(), "stale effects table");
         if self.blocks.is_empty() {
             return false;
@@ -4103,12 +4409,20 @@ impl Module {
             carry_uses_base: bool,
         }
         let mut dyn_info: FxHashMap<u32, DynBiasInfo> = FxHashMap::default();
-        let xe2_dyn_pair = limits.is_some() && crate::emit::lower::intel_xe2_idiom_gate();
+        let xe2_dyn_pair = allow_xe2_dyn_pair
+            && limits.is_some()
+            && crate::emit::lower::intel_xe2_idiom_gate();
+        let (dyn_reached, dyn_live) = if xe2_dyn_pair {
+            self.live_insts(effects)
+        } else {
+            (Vec::new(), Vec::new())
+        };
         if xe2_dyn_pair {
             let limits = limits.expect("checked");
             for id in 0..n_insts {
                 if cand_width[id] != 1
                     || !has_data_use[id]
+                    || !dyn_live[id]
                     || bad_use[id]
                     || self.class(effects, id as u32) != Effect::Reads
                 {
@@ -4227,26 +4541,54 @@ impl Module {
             return !proofs.is_empty();
         }
 
-        // Module-wide use counts for S1.7 single-use second-address-chain verification.
-        let (dyn_use_count, dyn_term_used) = if dyn_info.len() >= 2 {
+        // Module-wide use counts, single users, body positions, and nonlocal bitcast flags
+        // for S1.7 single-use second-address-chain and local contiguous unpack verification.
+        let (
+            dyn_use_count,
+            dyn_term_used,
+            dyn_single_user,
+            dyn_def_pos,
+            dyn_nonlocal_bitcast,
+        ) = if dyn_info.len() >= 2 {
+            let mut def_pos = vec![(usize::MAX, usize::MAX); n_insts];
+            for (b, blk) in self.blocks.iter().enumerate() {
+                for (pos, &id) in blk.body.iter().enumerate() {
+                    def_pos[id as usize] = (b, pos);
+                }
+            }
             let mut uc = vec![0u32; n_insts];
             let mut tu = vec![false; n_insts];
-            for blk in &self.blocks {
+            let mut su = vec![None::<u32>; n_insts];
+            let mut nl_bc = vec![false; n_insts];
+            for (b, blk) in self.blocks.iter().enumerate() {
                 for &id in blk.phis.iter().chain(&blk.body) {
+                    if let Op::Cast(Cast::Bitcast, V::Inst(u)) = self.insts[id as usize].op
+                        && def_pos[u as usize].0 != b
+                    {
+                        nl_bc[u as usize] = true;
+                    }
                     visit_operands(&self.insts[id as usize].op, |v| {
                         if let V::Inst(u) = v {
-                            uc[u as usize] = uc[u as usize].saturating_add(1);
+                            let ui = u as usize;
+                            uc[ui] = uc[ui].saturating_add(1);
+                            if uc[ui] == 1 {
+                                su[ui] = Some(id);
+                            } else {
+                                su[ui] = None;
+                            }
                         }
                     });
                 }
                 if let Some(Term::CondBr(V::Inst(u), ..)) = blk.term {
-                    tu[u as usize] = true;
-                    uc[u as usize] = uc[u as usize].saturating_add(1);
+                    let ui = u as usize;
+                    tu[ui] = true;
+                    uc[ui] = uc[ui].saturating_add(1);
+                    su[ui] = None;
                 }
             }
-            (uc, tu)
+            (uc, tu, su, def_pos, nl_bc)
         } else {
-            (Vec::new(), Vec::new())
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new())
         };
 
         // 2. Dominator-tree Euler tour + instruction def positions for O(1) dominance checks.
@@ -4496,7 +4838,7 @@ impl Module {
             // S1.7: match proven contiguous dynamic biased pairs BEFORE generic buckets,
             // anchoring mask-3 at the first existing capped address and excluding both IDs
             // from generic buckets so neither double-fuses.
-            if !dyn_paired.is_empty() {
+            if !dyn_paired.is_empty() && dyn_reached[b] {
                 let body = &self.blocks[b].body;
                 for pos1 in 0..body.len() {
                     let id1 = body[pos1];
@@ -4506,6 +4848,22 @@ impl Module {
                     let Some(&info1) = dyn_info.get(&id1) else {
                         continue;
                     };
+                    // `id1` must have a unique, truly live, local `extract(id1, 0)` unpack.
+                    if dyn_term_used[id1 as usize] || dyn_use_count[id1 as usize] != 1 {
+                        continue;
+                    }
+                    let Some(ext1) = dyn_single_user[id1 as usize] else {
+                        continue;
+                    };
+                    if !dyn_live[ext1 as usize]
+                        || !matches!(self.insts[ext1 as usize].op, Op::Extract(V::Inst(s), 0) if s == id1)
+                    {
+                        continue;
+                    }
+                    let (ext1_blk, ext1_pos) = dyn_def_pos[ext1 as usize];
+                    if ext1_blk != b || ext1_pos <= pos1 {
+                        continue;
+                    }
                     let Some(next_delta) = info1.delta_a.checked_add(4) else {
                         continue;
                     };
@@ -4528,6 +4886,66 @@ impl Module {
                             && info2.bias == info1.bias
                             && info2.delta_a == next_delta
                         {
+                            // `id2` must have a unique, truly live, local `extract(id2, 0)` unpack
+                            // strictly after `pos2` and `ext1_pos`.
+                            let ext2_opt = if !dyn_term_used[id2 as usize]
+                                && dyn_use_count[id2 as usize] == 1
+                                && let Some(ext2) = dyn_single_user[id2 as usize]
+                                && dyn_live[ext2 as usize]
+                                && matches!(self.insts[ext2 as usize].op, Op::Extract(V::Inst(s), 0) if s == id2)
+                                && dyn_def_pos[ext2 as usize].0 == b
+                                && dyn_def_pos[ext2 as usize].1 > pos2
+                                && ext1_pos < dyn_def_pos[ext2 as usize].1
+                            {
+                                Some((ext2, dyn_def_pos[ext2 as usize].1))
+                            } else {
+                                None
+                            };
+                            let Some((ext2, ext2_pos)) = ext2_opt else {
+                                continue;
+                            };
+
+                            // Optional permitted local unpack bitcasts: if `ext1` or `ext2` is
+                            // bitcasted, it must be a single-use live local bitcast (with `bc1`
+                            // before `ext2_pos` and `bc2` contiguous at `ext2_pos + 1`), rejecting
+                            // nonlocal or extra unpack casts.
+                            let bc1_ok = if !dyn_term_used[ext1 as usize]
+                                && dyn_use_count[ext1 as usize] == 1
+                                && let Some(u1) = dyn_single_user[ext1 as usize]
+                                && matches!(self.insts[u1 as usize].op, Op::Cast(Cast::Bitcast, V::Inst(e)) if e == ext1)
+                            {
+                                let (bc1_blk, bc1_pos) = dyn_def_pos[u1 as usize];
+                                if dyn_live[u1 as usize]
+                                    && bc1_blk == b
+                                    && ext1_pos < bc1_pos
+                                    && bc1_pos < ext2_pos
+                                {
+                                    Some(Some(u1))
+                                } else {
+                                    None
+                                }
+                            } else if dyn_nonlocal_bitcast[ext1 as usize] {
+                                None
+                            } else {
+                                Some(None)
+                            };
+                            let Some(bc1) = bc1_ok else {
+                                continue;
+                            };
+                            let bc2_ok = if !dyn_term_used[ext2 as usize]
+                                && dyn_use_count[ext2 as usize] == 1
+                                && let Some(u2) = dyn_single_user[ext2 as usize]
+                                && matches!(self.insts[u2 as usize].op, Op::Cast(Cast::Bitcast, V::Inst(e)) if e == ext2)
+                            {
+                                dyn_live[u2 as usize]
+                                    && dyn_def_pos[u2 as usize] == (b, ext2_pos + 1)
+                            } else {
+                                !dyn_nonlocal_bitcast[ext2 as usize]
+                            };
+                            if !bc2_ok {
+                                continue;
+                            }
+
                             // Verify second load's address chain is strictly single-use
                             // (all address nodes die when `id2` is fused; non-increasing peak live).
                             let add2_ok = match info2.add_a {
@@ -4558,10 +4976,14 @@ impl Module {
                                 && info2.carry != info1.carry
                                 && info2.sum != info1.sum;
 
-                            // Contiguous address/extract sequence check: every instruction between
-                            // `pos1` and `pos2` must be either `id1`'s own extract/bitcast OR a
-                            // node in `info2`'s own single-use address chain (forbids intervening
-                            // sends, calls, guards, writes, barriers, and early consumers of `id1`).
+                            // Contiguous address/unpack sequence check through `ext2_pos`:
+                            // every instruction in `(pos1 + 1)..ext2_pos` (excluding `pos2`)
+                            // must be ONLY `ext1`, its permitted `bc1`, or a node in `info2`'s
+                            // single-use address chain before `pos2`. No earlier consumer of
+                            // `id1`/`ext1`/`bc1` may appear at or before `ext2_pos` (ensuring
+                            // `unpack1` was already live at `pos2..=ext2_pos` and `fused` dies
+                            // immediately at `ext2_pos`, guaranteeing non-increasing peak live
+                            // dwords across the block and all outgoing edges/PHIs).
                             let is_info2_addr = |mid: u32| {
                                 mid == info2.clamp
                                     || mid == info2.sel
@@ -4569,17 +4991,29 @@ impl Module {
                                     || mid == info2.sum
                                     || info2.add_a == Some(mid)
                             };
-                            let is_id1_unpack = |mid: u32| match self.insts[mid as usize].op {
-                                Op::Extract(V::Inst(s), 0) => s == id1,
-                                Op::Cast(Cast::Bitcast, V::Inst(e)) => {
-                                    matches!(self.insts[e as usize].op, Op::Extract(V::Inst(s), 0) if s == id1)
+                            let unpack1 = bc1.unwrap_or(ext1);
+                            let mut early_use = false;
+                            for m in (pos1 + 1)..=ext2_pos {
+                                let mid = body[m];
+                                if Some(mid) == bc1 {
+                                    continue;
                                 }
-                                _ => false,
-                            };
+                                visit_operands(&self.insts[mid as usize].op, |v| {
+                                    if v == V::Inst(ext1) || v == V::Inst(unpack1) {
+                                        early_use = true;
+                                    }
+                                });
+                            }
                             let contiguous = chain2_single
-                                && (pos1 + 1..pos2).all(|m| {
+                                && !early_use
+                                && ((pos1 + 1)..ext2_pos).all(|m| {
+                                    if m == pos2 {
+                                        return true;
+                                    }
                                     let mid = body[m];
-                                    is_id1_unpack(mid) || is_info2_addr(mid)
+                                    mid == ext1
+                                        || Some(mid) == bc1
+                                        || (m < pos2 && is_info2_addr(mid))
                                 });
                             if contiguous {
                                 let Op::Call(_, anchor_args) = &self.insts[id1 as usize].op else {
@@ -8137,7 +8571,7 @@ mod tests {
             for count in 2..=4 {
                 let mut m = shifted_reads(mixed, count);
                 m.optimise(ALL & !DEAD);
-                assert!(m.fuse_raw_loads(&m.effects(), Some(LIMITS)));
+                assert!(m.fuse_raw_loads(&m.effects(), Some(LIMITS), false));
                 m.optimise(DEAD);
                 let loads = raw_loads_in(&m, 0);
                 assert_eq!(loads.len(), 3); // original word, t253, fused data
@@ -9873,11 +10307,51 @@ mod tests {
                     let hi = s.m.bin(b, Bin::LShr, x, k32);
                     s.m.bin(b, Bin::And, hi, m16)
                 }
+                "zext_trunc_poison_sh32" => {
+                    let p = s.m.bin(b, Bin::Shl, x, k32);
+                    let i16t = s.m.int(16);
+                    let tr = s.m.cast(b, Cast::Trunc, p, i16t);
+                    let zx = s.m.cast(b, Cast::ZExt, tr, s.t.i32);
+                    s.m.bin(b, Bin::And, zx, m16)
+                }
+                "phi_undef_lshr" => {
+                    let cond = s.m.cmp(b, pred::NE, x, zero);
+                    let bt = s.m.new_block();
+                    let bf = s.m.new_block();
+                    let bj = s.m.new_block();
+                    s.m.terminate(b, Term::CondBr(cond, bt, bf));
+                    s.m.terminate(bt, Term::Br(bj));
+                    s.m.terminate(bf, Term::Br(bj));
+                    let phi = s.m.phi(bj, s.t.i32);
+                    s.m.set_phi(phi, vec![(x, bt), (undef, bf)]);
+                    let hi = s.m.bin(bj, Bin::LShr, phi, k16);
+                    let masked = s.m.bin(bj, Bin::And, hi, m16);
+                    s.op(bj, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140, &[uav, zero, undef, masked, undef, undef, undef, m1, k4]);
+                    s.m.terminate(bj, Term::Ret);
+                    return s.m;
+                }
                 "handle_cone" => {
                     let hi = s.m.bin(b, Bin::LShr, x, k16);
                     let masked = s.m.bin(b, Bin::And, hi, m16);
                     let hh = s.heap_handle(b, masked, false, false, (11, 0));
                     let r2 = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[hh, zero, undef, m1, k4]);
+                    let f2 = s.m.extract(b, r2, 0);
+                    s.m.cast(b, Cast::Bitcast, f2, s.t.i32)
+                }
+                "binding_handle_cone" => {
+                    let hi = s.m.bin(b, Bin::LShr, x, k16);
+                    let masked = s.m.bin(b, Bin::And, hi, m16);
+                    let r0 = s.m.i32(0);
+                    let r3 = s.m.i32(3);
+                    let cls0 = s.m.i8(0);
+                    let bind = s.m.aggregate(s.t.bind, &[r0, r3, zero, cls0]);
+                    let no = s.m.bool(false);
+                    let bh_raw = s.op(b, "createHandleFromBinding", Attr::ReadNone, s.t.handle, 217, &[bind, masked, no]);
+                    let res_props = s.m.named_struct("dx.types.ResourceProperties", vec![s.t.i32, s.t.i32]);
+                    let k11 = s.m.i32(11);
+                    let props = s.m.aggregate(res_props, &[k11, zero]);
+                    let bh = s.op(b, "annotateHandle", Attr::ReadNone, s.t.handle, 216, &[bh_raw, props]);
+                    let r2 = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[bh, zero, undef, m1, k4]);
                     let f2 = s.m.extract(b, r2, 0);
                     s.m.cast(b, Cast::Bitcast, f2, s.t.i32)
                 }
@@ -9916,7 +10390,15 @@ mod tests {
             assert_eq!(count_and_ffff(&nv), 1, "{kind}: excluded host must keep & 0xFFFF");
             xe2.write();
         }
-        for kind in ["low_unproven", "undef_lshr", "poison_sh32", "handle_cone"] {
+        for kind in [
+            "low_unproven",
+            "undef_lshr",
+            "poison_sh32",
+            "zext_trunc_poison_sh32",
+            "phi_undef_lshr",
+            "handle_cone",
+            "binding_handle_cone",
+        ] {
             let mut xe2 = build_half_mod(kind);
             {
                 let _g = Xe2OptHostGuard::xe2();
@@ -9929,15 +10411,30 @@ mod tests {
             }
             assert_eq!(xe2.write(), nv.write(), "{kind}: must refuse with 0-byte delta");
         }
+        // Independent half-mask fold stays available under `FOLD` even when `DEAD` is off.
+        {
+            let mut xe2_fold = build_half_mod("lshr16");
+            {
+                let _g = Xe2OptHostGuard::xe2();
+                xe2_fold.optimise(FOLD);
+            }
+            assert_eq!(
+                count_and_ffff(&xe2_fold),
+                0,
+                "half-mask fold must remain available under FOLD without DEAD"
+            );
+        }
 
         // 3. Short SRV straddle (`buffer_load_ushort` / `buffer_load_sshort`) across residues 0..=3,
-        // signed extension, wrap, unknown bias, poison, status extract, shared high load, UAV load,
-        // AND explicit negative test for `buffer_store_short` (`CondBr(straddles, ...)` + atomics)!
+        // signed extension, wrap, unknown bias, poison, masked poison, dead extract, status extract,
+        // shared high load, UAV load, AND explicit negative test for `buffer_store_short`!
         #[derive(Clone, Copy)]
         enum ShortCase {
             SrvResidue { residue: u32, signed: bool },
             SrvUnknownBias,
             SrvPoisonByte,
+            SrvMaskedPoisonByte,
+            SrvDeadExtract,
             SrvStatusExtract,
             SrvSharedHigh,
             UavLoad,
@@ -9968,6 +10465,7 @@ mod tests {
 
             let byte = match case {
                 ShortCase::SrvResidue { .. }
+                | ShortCase::SrvDeadExtract
                 | ShortCase::SrvStatusExtract
                 | ShortCase::SrvSharedHigh
                 | ShortCase::UavLoad
@@ -9991,6 +10489,11 @@ mod tests {
                 ShortCase::SrvPoisonByte => {
                     let sh = s.m.bin(b, Bin::Shl, idx, k32); // poison shift >= 32!
                     s.m.bin(b, Bin::Add, sh, k2)
+                }
+                ShortCase::SrvMaskedPoisonByte => {
+                    let sh = s.m.bin(b, Bin::Shl, idx, k32); // poison shift >= 32!
+                    let even_mask = s.m.i32(0xFFFF_FFFE); // clears bit 0 syntactically, still poison!
+                    s.m.bin(b, Bin::And, sh, even_mask)
                 }
             };
 
@@ -10047,7 +10550,8 @@ mod tests {
                 let extra = s.m.cast(b, Cast::Bitcast, extra_f, s.t.i32);
                 s.op(b, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140, &[uav_h, k4, undef, extra, undef, undef, undef, m1, k4]);
             }
-            s.op(b, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140, &[uav_h, zero, undef, x, undef, undef, undef, m1, k4]);
+            let store_val = if matches!(case, ShortCase::SrvDeadExtract) { idx } else { x };
+            s.op(b, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140, &[uav_h, zero, undef, store_val, undef, undef, undef, m1, k4]);
             s.m.terminate(b, Term::Ret);
             s.m
         };
@@ -10085,12 +10589,13 @@ mod tests {
             }
         }
 
-        // Residue 3, unknown bias, poison byte, status extract, shared high load, UAV load,
-        // and CRITICAL `buffer_store_short`: ALL MUST REFUSE with 0-byte delta!
+        // Residue 3, unknown bias, poison byte, masked poison byte, status extract, shared high
+        // load, UAV load, and CRITICAL `buffer_store_short`: ALL MUST REFUSE with 0-byte delta!
         for (label, case) in [
             ("residue 3", ShortCase::SrvResidue { residue: 3, signed: false }),
             ("unknown bias", ShortCase::SrvUnknownBias),
             ("poison shift", ShortCase::SrvPoisonByte),
+            ("masked poison shift", ShortCase::SrvMaskedPoisonByte),
             ("status extract", ShortCase::SrvStatusExtract),
             ("shared high load", ShortCase::SrvSharedHigh),
             ("UAV load", ShortCase::UavLoad),
@@ -10110,6 +10615,37 @@ mod tests {
                 xe2.write(),
                 nv.write(),
                 "zero_bits_half_and_straddle must refuse {label} with 0-byte delta"
+            );
+        }
+
+        // P1-F: `FOLD | RAW_FUSE` without `DEAD` must NOT rewrite short-SRV straddle or silently
+        // run DCE, and reachable dead extracts must NOT qualify for straddle deletion!
+        {
+            let mut xe2_nodead = build_short_mod(ShortCase::SrvResidue { residue: 2, signed: false });
+            {
+                let _g = Xe2OptHostGuard::xe2();
+                xe2_nodead.optimise(FOLD | RAW_FUSE);
+            }
+            let mut nv_nodead = build_short_mod(ShortCase::SrvResidue { residue: 2, signed: false });
+            {
+                let _g = Xe2OptHostGuard::excluded_nv();
+                nv_nodead.optimise(FOLD | RAW_FUSE);
+            }
+            assert_eq!(
+                xe2_nodead.write(),
+                nv_nodead.write(),
+                "FOLD | RAW_FUSE without DEAD must refuse short-SRV straddle deletion"
+            );
+            // Reachable dead extract: direct `fold_known_zero_xe2(..., true)` before DCE must refuse.
+            let mut dead_m = build_short_mod(ShortCase::SrvDeadExtract);
+            let effects = dead_m.effects();
+            let changed = {
+                let _g = Xe2OptHostGuard::xe2();
+                dead_m.fold_known_zero_xe2(&effects, true)
+            };
+            assert!(
+                !changed,
+                "reachable dead short-SRV extract must not qualify for straddle deletion"
             );
         }
 
@@ -10219,9 +10755,11 @@ mod tests {
             InterveningWrite,     // rawBufferStore between load1 and load2 (REJECTED)
             InterveningBarrier,   // barrier between load1 and load2 (REJECTED)
             InterveningSend,      // unrelated rawBufferLoad between load1 and load2 (REJECTED)
-            EarlyConsumer,        // xor(x1, 7) between load1 and load2 (REJECTED)
-            SharedSecondAddr,     // Add(A, 4) also stored externally (REJECTED)
-            GenericOverlap,       // constant 112/116 + dynamic A/A+4 in same block (each fuses ONCE)
+            EarlyConsumer,          // xor(x1, 7) between load1 and load2 (REJECTED)
+            EarlyConsumerAfterLoad2,// xor(x1, 7) between load2 and extract2 (P1-H REJECTED)
+            DeadSecondExtract,      // extract(r2, 0) reachable but discarded (P1-F REJECTED)
+            SharedSecondAddr,       // Add(A, 4) also stored externally (REJECTED)
+            GenericOverlap,         // constant 112/116 + dynamic A/A+4 in same block (each fuses ONCE)
         }
 
         let build_case = |case: DynPairCase| -> Module {
@@ -10315,6 +10853,11 @@ mod tests {
             let a2 = s.m.bin(b, Bin::Add, base_a, step);
             let sel2 = guarded(&mut s, a2, bias, false);
             let r2 = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[h2, sel2, undef, m1, k4]);
+            if matches!(case, DynPairCase::EarlyConsumerAfterLoad2) {
+                // P1-H counterexample: consumes `x1` strictly AFTER `load2` and BEFORE `extract2`!
+                let k7 = s.m.i32(7);
+                early_val = s.m.bin(b, Bin::Xor, x1, k7);
+            }
             let f2 = s.m.extract(b, r2, 0);
             let mut x2 = s.m.cast(b, Cast::Bitcast, f2, s.t.i32);
             if matches!(case, DynPairCase::StatusExtract) {
@@ -10325,9 +10868,14 @@ mod tests {
                 s.op(b, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140, &[uav, k4, undef, a2, undef, undef, undef, m1, k4]);
             }
 
-            let out = s.m.bin(b, Bin::Xor, x1, x2);
-            let out = s.m.bin(b, Bin::Xor, out, early_val);
-            let out = s.m.bin(b, Bin::Xor, out, acc);
+            let out = if matches!(case, DynPairCase::DeadSecondExtract) {
+                // Keep `f2`/`x2` reachable in block 0, but discard them (store only `x1`).
+                x1
+            } else {
+                let out = s.m.bin(b, Bin::Xor, x1, x2);
+                let out = s.m.bin(b, Bin::Xor, out, early_val);
+                s.m.bin(b, Bin::Xor, out, acc)
+            };
             s.op(b, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140, &[uav, zero, undef, out, undef, undef, undef, m1, k4]);
             s.m.terminate(b, Term::Ret);
             s.m
@@ -10339,7 +10887,7 @@ mod tests {
                 let _g = if xe2 { Xe2OptHostGuard::xe2() } else { Xe2OptHostGuard::excluded_nv() };
                 m.optimise(ALL & !DEAD);
                 let effects = m.effects();
-                m.fuse_raw_loads(&effects, Some(LIMITS));
+                m.fuse_raw_loads(&effects, Some(LIMITS), true);
                 m.optimise(DEAD);
             }
             m
@@ -10360,6 +10908,17 @@ mod tests {
             assert_eq!(x_loads[3].1, 3, "{label}: fused load must have mask=3");
             assert_eq!(x_loads[3].2, 4, "{label}: fused load must have align=4");
             xe2.write();
+        }
+        // Also verify full `optimise_with_limits(ALL | RAW_FUSE | BOUNDED_BIAS, LIMITS)` runs S1.7!
+        {
+            let mut m = build_case(DynPairCase::AtThreshold);
+            {
+                let _g = Xe2OptHostGuard::xe2();
+                m.optimise_with_limits(ALL | RAW_FUSE | BOUNDED_BIAS, LIMITS);
+            }
+            let loads = raw_loads_in(&m, 0);
+            assert_eq!(loads.len(), 4, "optimise(ALL|RAW_FUSE|BOUNDED_BIAS) must fuse S1.7 pair");
+            assert_eq!(loads[3].1, 3);
         }
 
         // 2. Generic overlap: constant 112/116 fuses to 1 mask-3 via generic buckets,
@@ -10390,6 +10949,7 @@ mod tests {
             ("InterveningBarrier", DynPairCase::InterveningBarrier),
             ("InterveningSend", DynPairCase::InterveningSend),
             ("EarlyConsumer", DynPairCase::EarlyConsumer),
+            ("EarlyConsumerAfterLoad2", DynPairCase::EarlyConsumerAfterLoad2),
             ("SharedSecondAddr", DynPairCase::SharedSecondAddr),
         ] {
             let xe2 = run_opt(case, true);
@@ -10401,16 +10961,138 @@ mod tests {
             );
         }
 
+        // 3b. P1-F: reachable dead second extract MUST NOT pair at planning time even before DCE!
+        {
+            let mut xe2_dead = build_case(DynPairCase::DeadSecondExtract);
+            let mut nv_dead = build_case(DynPairCase::DeadSecondExtract);
+            {
+                let _g = Xe2OptHostGuard::xe2();
+                let effects = xe2_dead.effects();
+                xe2_dead.fuse_raw_loads(&effects, Some(LIMITS), true);
+            }
+            {
+                let _g = Xe2OptHostGuard::excluded_nv();
+                let effects = nv_dead.effects();
+                nv_dead.fuse_raw_loads(&effects, Some(LIMITS), false);
+            }
+            assert_eq!(
+                xe2_dead.write(),
+                nv_dead.write(),
+                "DeadSecondExtract must refuse S1.7 pairing before DCE with 0-byte delta"
+            );
+            assert!(
+                raw_loads_in(&xe2_dead, 0).iter().all(|l| l.1 == 1),
+                "DeadSecondExtract must leave no mask-3 load"
+            );
+        }
+
+        // 3c. P1-F & P1-G: partial pass masks and BOTH disagreeing global/local FOLD masks!
+        // (i) `FOLD | RAW_FUSE | BOUNDED_BIAS` without `DEAD` (global ALL): S1.7 must refuse,
+        //     and DCE must NOT run silently.
+        {
+            let mut xe2 = build_case(DynPairCase::AtThreshold);
+            let mut nv = build_case(DynPairCase::AtThreshold);
+            {
+                let _g = Xe2OptHostGuard::xe2();
+                xe2.optimise_with_limits(FOLD | RAW_FUSE | BOUNDED_BIAS, LIMITS);
+            }
+            {
+                let _g = Xe2OptHostGuard::excluded_nv();
+                nv.optimise_with_limits(FOLD | RAW_FUSE | BOUNDED_BIAS, LIMITS);
+            }
+            assert_eq!(
+                xe2.write(),
+                nv.write(),
+                "FOLD | RAW_FUSE | BOUNDED_BIAS without DEAD must refuse S1.7"
+            );
+            assert_eq!(raw_loads_in(&xe2, 0).len(), 5);
+        }
+        // (ii) Global `FOLD` ON (`Some(ALL)`), local `FOLD` OFF (`RAW_FUSE | BOUNDED_BIAS | DEAD`):
+        //      S1.7 must refuse while pre-existing `BOUNDED_BIAS` generic fusion still works.
+        {
+            let mut xe2 = build_case(DynPairCase::AtThreshold);
+            let mut nv = build_case(DynPairCase::AtThreshold);
+            {
+                let _g = Xe2OptHostGuard::xe2();
+                xe2.optimise_with_limits(RAW_FUSE | BOUNDED_BIAS | DEAD, LIMITS);
+            }
+            {
+                let _g = Xe2OptHostGuard::excluded_nv();
+                nv.optimise_with_limits(RAW_FUSE | BOUNDED_BIAS | DEAD, LIMITS);
+            }
+            assert_eq!(
+                xe2.write(),
+                nv.write(),
+                "local FOLD OFF with global FOLD ON must refuse S1.7"
+            );
+            assert_eq!(raw_loads_in(&xe2, 0).len(), 5);
+
+            // Verify pre-existing generic `BOUNDED_BIAS` fusion on constant 112/116 still fires!
+            let mut gen_xe2 = build_case(DynPairCase::GenericOverlap);
+            let mut gen_nv = build_case(DynPairCase::GenericOverlap);
+            {
+                let _g = Xe2OptHostGuard::xe2();
+                gen_xe2.optimise_with_limits(RAW_FUSE | BOUNDED_BIAS | DEAD, LIMITS);
+            }
+            {
+                let _g = Xe2OptHostGuard::excluded_nv();
+                gen_nv.optimise_with_limits(RAW_FUSE | BOUNDED_BIAS | DEAD, LIMITS);
+            }
+            assert_eq!(gen_xe2.write(), gen_nv.write());
+            assert_eq!(
+                raw_loads_in(&gen_xe2, 0).iter().filter(|l| l.1 == 3).count(),
+                1,
+                "existing generic BOUNDED_BIAS fusion must still run without local FOLD"
+            );
+        }
+        // (iii) Global `FOLD` OFF (`Some(ALL & !FOLD)`), local `FOLD` ON (`FOLD | RAW_FUSE | BOUNDED_BIAS | DEAD`):
+        //       S1.7 must refuse with 0-byte delta vs excluded host.
+        {
+            let mut xe2 = build_case(DynPairCase::AtThreshold);
+            let mut nv = build_case(DynPairCase::AtThreshold);
+            {
+                let _g = Xe2OptHostGuard::set(
+                    false,
+                    false,
+                    true,
+                    false,
+                    16,
+                    crate::emit::INTEL_WAVE16_AGNOSTIC,
+                    Some(ALL & !FOLD),
+                );
+                xe2.optimise_with_limits(FOLD | RAW_FUSE | BOUNDED_BIAS | DEAD, LIMITS);
+            }
+            {
+                let _g = Xe2OptHostGuard::set(
+                    false,
+                    false,
+                    false,
+                    false,
+                    32,
+                    0,
+                    Some(ALL & !FOLD),
+                );
+                nv.optimise_with_limits(FOLD | RAW_FUSE | BOUNDED_BIAS | DEAD, LIMITS);
+            }
+            assert_eq!(
+                xe2.write(),
+                nv.write(),
+                "global FOLD OFF with local FOLD ON must refuse S1.7"
+            );
+            assert_eq!(raw_loads_in(&xe2, 0).len(), 5);
+        }
+
         // 4. Excluded-host 0-byte identity across Alchemist, NVIDIA, AMD Wave64, Wine,
         // unknown capabilities, and FOLD=0 (without mutating process-wide heap limits).
         let run_host = |amd, amd_w, intel_w, xe_hpg, min_w, forms, opt_bits, fold_on| -> Vec<u8> {
             let mut m = build_case(DynPairCase::AtThreshold);
             let _g = Xe2OptHostGuard::set(amd, amd_w, intel_w, xe_hpg, min_w, forms, opt_bits);
-            let pre = if fold_on { ALL & !DEAD } else { ALL & !(FOLD | DEAD) };
-            m.optimise(pre);
-            let effects = m.effects();
-            m.fuse_raw_loads(&effects, Some(LIMITS));
-            m.optimise(DEAD);
+            let passes = if fold_on {
+                ALL | RAW_FUSE | BOUNDED_BIAS
+            } else {
+                (ALL & !FOLD) | RAW_FUSE | BOUNDED_BIAS
+            };
+            m.optimise_with_limits(passes, LIMITS);
             m.write()
         };
         let nv_base = run_host(false, false, false, false, 32, 0, Some(ALL), true);
@@ -10498,6 +11180,7 @@ mod tests {
             CrossBlockCompare,    // REJECT: compare in entry block, Select in block 1
             NoBinaryDecl,         // REJECT: no existing dx.op.binary.i32 declaration
             NonRawConsumer,       // REJECT: feeds UAV store data, not a raw SRV load address
+            DeadExtract,          // REJECT (P1-F): reachable dead extract of raw load, independent live store
             PostS17MixedBlock,    // POSITIVE: S1.7 dynamic pair preserved + residual load -> UMax
         }
 
@@ -10607,6 +11290,11 @@ mod tests {
 
             let out = if matches!(case, UmaxCase::NonRawConsumer) {
                 sel
+            } else if matches!(case, UmaxCase::DeadExtract) {
+                // Reachable raw load with a syntactic extract whose result is discarded;
+                // keep an independent live store of `o`.
+                let _dead_x = dword(&mut s, h, sel);
+                o
             } else {
                 let x = dword(&mut s, h, sel);
                 let x = s.m.bin(b, Bin::Xor, x, extra_xor);
@@ -10630,12 +11318,7 @@ mod tests {
                 if matches!(case, UmaxCase::PostS17MixedBlock) {
                     // Run exact post-RAW_FUSE + UMIN_FOLD + S1.2 + DEAD pipeline with explicit
                     // `LIMITS` (no process-wide heap limit mutation, race-free under parallel tests).
-                    m.optimise(ALL & !DEAD);
-                    let effects = m.effects();
-                    m.fuse_raw_loads(&effects, Some(LIMITS));
-                    m.fold_bounded_umins();
-                    m.fold_residual_carry_umax();
-                    m.optimise(DEAD);
+                    m.optimise_with_limits(ALL | RAW_FUSE | BOUNDED_BIAS | UMIN_FOLD, LIMITS);
                 } else {
                     m.optimise(ALL | RAW_FUSE | UMIN_FOLD);
                 }
@@ -10697,6 +11380,38 @@ mod tests {
                     "NoBinaryDecl must NEVER synthesize dx.op.binary.i32"
                 );
             }
+        }
+
+        // P1-F: `FOLD | RAW_FUSE` without `DEAD` must NOT rewrite residual carry or silently run
+        // DCE, and a reachable dead raw-load extract must NOT qualify before DCE!
+        {
+            let mut xe2_nodead = build_umax_case(UmaxCase::SurvivingUnbounded);
+            let mut nv_nodead = build_umax_case(UmaxCase::SurvivingUnbounded);
+            {
+                let _g = Xe2OptHostGuard::xe2();
+                xe2_nodead.optimise(FOLD | RAW_FUSE);
+            }
+            {
+                let _g = Xe2OptHostGuard::excluded_nv();
+                nv_nodead.optimise(FOLD | RAW_FUSE);
+            }
+            assert_eq!(
+                xe2_nodead.write(),
+                nv_nodead.write(),
+                "FOLD | RAW_FUSE without DEAD must refuse S1.2 residual UMax"
+            );
+            assert_eq!(count_iult_and_umax(&xe2_nodead), (1, 0));
+
+            let mut dead_m = build_umax_case(UmaxCase::DeadExtract);
+            let changed = {
+                let _g = Xe2OptHostGuard::xe2();
+                dead_m.fold_residual_carry_umax()
+            };
+            assert!(
+                !changed,
+                "reachable dead raw-load extract must not qualify for S1.2 residual UMax"
+            );
+            assert_eq!(count_iult_and_umax(&dead_m), (1, 0));
         }
 
         // Excluded-host 0-byte identity across Alchemist, NVIDIA, AMD Wave64, Wine,
