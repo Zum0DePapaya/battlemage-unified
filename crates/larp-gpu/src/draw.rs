@@ -782,6 +782,48 @@ struct Memo {
     frame: u64,
 }
 
+/// Host copy answered by [`Memo::find`]: borrowed without refcount traffic
+/// from the immortal fed heap (`crate::heapfeed::copy_holding`), or an owned
+/// handle from the draw memo / shadow table.
+enum FoundShadow<T: 'static = crate::shadow::Shadow> {
+    Fed(&'static std::sync::Arc<T>),
+    Held(std::sync::Arc<T>),
+}
+
+impl<T: 'static> std::ops::Deref for FoundShadow<T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &T {
+        self.as_arc()
+    }
+}
+
+impl<T: 'static> FoundShadow<T> {
+    #[inline]
+    fn as_arc(&self) -> &std::sync::Arc<T> {
+        match self {
+            Self::Fed(s) => s,
+            Self::Held(s) => s,
+        }
+    }
+
+    #[inline]
+    fn into_arc(self) -> std::sync::Arc<T> {
+        match self {
+            Self::Fed(s) => std::sync::Arc::clone(s),
+            Self::Held(s) => s,
+        }
+    }
+}
+
+impl FoundShadow {
+    #[inline]
+    fn refresh(&self, list: &HostList, address: u64, len: u64, ask: Ask) {
+        self.as_arc().refresh(list, address, len, ask);
+    }
+}
+
 impl Memo {
     fn clear(&mut self) {
         if self.filled > 0 {
@@ -793,7 +835,7 @@ impl Memo {
     /// The copy `crate::shadow::find(address, len)` gives now: kept, or
     /// found and kept.
     #[track_caller]
-    fn find(&mut self, address: u64, len: u64, asker: Asker) -> Option<std::sync::Arc<crate::shadow::Shadow>> {
+    fn find(&mut self, address: u64, len: u64, asker: Asker) -> Option<FoundShadow> {
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
         #[cfg(not(feature = "diagnostics"))]
@@ -818,7 +860,7 @@ impl Memo {
                     fresh.as_ref().map(|f| (f, address, len)),
                 );
             }
-            return Some(fed.clone());
+            return Some(FoundShadow::Fed(fed));
         }
         // Before the find: a change it does not see moves the count after.
         let seq = crate::descriptor::stage::seq();
@@ -853,7 +895,7 @@ impl Memo {
                 );
             }
             shadow.used_again();
-            return Some(shadow.clone());
+            return Some(FoundShadow::Held(shadow.clone()));
         }
         #[cfg(feature = "diagnostics")]
         drawstat::add(
@@ -870,7 +912,7 @@ impl Memo {
             }
             self.slots[i] = Some((address, len, shadow.clone()));
         }
-        found
+        found.map(FoundShadow::Held)
     }
 }
 
@@ -1799,15 +1841,15 @@ fn table_constants(
         && crate::host::flights_write(address as usize, address as usize + size as usize)
         && let Some(shadow) = memo.find(address, u64::from(size), Asker::Constants)
         && !shadow.writes_stay()
-        && crate::host::flights_write_only(&shadow, address as usize, address as usize + size as usize)
-        && let Some(at) = on_card(&shadow, 0)
+        && crate::host::flights_write_only(shadow.as_arc(), address as usize, address as usize + size as usize)
+        && let Some(at) = on_card(shadow.as_arc(), 0)
     {
         return Some(at);
     }
     if (crate::regions::owned(address as usize, size as usize) || crate::pieces::holds(address, u64::from(size)))
         && let Some(shadow) = memo.find(address, u64::from(size), Asker::Constants)
         && shadow.owned()
-        && let Some(at) = on_card(&shadow, 3)
+        && let Some(at) = on_card(shadow.as_arc(), 3)
     {
         return Some(at);
     }
@@ -2311,7 +2353,7 @@ fn root_view(list: &HostList, memo: &mut Memo, address: u64, size: u64) -> Optio
     // stands.
     if shadow.owned() {
         shadow.refresh(list, address, len, ask);
-        if let Some(gpu) = list.card_constants(&shadow, address, len) {
+        if let Some(gpu) = list.card_constants(shadow.as_arc(), address, len) {
             crate::host::CARD_CONSTANTS[6].fetch_add(1, Ordering::Relaxed);
             return Some(gpu);
         }
@@ -2332,7 +2374,7 @@ fn view_bias(
     roots: &[Root],
     blocks: &[UploadBlock],
     slot: u8,
-    find: impl FnOnce(u64) -> Option<std::sync::Arc<crate::shadow::Shadow>>,
+    find: impl FnOnce(u64) -> Option<FoundShadow>,
 ) -> u32 {
     let Some(&Root::View(address, _)) = roots.get(usize::from(slot)) else {
         return 0;
@@ -3828,7 +3870,7 @@ impl State {
             // ([`view_bias`]; a bind takes it with the list's memo,
             // `State::bind`.)
             return view_bias(self.roots_ref(compute), &self.upload_blocks, slot, |a| {
-                crate::descriptor::host::find_in_list(a, 1)
+                crate::descriptor::host::find_in_list(a, 1).map(FoundShadow::Held)
             });
         }
         if kind.wrapping_sub(larp_shader::emit::sites::USER_RTAS) < u32::from(larp_shader::emit::sites::RTAS_VIEWS) {
@@ -4027,7 +4069,7 @@ impl State {
                     StrideInBytes: v.stride,
                 };
                 self.input_copies
-                    .push((false, shadow, v.address, u64::from(size)));
+                    .push((false, shadow.into_arc(), v.address, u64::from(size)));
             }
             // SAFETY: an open list; the views name live host buffers.
             unsafe {
@@ -4071,7 +4113,7 @@ impl State {
             // SAFETY: an open list; the view names a live host buffer.
             unsafe { l.IASetIndexBuffer(Some(&view)) };
             self.input_copies
-                .push((true, shadow, v.address, u64::from(size)));
+                .push((true, shadow.into_arc(), v.address, u64::from(size)));
             self.input_index = Some(index_key);
         }
         true
@@ -4725,7 +4767,7 @@ impl State {
                 null(buffer_null::NO_COPY);
                 return None;
             };
-            refresh_root_srv(list, &s, address, size, s.left(address));
+            refresh_root_srv(list, s.as_arc(), address, size, s.left(address));
             // SAFETY: a live buffer.
             let base = unsafe { s.buffer.GetGPUVirtualAddress() };
             (s.gpu(address), s.gpu(address) - base)
@@ -10665,6 +10707,36 @@ fn xe_lpg_indirect_args_barrier_gates_strictly_to_intel_0x7dxx() {
             "{label} must NOT enable Xe-LPG indirect args barrier"
         );
     }
+}
+
+#[test]
+fn found_shadow_fed_borrows_without_cloning_and_held_moves_without_cloning() {
+    use std::sync::{Arc, OnceLock};
+
+    static FED: OnceLock<Arc<u32>> = OnceLock::new();
+    let fed_arc = FED.get_or_init(|| Arc::new(42));
+    let base_count = Arc::strong_count(fed_arc);
+
+    let borrowed: FoundShadow<u32> = FoundShadow::Fed(fed_arc);
+    assert_eq!(*borrowed, 42);
+    assert!(Arc::ptr_eq(borrowed.as_arc(), fed_arc));
+    assert_eq!(Arc::strong_count(fed_arc), base_count);
+
+    let cloned = borrowed.into_arc();
+    assert!(Arc::ptr_eq(&cloned, fed_arc));
+    assert_eq!(Arc::strong_count(fed_arc), base_count + 1);
+    drop(cloned);
+    assert_eq!(Arc::strong_count(fed_arc), base_count);
+
+    let owned = Arc::new(7u32);
+    let owned_ptr = Arc::as_ptr(&owned);
+    assert_eq!(Arc::strong_count(&owned), 1);
+    let held: FoundShadow<u32> = FoundShadow::Held(owned);
+    assert_eq!(*held, 7);
+    assert_eq!(Arc::strong_count(held.as_arc()), 1);
+    let moved = held.into_arc();
+    assert_eq!(Arc::as_ptr(&moved), owned_ptr);
+    assert_eq!(Arc::strong_count(&moved), 1);
 }
 
 #[test]

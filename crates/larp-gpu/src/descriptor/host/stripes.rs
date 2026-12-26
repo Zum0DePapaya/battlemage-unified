@@ -1,6 +1,30 @@
-//! LARP_DESCRIPTOR_STRIPES selects the mapping once per heap. The default keeps the
-//! original 64 low-bit locks. Modes 1 and 2 hash the slot into at most 1024 and
-//! 16384 cache-line-sized locks respectively (64 KiB and 1 MiB per large heap).
+//! LARP_DESCRIPTOR_STRIPES selects the mapping once per heap. Native Windows
+//! Intel Arc B580 (`0xe20b`) defaults to mode 1 (at most 1024 hashed stripes,
+//! 64 KiB max per large heap); every other host keeps the original 64 low-bit
+//! locks (mode 0). Mode 2 hashes into at most 16384 cache-line-sized locks
+//! (1 MiB per large heap).
+
+/// Selects the descriptor stripe mode for a new `HostHeap`.
+///
+/// Explicit `LARP_DESCRIPTOR_STRIPES` values that parse as `u8` always win
+/// (including `"0"`). Otherwise native Windows Intel Arc B580 (`0xe20b`)
+/// defaults to mode `1`; every other host (NVIDIA, AMD, Alchemist, Intel UMA,
+/// unknown device ID `0`, and Wine) stays at mode `0`.
+pub(super) fn default_stripes_mode(
+    env_override: Option<&str>,
+    on_wine: bool,
+    is_intel: bool,
+    device_id: u32,
+) -> u8 {
+    if let Some(mode) = env_override.and_then(|v| v.parse::<u8>().ok()) {
+        return mode;
+    }
+    if !on_wine && is_intel && device_id == 0xe20b {
+        1
+    } else {
+        0
+    }
+}
 
 // Adapted from Darner 710852a (descriptor/host.rs), based on ReVIctory
 // 74ff043. The mapping is fixed for each heap's entire lifetime. Every
@@ -64,6 +88,41 @@ mod tests {
                 .len()
                 > 200
         );
+    }
+
+    #[test]
+    fn default_stripes_mode_gates_strictly_to_native_b580_and_honors_overrides() {
+        // Native Windows Intel Arc B580 defaults to mode 1 (1024 hashed stripes).
+        assert_eq!(default_stripes_mode(None, false, true, 0xe20b), 1);
+
+        // Non-B580 hosts and Wine stay on mode 0 (64 low-bit stripes).
+        for (label, on_wine, is_intel, dev) in [
+            ("NVIDIA RTX 5060", false, false, 0x2d04),
+            ("AMD RDNA 3", false, false, 0x744c),
+            ("Intel Alchemist A770", false, true, 0x56a0),
+            ("Intel Xe-LPG UMA", false, true, 0x7d55),
+            ("Intel B390 Xe3 UMA", false, true, 0xb080),
+            ("Intel 130V Lunar Lake UMA", false, true, 0x64a0),
+            ("Intel unknown device id", false, true, 0),
+            ("Intel B580 on Wine", true, true, 0xe20b),
+            ("non-Intel 0xe20b", false, false, 0xe20b),
+        ] {
+            assert_eq!(
+                default_stripes_mode(None, on_wine, is_intel, dev),
+                0,
+                "{label} must keep default mode 0"
+            );
+        }
+
+        // Explicit env overrides win everywhere, including "0" on B580.
+        assert_eq!(default_stripes_mode(Some("0"), false, true, 0xe20b), 0);
+        assert_eq!(default_stripes_mode(Some("1"), false, false, 0x2d04), 1);
+        assert_eq!(default_stripes_mode(Some("2"), false, true, 0xe20b), 2);
+        assert_eq!(default_stripes_mode(Some("2"), true, true, 0xe20b), 2);
+
+        // Unparseable env values fall back to the host default.
+        assert_eq!(default_stripes_mode(Some("invalid"), false, true, 0xe20b), 1);
+        assert_eq!(default_stripes_mode(Some("invalid"), false, false, 0x2d04), 0);
     }
 
     #[test]

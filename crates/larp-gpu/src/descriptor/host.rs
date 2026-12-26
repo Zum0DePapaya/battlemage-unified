@@ -627,10 +627,13 @@ impl HostHeap {
         }
         // The dynamic slots that are never handed out.
         let fixed = if cfg!(feature = "diagnostics") && larp_shader::emit::loop_report() { 2 } else { 1 };
-        let mode = std::env::var("LARP_DESCRIPTOR_STRIPES")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0);
+        let env_override = std::env::var("LARP_DESCRIPTOR_STRIPES").ok();
+        let mode = stripes::default_stripes_mode(
+            env_override.as_deref(),
+            crate::host::on_wine(),
+            crate::host::is_intel(),
+            crate::host::host_device_id(),
+        );
         let stripes = Stripes::new(count as usize, mode);
         let h = HostHeap {
             heap,

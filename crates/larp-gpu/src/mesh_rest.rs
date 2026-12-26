@@ -49,6 +49,15 @@ pub(crate) fn note_mesh_bind() {
     COUNTS[0].fetch_add(1, Ordering::Relaxed);
 }
 
+/// Records a mesh pipeline bind only when `mode` is enabled, skipping the
+/// atomic RMW completely when [`Mode::Off`].
+#[inline]
+pub(crate) fn note_mesh_bind_for(mode: Mode) {
+    if mode != Mode::Off {
+        note_mesh_bind();
+    }
+}
+
 /// The command-list guard took a rest (`HostList::guard`).
 pub(crate) fn note_guarded() {
     MORE[GUARDED].fetch_add(1, Ordering::Relaxed);
@@ -537,6 +546,18 @@ mod tests {
         assert!(run_for(Some("1"), false, false, Mode::Sig));
         assert!(run_for(Some("on"), false, false, Mode::Pso));
         assert!(!run_for(Some("1"), false, false, Mode::Bind));
+    }
+
+    #[test]
+    fn note_mesh_bind_for_skips_off_and_counts_enabled_modes() {
+        let before = COUNTS[0].load(Ordering::Relaxed);
+        note_mesh_bind_for(Mode::Off);
+        assert_eq!(COUNTS[0].load(Ordering::Relaxed), before);
+
+        for (step, mode) in [Mode::Bind, Mode::Draw, Mode::Pso, Mode::Sig].into_iter().enumerate() {
+            note_mesh_bind_for(mode);
+            assert_eq!(COUNTS[0].load(Ordering::Relaxed), before + step as u64 + 1);
+        }
     }
 
     #[test]

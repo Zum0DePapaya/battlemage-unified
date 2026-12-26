@@ -71,10 +71,21 @@ pub(crate) fn writes(state: u32) -> bool {
 /// sent in that frame: counted once the submission has run ([`ran`]).
 pub(crate) struct Back(Arc<buffers::Kept>, u64);
 
-/// Whether an `Arc` in `items[index]` is the first occurrence of that allocation.
-fn first_pointer<T>(items: &[T], index: usize, pointer: impl Fn(&T) -> usize) -> bool {
-    let current = pointer(&items[index]);
-    !items[..index].iter().any(|item| pointer(item) == current)
+/// Calls `visit(index, item)` once for the first occurrence of each distinct
+/// pointer returned by `pointer`, preserving the original slice order in O(n).
+#[inline]
+fn visit_first_pointers<T>(
+    items: &[T],
+    pointer: impl Fn(&T) -> usize,
+    mut visit: impl FnMut(usize, &T),
+) {
+    let mut seen = std::collections::HashSet::with_capacity(items.len());
+    for (i, item) in items.iter().enumerate() {
+        if !seen.insert(pointer(item)) {
+            continue;
+        }
+        visit(i, item);
+    }
 }
 
 // ----- Counts -----
@@ -368,17 +379,14 @@ pub(crate) fn behind_on(
     let mut from = Vec::new();
     let mut hop_to = Vec::new();
     let mut hop_from = Vec::new();
-    for (i, (_, copy)) in kept.iter().enumerate() {
-        if !first_pointer(&kept, i, |(_, copy)| Arc::as_ptr(copy) as usize) {
-            continue;
-        }
+    visit_first_pointers(&kept, |(_, copy)| Arc::as_ptr(copy) as usize, |i, (_, copy)| {
         if engine_copy && eligible[i] {
             let (there, back) = brackets[i].take().unwrap_or_default();
             // A texture read on the copy queue crosses engines even if already COMMON.
             moved.push(Arc::as_ptr(copy) as usize);
             hop_to.extend(there);
             hop_from.extend(back);
-            continue;
+            return;
         }
         let (there, back) = crate::barriers::bracket(copy, crate::barriers::ACCESS_COPY_SOURCE);
         if !there.is_empty() {
@@ -390,7 +398,7 @@ pub(crate) fn behind_on(
         scope.push((Arc::as_ptr(copy) as usize, before_none, after_none));
         to.extend(there);
         from.extend(back);
-    }
+    });
     let list = last.record_behind(|list| {
         // The textures are live (the runs and the work hold them).
         crate::barriers::record_textures(list, &hop_to);
@@ -569,17 +577,29 @@ pub(crate) fn report(frames: f64) {
 
 #[cfg(test)]
 mod source_dedup_tests {
-    use super::first_pointer;
+    use super::visit_first_pointers;
     use std::sync::Arc;
 
     #[test]
-    fn first_pointer_skips_only_prior_occurrences_of_the_same_allocation() {
-        let shared = Arc::new(1u8);
-        let items = vec![(0, shared.clone()), (1, Arc::new(2)), (2, shared.clone())];
-        let pointer = |item: &(u8, Arc<u8>)| Arc::as_ptr(&item.1) as usize;
+    fn visit_first_pointers_preserves_first_occurrence_order_and_skips_duplicates() {
+        let a = Arc::new(10u8);
+        let b = Arc::new(20u8);
+        let c = Arc::new(30u8);
+        let items = vec![
+            (0, a.clone()),
+            (1, b.clone()),
+            (2, a.clone()),
+            (3, c.clone()),
+            (4, b.clone()),
+            (5, a.clone()),
+            (6, c.clone()),
+        ];
 
-        assert!(first_pointer(&items, 0, pointer));
-        assert!(first_pointer(&items, 1, pointer));
-        assert!(!first_pointer(&items, 2, pointer));
+        let mut visited = Vec::new();
+        visit_first_pointers(&items, |(_, arc)| Arc::as_ptr(arc) as usize, |i, (tag, arc)| {
+            visited.push((i, *tag, **arc));
+        });
+
+        assert_eq!(visited, vec![(0, 0, 10), (1, 1, 20), (3, 3, 30)]);
     }
 }

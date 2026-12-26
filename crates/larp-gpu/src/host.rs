@@ -19044,8 +19044,9 @@ impl HostList {
     /// A mesh pipeline was just bound on this list (`crate::mesh_rest`).
     /// Re-binding the same pipeline preserves `mesh_drawn`.
     pub(crate) fn mesh_bound(&self, pso: usize, root: usize) {
-        crate::mesh_rest::note_mesh_bind();
-        if crate::mesh_rest::mode() != crate::mesh_rest::Mode::Off {
+        let mode = crate::mesh_rest::mode();
+        if mode != crate::mesh_rest::Mode::Off {
+            crate::mesh_rest::note_mesh_bind_for(mode);
             let again = self.mesh_bound.load(Ordering::Relaxed)
                 && self.mesh_pipeline.load(Ordering::Relaxed) == pso;
             if !again {
