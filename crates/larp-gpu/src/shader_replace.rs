@@ -2876,4 +2876,92 @@ mod shadow_ray_tile_sync_tests {
             assert_eq!(src.matches(new).count(), expected, "{file} clipped prefix count");
         }
     }
+
+    #[test]
+    fn fog_two_wave_contract() {
+        // SLM savings: g_meet[2][16][8] (1024 B) -> g_meet[2][2][8] (128 B) = 896 B saved.
+        let old_bytes = 2usize * 16 * 8 * 4;
+        let new_bytes = 2usize * 2 * 8 * 4;
+        assert_eq!(old_bytes - new_bytes, 896);
+
+        // Two-wave meeting/reduction oracle across both leader orders, alternating sets,
+        // partial masks, and empty contributions.
+        let run_meetings = |leader_order: [usize; 2]| {
+            let mut g_meet = [[[0u32; 8]; 2]; 2];
+            let mut meet_set = 0usize;
+            let mut next_set = || {
+                let m = meet_set;
+                meet_set ^= 1;
+                m
+            };
+
+            // Meeting 0 (set 0): partial masks in both waves for meet_minmax + meet_any.
+            let m0 = next_set();
+            let wave_vals: [(bool, u32, u32); 2] = [(true, 17, 42), (true, 9, 100)];
+            for &w in &leader_order {
+                let (any, lo, hi) = wave_vals[w];
+                g_meet[m0][w][0] = u32::from(any);
+                g_meet[m0][w][1] = lo;
+                g_meet[m0][w][2] = hi;
+            }
+            let any = (0..2).fold(0u32, |a, k| a | g_meet[m0][k][0]) != 0;
+            let lo = (0..2).fold(u32::MAX, |a, k| a.min(g_meet[m0][k][1]));
+            let hi = (0..2).fold(0u32, |a, k| a.max(g_meet[m0][k][2]));
+            assert!(any);
+            assert_eq!((lo, hi), (9, 100));
+
+            // Meeting 1 (set 1): empty wave 0, active wave 1 for meet_sums (wave 0 + wave 1 order).
+            let m1 = next_set();
+            assert_ne!(m0, m1);
+            let sums: [([f32; 3], [f32; 3], u32); 2] = [
+                ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0], 0),
+                ([1.5, 2.25, 3.75], [0.5, 0.25, 0.125], 11),
+            ];
+            for &w in &leader_order {
+                let (s, t, n) = sums[w];
+                g_meet[m1][w][0] = s[0].to_bits();
+                g_meet[m1][w][1] = s[1].to_bits();
+                g_meet[m1][w][2] = s[2].to_bits();
+                g_meet[m1][w][3] = t[0].to_bits();
+                g_meet[m1][w][4] = t[1].to_bits();
+                g_meet[m1][w][5] = t[2].to_bits();
+                g_meet[m1][w][6] = n;
+            }
+            let sum_s: [f32; 3] = std::array::from_fn(|c| {
+                f32::from_bits(g_meet[m1][0][c]) + f32::from_bits(g_meet[m1][1][c])
+            });
+            let sum_t: [f32; 3] = std::array::from_fn(|c| {
+                f32::from_bits(g_meet[m1][0][3 + c]) + f32::from_bits(g_meet[m1][1][3 + c])
+            });
+            let count = g_meet[m1][0][6] + g_meet[m1][1][6];
+            assert_eq!(sum_s, [1.5, 2.25, 3.75]);
+            assert_eq!(sum_t, [0.5, 0.25, 0.125]);
+            assert_eq!(count, 11);
+
+            // Meeting 2 (reuses set 0): both waves empty.
+            let m2 = next_set();
+            assert_eq!(m2, m0);
+            for &w in &leader_order {
+                g_meet[m2][w][0] = 0;
+            }
+            assert_eq!(g_meet[m2][0][0] + g_meet[m2][1][0], 0);
+        };
+        run_meetings([0, 1]);
+        run_meetings([1, 0]);
+
+        // Source contract on all three fog compute shaders.
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+        for file in [
+            "926c46bab3b86bd6.compute.hlsl",
+            "6871d6e4b3ac9a10.compute.hlsl",
+            "a10179ab7eda0dc3.compute.hlsl",
+        ] {
+            let src = std::fs::read_to_string(dir.join(file)).expect(file);
+            assert!(src.contains("static const uint MAX_WAVES = 2u;"), "{file} MAX_WAVES != 2u");
+            assert!(!src.contains("static const uint MAX_WAVES = 16u;"), "{file} still has 16u");
+            assert!(src.contains("groupshared uint g_meet[2][MAX_WAVES][8];"), "{file} g_meet layout");
+            assert!(src.contains("[WaveSize(32)]"), "{file} missing [WaveSize(32)]");
+            assert!(src.contains("[numthreads(64, 1, 1)]"), "{file} missing [numthreads(64, 1, 1)]");
+        }
+    }
 }

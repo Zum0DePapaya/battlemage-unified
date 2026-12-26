@@ -427,7 +427,100 @@ fn replacements() {
         failed.extend(compile_failed.into_iter().map(|(_, e)| e));
     }
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
+    fog_two_wave_contract(&expected_dxil);
     prune_stale_dxil(&out, &expected_dxil);
+}
+
+/// Pinned two-wave fog compute shaders (`MAX_WAVES = 2u` in `g_meet[2][MAX_WAVES][8]`).
+/// Every compiled variant must declare `[WaveSize(32)]` (`PSV0` wave lanes `(32, 32)`)
+/// and `[numthreads(64, 1, 1)]` so a missing pin can never silently compile for SIMD16.
+const FOG_TWO_WAVE_SHADERS: [&str; 3] = [
+    "926c46bab3b86bd6.compute.dxil",
+    "6871d6e4b3ac9a10.compute.dxil",
+    "a10179ab7eda0dc3.compute.dxil",
+];
+
+fn psv0_compute_contract(dxil: &[u8]) -> Result<(u8, (u32, u32), (u32, u32, u32)), String> {
+    let u32_at = |buf: &[u8], off: usize| -> Result<u32, String> {
+        buf.get(off..off + 4)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+            .ok_or_else(|| format!("truncated DXBC/PSV0 at offset {off}"))
+    };
+    if dxil.get(0..4) != Some(b"DXBC") {
+        return Err("missing DXBC header".to_owned());
+    }
+    let part_count = u32_at(dxil, 28)? as usize;
+    let mut psv: Option<&[u8]> = None;
+    for i in 0..part_count {
+        let off = u32_at(dxil, 32 + i * 4)? as usize;
+        let fourcc = dxil.get(off..off + 4).ok_or("truncated part header")?;
+        let size = u32_at(dxil, off + 4)? as usize;
+        if fourcc == b"PSV0" {
+            psv = Some(dxil.get(off + 8..off + 8 + size).ok_or("truncated PSV0 payload")?);
+            break;
+        }
+    }
+    let psv = psv.ok_or("missing PSV0 part")?;
+    let info_size = u32_at(psv, 0)? as usize;
+    if info_size < 48 || psv.len() < 4 + info_size {
+        return Err(format!("PSV0 runtime info too short ({info_size} bytes; need >= 48 for PSV2)"));
+    }
+    let info = &psv[4..4 + info_size];
+    let wave = (u32_at(info, 16)?, u32_at(info, 20)?);
+    let stage = info[24];
+    let threads = (u32_at(info, 36)?, u32_at(info, 40)?, u32_at(info, 44)?);
+    Ok((stage, wave, threads))
+}
+
+fn fog_two_wave_contract(expected: &HashSet<PathBuf>) {
+    let mut checked: Vec<PathBuf> = expected
+        .iter()
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| FOG_TWO_WAVE_SHADERS.contains(&n))
+        })
+        .cloned()
+        .collect();
+    checked.sort();
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut errors: Vec<String> = Vec::new();
+    for path in &checked {
+        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+            for &expected_name in &FOG_TWO_WAVE_SHADERS {
+                if name == expected_name {
+                    seen.insert(expected_name);
+                }
+            }
+        }
+        let bytes = match std::fs::read(path) {
+            Ok(b) => b,
+            Err(e) => {
+                errors.push(format!("{}: read failed: {e}", path.display()));
+                continue;
+            }
+        };
+        match psv0_compute_contract(&bytes) {
+            Ok((5, (32, 32), (64, 1, 1))) => {}
+            Ok((stage, wave, threads)) => {
+                errors.push(format!(
+                    "{}: fog_two_wave_contract violation: stage={stage} wave={wave:?} numthreads={threads:?} (required compute stage=5, WaveSize=(32, 32), numthreads=(64, 1, 1))",
+                    path.display()
+                ));
+            }
+            Err(e) => errors.push(format!("{}: {e}", path.display())),
+        }
+    }
+    for name in FOG_TWO_WAVE_SHADERS {
+        if !seen.contains(name) {
+            errors.push(format!("missing expected fog shader variant for {name}"));
+        }
+    }
+    assert!(
+        errors.is_empty(),
+        "fog_two_wave_contract failed:\n{}",
+        errors.join("\n")
+    );
 }
 
 fn prune_stale_dxil(dir: &Path, expected: &HashSet<PathBuf>) {

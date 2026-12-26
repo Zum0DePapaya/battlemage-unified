@@ -316,7 +316,7 @@ void views_init()
 // its own dwords, one barrier, every thread reads them all. Two sets used in turn: a set is written again
 // only two meetings later, after the barrier of the meeting between, so every thread has read it by then.
 // Every meeting is reached by every thread of the group (uniform control flow).
-static const uint MAX_WAVES = 16u;                                // 64 threads, waves of 4 lanes or more
+static const uint MAX_WAVES = 2u;                                 // 64 threads, pinned [WaveSize(32)] => 2 waves
 groupshared uint g_lds0;
 groupshared uint g_meet[2][MAX_WAVES][8];
 groupshared uint g_count;
