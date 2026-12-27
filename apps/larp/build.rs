@@ -150,7 +150,11 @@ fn native_matmul(path: &Path) -> bool {
 fn intel_hpg_only(path: &Path) -> bool {
     matches!(
         path.file_name().and_then(|s| s.to_str()),
-        Some("2cc4c197ee29e291.compute.hlsl")
+        Some(
+            "2cc4c197ee29e291.compute.hlsl"
+                | "d3e5b737ea7cc150.compute.hlsl"
+                | "55d2bce91ec9abcc.compute.hlsl"
+        )
     )
 }
 

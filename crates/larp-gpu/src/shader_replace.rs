@@ -315,7 +315,11 @@ fn intel_hardware_variant(hash: &str) -> bool {
 /// with `table_atomics` enabled, regardless of directory placement so a
 /// flattened/misplaced root or `intel/` copy cannot bypass the HPG gate.
 fn intel_hpg_reserved(hash: &str, stage: &str) -> bool {
-    hash == "2cc4c197ee29e291" && stage == "compute"
+    stage == "compute"
+        && matches!(
+            hash,
+            "2cc4c197ee29e291" | "d3e5b737ea7cc150" | "55d2bce91ec9abcc"
+        )
 }
 
 fn raw_entry(hash: &str, stage: &str) -> Option<&'static File> {
@@ -2995,7 +2999,11 @@ mod shadow_ray_tile_sync_tests {
 
     #[test]
     fn intel_hpg_only_replacement_selection_and_gating() {
-        const H: &str = "2cc4c197ee29e291";
+        const HPG_HASHES: [&str; 3] = [
+            "2cc4c197ee29e291",
+            "d3e5b737ea7cc150",
+            "55d2bce91ec9abcc",
+        ];
         let stub = |path: &str, hpg_only: bool| super::File {
             path: std::path::PathBuf::from(path),
             bytes: Vec::new(),
@@ -3011,55 +3019,93 @@ mod shadow_ray_tile_sync_tests {
             intel_hpg_only: hpg_only,
         };
 
-        let mut hpg_file = stub("intel-hpg/2cc4c197ee29e291.compute.dxil", true);
-        hpg_file.wide = Some(Box::new(stub(
-            "intel-hpg/heap-2097152/2cc4c197ee29e291.compute.dxil",
-            false,
-        )));
+        for hash in HPG_HASHES {
+            let rel_1m = format!("intel-hpg/{hash}.compute.dxil");
+            let rel_2m = format!("intel-hpg/heap-2097152/{hash}.compute.dxil");
+            let mut hpg_file = stub(&rel_1m, true);
+            hpg_file.wide = Some(Box::new(stub(&rel_2m, false)));
 
-        // Admitted ONLY when native_intel_xe_hpg && table_atomics (1M and 2M heaps).
-        for guard in [false, true] {
-            let m1 = super::select_variant(H, "compute", &hpg_file, guard, true, true, true, false)
-                .expect("Xe-HPG + table_atomics 1M");
-            assert_eq!(m1.path, std::path::Path::new("intel-hpg/2cc4c197ee29e291.compute.dxil"));
+            // Admitted ONLY when native_intel_xe_hpg && table_atomics (1M and 2M heaps).
+            for guard in [false, true] {
+                let m1 = super::select_variant(hash, "compute", &hpg_file, guard, true, true, true, false)
+                    .expect("Xe-HPG + table_atomics 1M");
+                assert_eq!(m1.path, std::path::Path::new(&rel_1m));
 
-            let m2 = super::select_variant(H, "compute", &hpg_file, guard, true, true, true, true)
-                .expect("Xe-HPG + table_atomics 2M");
-            assert_eq!(
-                m2.path,
-                std::path::Path::new("intel-hpg/heap-2097152/2cc4c197ee29e291.compute.dxil")
+                let m2 = super::select_variant(hash, "compute", &hpg_file, guard, true, true, true, true)
+                    .expect("Xe-HPG + table_atomics 2M");
+                assert_eq!(m2.path, std::path::Path::new(&rel_2m));
+            }
+
+            // Missing wide variant on 2M heap returns None (safe fallback to translation).
+            let hpg_no_wide = stub(&rel_1m, true);
+            assert!(
+                super::select_variant(hash, "compute", &hpg_no_wide, true, true, true, true, true).is_none(),
+                "{hash}: missing 2M wide variant must fail closed"
             );
-        }
 
-        // Missing wide variant on 2M heap returns None (safe fallback to translation).
-        let hpg_no_wide = stub("intel-hpg/2cc4c197ee29e291.compute.dxil", true);
-        assert!(super::select_variant(H, "compute", &hpg_no_wide, true, true, true, true, true).is_none());
+            // Excluded hosts and disabled table_atomics MUST return None (both 1M and 2M).
+            for &(label, guard, native_intel, native_hpg, table_atomics) in &[
+                ("B580/B570/UMA (Intel non-HPG)", true, true, false, true),
+                ("B580/B570/UMA guard=false", false, true, false, true),
+                ("NVIDIA", false, false, false, false),
+                ("NVIDIA forced guard", true, false, false, true),
+                ("AMD", false, false, false, false),
+                ("Wine", true, false, false, true),
+                ("Xe-HPG with LARP_TABLE_ATOMICS=0", true, true, true, false),
+            ] {
+                for wide_heap in [false, true] {
+                    assert!(
+                        super::select_variant(
+                            hash,
+                            "compute",
+                            &hpg_file,
+                            guard,
+                            native_intel,
+                            native_hpg,
+                            table_atomics,
+                            wide_heap,
+                        )
+                        .is_none(),
+                        "{hash} / {label} (wide_heap={wide_heap}) must reject intel_hpg_only replacement"
+                    );
+                }
+            }
 
-        // Excluded hosts and disabled table_atomics MUST return None (both 1M and 2M).
-        for &(label, guard, native_intel, native_hpg, table_atomics) in &[
-            ("B580/B570/UMA (Intel non-HPG)", true, true, false, true),
-            ("B580/B570/UMA guard=false", false, true, false, true),
-            ("NVIDIA", false, false, false, false),
-            ("NVIDIA forced guard", true, false, false, true),
-            ("AMD", false, false, false, false),
-            ("Wine", true, false, false, true),
-            ("Xe-HPG with LARP_TABLE_ATOMICS=0", true, true, true, false),
-        ] {
-            for wide_heap in [false, true] {
-                assert!(
-                    super::select_variant(
-                        H,
-                        "compute",
-                        &hpg_file,
-                        guard,
-                        native_intel,
-                        native_hpg,
-                        table_atomics,
-                        wide_heap,
-                    )
-                    .is_none(),
-                    "{label} (wide_heap={wide_heap}) must reject intel_hpg_only replacement"
-                );
+            // `host_build` test helper remains false for `intel_hpg_only`.
+            assert!(super::host_build(&hpg_file, false).is_none());
+            assert!(super::host_build(&hpg_file, true).is_none());
+
+            // Misplaced / flattened root or `intel/` copy (`intel_hpg_only == false`) of reserved hash
+            // MUST be refused on B580, atomics-off, and even Xe-HPG at selection time.
+            for (kind, p1, p2) in [
+                ("root", format!("{hash}.compute.dxil"), format!("heap-2097152/{hash}.compute.dxil")),
+                ("intel", format!("intel/{hash}.compute.dxil"), format!("intel/heap-2097152/{hash}.compute.dxil")),
+            ] {
+                let mut misplaced = stub(&p1, false);
+                misplaced.wide = Some(Box::new(stub(&p2, false)));
+                for &(label, guard, native_intel, native_hpg, table_atomics) in &[
+                    ("B580 misplaced", true, true, false, true),
+                    ("Xe-HPG atomics-off misplaced", true, true, true, false),
+                    ("Xe-HPG atomics-on misplaced", true, true, true, true),
+                    ("NVIDIA misplaced", false, false, false, false),
+                ] {
+                    for wide_heap in [false, true] {
+                        assert!(
+                            super::select_variant(
+                                hash,
+                                "compute",
+                                &misplaced,
+                                guard,
+                                native_intel,
+                                native_hpg,
+                                table_atomics,
+                                wide_heap,
+                            )
+                            .is_none(),
+                            "{hash} / {kind} / {label} (wide_heap={wide_heap}) must refuse misplaced copy"
+                        );
+                    }
+                }
             }
         }
 
@@ -3073,66 +3119,40 @@ mod shadow_ray_tile_sync_tests {
         assert!(!crate::host::is_xe_hpg_device(0x10de, 0x56a0)); // NVIDIA
         assert!(!crate::host::is_xe_hpg_device(0x1002, 0x56a0)); // AMD
 
-        // `host_build` test helper remains false for `intel_hpg_only`.
-        assert!(super::host_build(&hpg_file, false).is_none());
-        assert!(super::host_build(&hpg_file, true).is_none());
-
-        // Misplaced / flattened root copy (`intel_hpg_only == false`) of reserved `2cc4c197ee29e291`
-        // MUST be refused on B580, atomics-off, and even Xe-HPG at selection time.
-        let mut misplaced_root = stub("2cc4c197ee29e291.compute.dxil", false);
-        misplaced_root.wide = Some(Box::new(stub(
-            "heap-2097152/2cc4c197ee29e291.compute.dxil",
-            false,
-        )));
-        for &(label, guard, native_intel, native_hpg, table_atomics) in &[
-            ("B580 misplaced root", true, true, false, true),
-            ("Xe-HPG atomics-off misplaced root", true, true, true, false),
-            ("Xe-HPG atomics-on misplaced root", true, true, true, true),
-            ("NVIDIA misplaced root", false, false, false, false),
-        ] {
-            for wide_heap in [false, true] {
-                assert!(
-                    super::select_variant(
-                        H,
-                        "compute",
-                        &misplaced_root,
-                        guard,
-                        native_intel,
-                        native_hpg,
-                        table_atomics,
-                        wide_heap,
-                    )
-                    .is_none(),
-                    "{label} (wide_heap={wide_heap}) must refuse misplaced root copy"
-                );
-            }
-        }
-
-        // `read()` on a folder with a misplaced root copy must refuse it and never load it as non-HPG.
+        // `read()` on a folder with misplaced root or `intel/` copies must refuse them and never load as non-HPG.
         let dir = std::env::temp_dir().join(format!(
             "larp_shader_replace_misplaced_hpg_{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create temp dir");
+        std::fs::create_dir_all(dir.join("intel")).expect("create temp dir");
         let dummy = synth_compute_dxil((6, 6), 5, (32, 32), (8, 4, 1));
-        std::fs::write(dir.join("2cc4c197ee29e291.compute.dxil"), &dummy).unwrap();
-        let loaded = super::read(&dir).expect("read folder with misplaced root copy");
-        assert!(
-            !loaded.contains_key(&(H.to_owned(), "compute")),
-            "read() must refuse misplaced root copy of 2cc4c197ee29e291.compute.dxil"
-        );
-        // When a valid `intel-hpg/` copy also exists beside a misplaced root copy, only `intel-hpg/` loads.
+        for hash in HPG_HASHES {
+            std::fs::write(dir.join(format!("{hash}.compute.dxil")), &dummy).unwrap();
+            std::fs::write(dir.join(format!("intel/{hash}.compute.dxil")), &dummy).unwrap();
+        }
+        let loaded = super::read(&dir).expect("read folder with misplaced root/intel copies");
+        for hash in HPG_HASHES {
+            assert!(
+                !loaded.contains_key(&(hash.to_owned(), "compute")),
+                "read() must refuse misplaced root/intel copy of {hash}.compute.dxil"
+            );
+        }
+        // When valid `intel-hpg/` copies also exist beside misplaced root/intel copies, only `intel-hpg/` loads.
         std::fs::create_dir_all(dir.join("intel-hpg")).unwrap();
-        std::fs::write(dir.join("intel-hpg/2cc4c197ee29e291.compute.dxil"), &dummy).unwrap();
-        let loaded = super::read(&dir).expect("read folder with root + intel-hpg copy");
-        let entry = loaded
-            .get(&(H.to_owned(), "compute"))
-            .expect("valid intel-hpg copy must still load");
-        assert!(entry.intel_hpg_only, "loaded entry must retain intel_hpg_only=true");
-        assert!(super::select_variant(H, "compute", entry, true, true, false, true, false).is_none());
-        assert!(super::select_variant(H, "compute", entry, true, true, true, false, false).is_none());
-        assert!(super::select_variant(H, "compute", entry, true, true, true, true, false).is_some());
+        for hash in HPG_HASHES {
+            std::fs::write(dir.join(format!("intel-hpg/{hash}.compute.dxil")), &dummy).unwrap();
+        }
+        let loaded = super::read(&dir).expect("read folder with root + intel + intel-hpg copies");
+        for hash in HPG_HASHES {
+            let entry = loaded
+                .get(&(hash.to_owned(), "compute"))
+                .unwrap_or_else(|| panic!("valid intel-hpg copy of {hash} must still load"));
+            assert!(entry.intel_hpg_only, "{hash}: loaded entry must retain intel_hpg_only=true");
+            assert!(super::select_variant(hash, "compute", entry, true, true, false, true, false).is_none());
+            assert!(super::select_variant(hash, "compute", entry, true, true, true, false, false).is_none());
+            assert!(super::select_variant(hash, "compute", entry, true, true, true, true, false).is_some());
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3145,24 +3165,26 @@ mod shadow_ray_tile_sync_tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create temp dir");
 
-        let id0 = super::folder_identity(&dir);
+        let mut prev_id = super::folder_identity(&dir);
         let hpg = dir.join("intel-hpg");
-        std::fs::create_dir_all(&hpg).expect("create intel-hpg");
-        let file1 = hpg.join("2cc4c197ee29e291.compute.dxil");
-        std::fs::write(&file1, b"v1").expect("write 1M hpg");
-        let id1 = super::folder_identity(&dir);
-        assert_ne!(id0, id1, "adding intel-hpg/ file must change folder_identity");
-
-        std::fs::write(&file1, b"v2").expect("update 1M hpg");
-        let id2 = super::folder_identity(&dir);
-        assert_ne!(id1, id2, "modifying intel-hpg/ file must change folder_identity");
-
         let hpg_wide = hpg.join("heap-2097152");
         std::fs::create_dir_all(&hpg_wide).expect("create intel-hpg/heap-2097152");
-        let file2 = hpg_wide.join("2cc4c197ee29e291.compute.dxil");
-        std::fs::write(&file2, b"w1").expect("write 2M hpg");
-        let id3 = super::folder_identity(&dir);
-        assert_ne!(id2, id3, "adding intel-hpg/heap-2097152/ file must change folder_identity");
+        for hash in ["2cc4c197ee29e291", "d3e5b737ea7cc150", "55d2bce91ec9abcc"] {
+            let file1 = hpg.join(format!("{hash}.compute.dxil"));
+            std::fs::write(&file1, b"v1").expect("write 1M hpg");
+            let id1 = super::folder_identity(&dir);
+            assert_ne!(prev_id, id1, "adding intel-hpg/{hash} must change folder_identity");
+
+            std::fs::write(&file1, b"v2").expect("update 1M hpg");
+            let id2 = super::folder_identity(&dir);
+            assert_ne!(id1, id2, "modifying intel-hpg/{hash} must change folder_identity");
+
+            let file2 = hpg_wide.join(format!("{hash}.compute.dxil"));
+            std::fs::write(&file2, b"w1").expect("write 2M hpg");
+            let id3 = super::folder_identity(&dir);
+            assert_ne!(id2, id3, "adding intel-hpg/heap-2097152/{hash} must change folder_identity");
+            prev_id = id3;
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }
