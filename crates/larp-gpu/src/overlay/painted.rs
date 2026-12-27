@@ -736,7 +736,7 @@ mod tests {
         let all_on = PanelOpts { small_detail: true, graph: true, vram: true, fg: true };
         let out = (1920, 1080);
 
-        // Minimal without FG: 220x28; with FG: 280x28; without SmallDetail: 154x28.
+        // Minimal without FG: 220x28; with FG: 304x28; without SmallDetail: 154x28.
         let min_no_fg = render_strip(&HudFrame {
             mode: Size::Minimal,
             opts: all_on,
@@ -753,7 +753,7 @@ mod tests {
             output: out,
         })
         .unwrap();
-        assert_eq!((min_fg.width, min_fg.height), (280, 28));
+        assert_eq!((min_fg.width, min_fg.height), (304, 28));
 
         let min_short = render_strip(&HudFrame {
             mode: Size::Minimal,
@@ -764,7 +764,7 @@ mod tests {
         .unwrap();
         assert_eq!((min_short.width, min_short.height), (154, 28));
 
-        // Bar without FG: 694x30; with FG: 754x30 (no static scaler chip in Bar).
+        // Bar without FG: 694x30; with FG: 778x30 (no static scaler chip in Bar).
         let bar = render_strip(&HudFrame {
             mode: Size::Bar,
             opts: all_on,
@@ -782,7 +782,7 @@ mod tests {
             output: out,
         })
         .unwrap();
-        assert_eq!((bar_fg.width, bar_fg.height), (754, 30));
+        assert_eq!((bar_fg.width, bar_fg.height), (778, 30));
 
         // Compact: 276x196; Graph off -> 276x138; Vram off -> 276x162.
         let compact = render_strip(&HudFrame {
@@ -1025,5 +1025,47 @@ mod tests {
         assert!((cpu_pct_from_deltas(300, 100, 0).unwrap() - 0.0).abs() < 1e-4);
         assert!((proc_cpu_pct_from_deltas(50, 200).unwrap() - 25.0).abs() < 1e-4);
         assert!((proc_cpu_pct_from_deltas(500, 200).unwrap() - 100.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn all_hud_modes_surface_generated_fps_and_degrade_cleanly_when_none() {
+        let _guard = PANEL_STYLE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_scale = panels::scale();
+        let prev_opacity = panels::opacity();
+        assert!(panels::set("panel_scale", "100"));
+        assert!(panels::set("panel_opacity", "50"));
+        let all_on = PanelOpts { small_detail: true, graph: true, vram: true, fg: true };
+
+        let mut with_fps = sample_input(3, false);
+        with_fps.shown_fps = Some(84.0);
+        with_fps.fg_proxy = false;
+
+        let mut without_fps = with_fps.clone();
+        without_fps.shown_fps = None;
+
+        for mode in [Size::Minimal, Size::Bar, Size::Normal, Size::Dev] {
+            let s_fps = render_strip(&HudFrame {
+                mode,
+                opts: all_on,
+                input: with_fps.clone(),
+                output: (1920, 1080),
+            })
+            .unwrap();
+            let s_none = render_strip(&HudFrame {
+                mode,
+                opts: all_on,
+                input: without_fps.clone(),
+                output: (1920, 1080),
+            })
+            .unwrap();
+            assert_eq!((s_fps.width, s_fps.height), (s_none.width, s_none.height));
+            assert_ne!(
+                s_fps.pixels, s_none.pixels,
+                "{mode:?} must render shown_fps differently from warm-up fallback"
+            );
+        }
+
+        let _ = panels::set("panel_scale", &format!("{}", (prev_scale * 100.0).round() as u32));
+        let _ = panels::set("panel_opacity", &format!("{}", (prev_opacity * 100.0).round() as u32));
     }
 }

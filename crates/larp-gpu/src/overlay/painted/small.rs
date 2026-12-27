@@ -139,7 +139,7 @@ pub(super) fn paint_minimal_with_margin(
 ) -> Canvas {
     let base_w: f32 = if opts.small_detail { 220.0 } else { 154.0 };
     let show_fg = opts.fg && input.fg_each > 1;
-    let nom_w = base_w + if show_fg { 60.0 } else { 0.0 };
+    let nom_w = base_w + if show_fg { 84.0 } else { 0.0 };
     let nom_h = 28.0;
 
     let Some(fit) = compute_fit(nom_w, nom_h, output, margin, false, false) else {
@@ -234,26 +234,22 @@ pub(super) fn paint_minimal_with_margin(
     }
 
     if show_fg {
-        let full = format!("FG \u{00D7}{}", input.fg_each);
-        let chip_w = 54.0 * k;
+        let chip_w = 78.0 * k;
         let max_tw = (chip_w - 10.0 * k).max(4.0);
-        let txt = if Canvas::measure(Face::Ui, 10.0 * k, 700, &full).0 <= max_tw {
-            full.as_str()
-        } else {
-            "FG"
-        };
-        draw_chip(
-            &mut c,
-            (base_w - 1.0) * k,
-            5.0 * k,
-            chip_w,
-            18.0 * k,
-            k,
-            O_FG,
-            O_FG,
-            opacity,
-            txt,
-        );
+        if let Some(txt) = super::paint::fit_fg_chip_label(opts, input, 10.0 * k, max_tw) {
+            draw_chip(
+                &mut c,
+                (base_w - 1.0) * k,
+                5.0 * k,
+                chip_w,
+                18.0 * k,
+                k,
+                O_FG,
+                O_FG,
+                opacity,
+                &txt,
+            );
+        }
     }
 
     c
@@ -289,7 +285,7 @@ impl BarPlan {
             w += 96.0; // dot 10 + RAM 86
         }
         if show_fg {
-            w += 60.0;
+            w += 84.0;
         }
         w
     }
@@ -334,7 +330,7 @@ impl BarPlan {
     }
 }
 
-/// Top-edge horizontal `Bar` (`694×30` default, `754×30` with FG, radius `7`, bottom accent rule).
+/// Top-edge horizontal `Bar` (`694×30` default, `778×30` with FG, radius `7`, bottom accent rule).
 /// Simplifies RAM -> graph -> VRAM before falling back to Minimal (top-edge) -> FPS-only -> hide.
 pub(super) fn paint_bar(opts: PanelOpts, input: &PanelInput, output: (u32, u32)) -> Canvas {
     let has_fg = input.fg_each > 1;
@@ -585,29 +581,25 @@ pub(super) fn paint_bar(opts: PanelOpts, input: &PanelInput, output: (u32, u32))
         x += 86.0 * k;
     }
 
-    // Optional FG chip (w=60, 54×18 chip at y=6) — ONLY when opts.fg && fg_each > 1
+    // Optional FG chip (w=84, 78×18 chip at y=6) — ONLY when opts.fg && fg_each > 1
     if plan.show_fg {
         draw_sep(&mut c, x);
-        let full = format!("FG \u{00D7}{}", input.fg_each);
-        let chip_w = 54.0 * k;
+        let chip_w = 78.0 * k;
         let max_tw = (chip_w - 10.0 * k).max(4.0);
-        let txt = if Canvas::measure(Face::Ui, 10.0 * k, 700, &full).0 <= max_tw {
-            full.as_str()
-        } else {
-            "FG"
-        };
-        draw_chip(
-            &mut c,
-            x + 4.0 * k,
-            6.0 * k,
-            chip_w,
-            18.0 * k,
-            k,
-            O_FG,
-            O_FG,
-            opacity,
-            txt,
-        );
+        if let Some(txt) = super::paint::fit_fg_chip_label(opts, input, 10.0 * k, max_tw) {
+            draw_chip(
+                &mut c,
+                x + 4.0 * k,
+                6.0 * k,
+                chip_w,
+                18.0 * k,
+                k,
+                O_FG,
+                O_FG,
+                opacity,
+                &txt,
+            );
+        }
     }
 
     c
@@ -797,4 +789,56 @@ pub(super) fn paint_bench_pill(snap: &BenchHudSnapshot, output: (u32, u32)) -> C
     }
 
     c
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::overlay::perf::{HudExtra, SystemMetrics, compute_ring_stats};
+
+    fn fg_input(shown_fps: Option<f64>, fg_proxy: bool) -> PanelInput {
+        PanelInput {
+            title_fps: Some(27.0),
+            title_ms: Some(37.0),
+            shown_fps,
+            fg_each: 2,
+            fg_backend: "XeSS",
+            fg_proxy,
+            times: vec![37.0; 32],
+            stats: compute_ring_stats(vec![37.0; 32]),
+            dropped: 0,
+            gpu_busy: Some(95.0),
+            copied_mb: None,
+            commit_bytes: 0,
+            vram: None,
+            pipelines: [0; 4],
+            sys: SystemMetrics::default(),
+            extra: HudExtra::default(),
+        }
+    }
+
+    #[test]
+    fn minimal_and_bar_render_generated_fps_and_degrade_when_none() {
+        let all_on = PanelOpts { small_detail: true, graph: true, vram: true, fg: true };
+        assert_eq!(BarPlan::nominal_width(true, true, true, false), 694.0);
+        assert_eq!(BarPlan::nominal_width(true, true, true, true), 778.0);
+
+        let with_fps = fg_input(Some(54.0), true);
+        let measured = fg_input(Some(54.0), false);
+        let warmup = fg_input(None, true);
+
+        let min_fps = paint_minimal(all_on, &with_fps, (1920, 1080));
+        let min_meas = paint_minimal(all_on, &measured, (1920, 1080));
+        let min_none = paint_minimal(all_on, &warmup, (1920, 1080));
+        assert_eq!((min_fps.w, min_fps.h), (min_none.w, min_none.h));
+        assert_ne!(min_fps.px, min_none.px, "Minimal must render shown_fps differently from warm-up FG ×2");
+        assert_ne!(min_fps.px, min_meas.px, "Minimal must distinguish proxy (~54) from measured (54)");
+
+        let bar_fps = paint_bar(all_on, &with_fps, (1920, 1080));
+        let bar_meas = paint_bar(all_on, &measured, (1920, 1080));
+        let bar_none = paint_bar(all_on, &warmup, (1920, 1080));
+        assert_eq!((bar_fps.w, bar_fps.h), (bar_none.w, bar_none.h));
+        assert_ne!(bar_fps.px, bar_none.px, "Bar must render shown_fps differently from warm-up FG ×2");
+        assert_ne!(bar_fps.px, bar_meas.px, "Bar must distinguish proxy (~54) from measured (54)");
+    }
 }

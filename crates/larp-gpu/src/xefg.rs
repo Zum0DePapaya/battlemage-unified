@@ -328,10 +328,24 @@ pub(crate) fn failed_reason() -> Option<String> {
     FAILED.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+/// Tracks whether `swap_chain()` capped `max_interpolated_frames` to `1` (2x)
+/// due to `cardmem::small_card()` VRAM safety.
+static SMALL_CARD_CAPPED: AtomicBool = AtomicBool::new(false);
+
+fn format_menu_status_active(version: &str, each: u32, requested: u32, small_card_capped: bool) -> String {
+    if requested > 2 && each <= 2 && small_card_capped {
+        format!(
+            "Intel XeSS {version} generates: {each}x (capped from {requested}x for VRAM safety), with XeLL low latency."
+        )
+    } else {
+        format!("Intel XeSS {version} generates: {each}x, with XeLL low latency.")
+    }
+}
+
 /// The F10 menu's status line while XeSS is the frame generator.
 pub(crate) fn menu_status() -> String {
     if let Some((v, each)) = status() {
-        return format!("Intel XeSS {v} generates: {each}x, with XeLL low latency.");
+        return format_menu_status_active(&v, each, asked(), SMALL_CARD_CAPPED.load(Relaxed));
     }
     if let Some(why) = failed_reason() {
         return format!("XeSS frame generation is not running: {why}");
@@ -452,62 +466,11 @@ impl FgFailureBreaker {
     }
 }
 
-/// 3x/4x MFG low-base-FPS hysteresis: steps `interpolated >= 2` down to 2x
-/// (`interpolated = 1`) after sustained <30 FPS base render times (>33.33 ms)
-/// and restores 3x/4x only after sustained >~38.5 FPS (<26.0 ms), preventing
-/// multiplier / `SetEnabled(0->1->0)` oscillation near the low-FPS boundary.
-const MFG_LOW_FPS_ENTER_MS: f32 = 33.33;
-const MFG_LOW_FPS_EXIT_MS: f32 = 26.0;
-const MFG_ENTER_STREAK: u32 = 15;
-const MFG_EXIT_STREAK: u32 = 60;
-
-#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
-struct MfgHysteresis {
-    throttled: bool,
-    low_streak: u32,
-    high_streak: u32,
-}
-
-impl MfgHysteresis {
-    fn reset(&mut self) {
-        self.throttled = false;
-        self.low_streak = 0;
-        self.high_streak = 0;
-    }
-
-    fn effective_interpolated(&mut self, requested_interpolated: u32, smoothed_ms: Option<f32>) -> u32 {
-        if requested_interpolated <= 1 {
-            self.reset();
-            return requested_interpolated;
-        }
-        if let Some(ms) = smoothed_ms
-            && ms.is_finite()
-            && ms > 0.0
-        {
-            if !self.throttled {
-                if ms > MFG_LOW_FPS_ENTER_MS {
-                    self.low_streak += 1;
-                    self.high_streak = 0;
-                    if self.low_streak >= MFG_ENTER_STREAK {
-                        self.throttled = true;
-                        self.low_streak = 0;
-                    }
-                } else {
-                    self.low_streak = 0;
-                }
-            } else if ms < MFG_LOW_FPS_EXIT_MS {
-                self.high_streak += 1;
-                self.low_streak = 0;
-                if self.high_streak >= MFG_EXIT_STREAK {
-                    self.throttled = false;
-                    self.high_streak = 0;
-                }
-            } else {
-                self.high_streak = 0;
-            }
-        }
-        if self.throttled { 1 } else { requested_interpolated }
-    }
+/// Resolves the requested total multiplier (`want`, `2..=4`) to the interpolated
+/// frame count (`1..=most`) without auto-downgrading on low base FPS.
+/// Clamping still respects `small_card()` VRAM caps and SDK refusal limits via `most`.
+fn effective_interpolated(want: u32, most: u32) -> u32 {
+    want.saturating_sub(1).clamp(1, most.max(1))
 }
 
 #[cfg(test)]
@@ -883,7 +846,6 @@ struct Running {
     enabled: bool,
     smoothed_ms: Option<f32>,
     breaker: FgFailureBreaker,
-    hysteresis: MfgHysteresis,
     meter: Meter,
 }
 
@@ -1069,7 +1031,8 @@ pub(crate) fn swap_chain(
         return None;
     }
     let flags = PREFERRED_INIT_FLAGS.load(Relaxed);
-    let max_interp_param = if crate::cardmem::small_card() { 1 } else { u32::MAX };
+    let small_card_capped = crate::cardmem::small_card();
+    let max_interp_param = if small_card_capped { 1 } else { u32::MAX };
     let mut params = InitParams {
         application_swap_chain: null_mut(),
         init_flags: flags,
@@ -1189,9 +1152,9 @@ pub(crate) fn swap_chain(
         enabled: false,
         smoothed_ms: None,
         breaker: FgFailureBreaker::default(),
-        hysteresis: MfgHysteresis::default(),
         meter: Meter::new(),
     });
+    SMALL_CARD_CAPPED.store(small_card_capped, Relaxed);
     ACTIVE_UI_MODE.0.store(params.ui_mode, Release);
     PRESENTS.store(true, Release);
     drop(running);
@@ -1217,7 +1180,6 @@ pub(crate) fn before_resize() {
     let Some(r) = running.as_mut() else { return };
     let Some(api) = api() else { return };
     r.smoothed_ms = None;
-    r.hysteresis.reset();
     r.cycle.reset_for_resize();
     if r.ui_composition == UiComposition::Disabled {
         if let Some(set_ui) = api.set_ui_composition_state {
@@ -1245,6 +1207,7 @@ pub(crate) fn destroy() {
     let mut running = held();
     let taken = running.take();
     PRESENTS.store(false, Release);
+    SMALL_CARD_CAPPED.store(false, Relaxed);
     ACTIVE_UI_MODE.0.store(NOT_MADE, Release);
     drop(running);
     crate::hudless::invalidate_xefg();
@@ -2457,7 +2420,6 @@ pub(crate) fn tag(
     if want != r.last_want {
         r.last_want = want;
         r.breaker.reset();
-        r.hysteresis.reset();
     }
     if want == 0 {
         set_enabled(api, r, false);
@@ -2471,8 +2433,7 @@ pub(crate) fn tag(
         set_enabled(api, r, false);
         return None;
     }
-    let requested_interpolated = (want - 1).clamp(1, r.most);
-    let interpolated = r.hysteresis.effective_interpolated(requested_interpolated, r.smoothed_ms);
+    let interpolated = effective_interpolated(want, r.most);
     let changed = interpolated != r.interpolated;
     if changed {
         set_enabled(api, r, false);
@@ -2490,7 +2451,6 @@ pub(crate) fn tag(
         tracing::info!(
             from = r.interpolated + 1,
             to = interpolated + 1,
-            throttled = r.hysteresis.throttled,
             "XeSS frame generation: multiplier changed"
         );
         r.interpolated = interpolated;
@@ -3300,42 +3260,37 @@ mod tests {
     }
 
     #[test]
-    fn xefg_mfg_3x_4x_low_base_fps_hysteresis_prevents_oscillation() {
-        let mut h = MfgHysteresis::default();
-
-        // 2x (interpolated = 1) is never throttled even under low base FPS.
-        for _ in 0..30 {
-            assert_eq!(h.effective_interpolated(1, Some(50.0)), 1);
-            assert!(!h.throttled);
+    fn xefg_mfg_3x_4x_stays_at_requested_multiplier_under_low_base_fps() {
+        // Sustained 20-28 base FPS (35.7..=50.0 ms) must NOT auto-downgrade 3x or 4x to 2x.
+        let mut smoothed = None;
+        for frame_ms in [50.0, 45.0, 41.7, 38.5, 35.7] {
+            for _ in 0..30 {
+                let (next, _) = smooth_render_time_ms(smoothed, frame_ms, false);
+                smoothed = next;
+                assert_eq!(effective_interpolated(2, 3), 1, "2x stays at 1 interpolated frame");
+                assert_eq!(effective_interpolated(3, 3), 2, "3x must stay at 2 interpolated frames at {frame_ms} ms");
+                assert_eq!(effective_interpolated(4, 3), 3, "4x must stay at 3 interpolated frames at {frame_ms} ms");
+            }
         }
+        assert!(smoothed.unwrap() > 33.33, "EMA tracked low base FPS without downgrading MFG");
 
-        // 4x (interpolated = 3): brief low-FPS spikes shorter than ENTER_STREAK stay at 4x.
-        for _ in 0..(MFG_ENTER_STREAK - 1) {
-            assert_eq!(h.effective_interpolated(3, Some(40.0)), 3);
-        }
-        assert_eq!(h.effective_interpolated(3, Some(28.0)), 3, "single frame below threshold resets streak");
-        assert!(!h.throttled);
+        // Hardware / small_card() VRAM safety cap (most = 1) still clamps 3x/4x cleanly to 2x.
+        assert_eq!(effective_interpolated(3, 1), 1);
+        assert_eq!(effective_interpolated(4, 1), 1);
 
-        // Sustained low base FPS (>33.33 ms for ENTER_STREAK frames) steps down cleanly to 2x (1).
-        for _ in 0..(MFG_ENTER_STREAK - 1) {
-            assert_eq!(h.effective_interpolated(3, Some(36.0)), 3);
-        }
-        assert_eq!(h.effective_interpolated(3, Some(36.0)), 1);
-        assert!(h.throttled);
+        // Live SDK refusal of 4x lowers `most` to 2 (3x), keeping 3x active and clamping 4x to 3x.
+        let most_after_4x_refusal = after_refusal(3, 1);
+        assert_eq!(most_after_4x_refusal, 2);
+        assert_eq!(effective_interpolated(3, most_after_4x_refusal), 2);
+        assert_eq!(effective_interpolated(4, most_after_4x_refusal), 2);
 
-        // Hovering inside the deadband [26.0..=33.33 ms] stays smoothly at 2x (zero oscillation!).
-        for _ in 0..100 {
-            assert_eq!(h.effective_interpolated(3, Some(30.0)), 1);
-            assert_eq!(h.effective_interpolated(2, Some(26.5)), 1);
-        }
-        assert!(h.throttled);
-
-        // Sustained healthy base FPS (<26.0 ms for EXIT_STREAK frames) restores 3x/4x cleanly.
-        for _ in 0..(MFG_EXIT_STREAK - 1) {
-            assert_eq!(h.effective_interpolated(3, Some(22.0)), 1);
-        }
-        assert_eq!(h.effective_interpolated(3, Some(22.0)), 3);
-        assert!(!h.throttled);
+        // Menu status explains the small_card() 2x cap when the user requested 3x/4x.
+        let capped = format_menu_status_active("1.3.1", 2, 3, true);
+        assert!(capped.contains("2x") && capped.contains("capped from 3x"), "got: {capped}");
+        let uncapped_2x = format_menu_status_active("1.3.1", 2, 2, true);
+        assert!(!uncapped_2x.contains("capped"), "got: {uncapped_2x}");
+        let active_3x = format_menu_status_active("1.3.1", 3, 3, false);
+        assert!(!active_3x.contains("capped") && active_3x.contains("3x"), "got: {active_3x}");
     }
 
     #[test]

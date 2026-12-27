@@ -13,7 +13,8 @@ use super::paint::{
     EM_DASH, O_AMBER, O_CYAN, O_FG, O_HITCH, O_LABEL, O_MEMORY, O_MS, O_TEXT, O_WHITE,
     compute_fit, draw_bound_chip, draw_card_top_rule, draw_chip, draw_h_rule, draw_kv_cell,
     draw_section_heading, draw_text_mid, draw_v_rule, draw_vram_bar_with_budget_tick,
-    dxgi_ratio_label, fg_chip_text, fg_dev_output_text, fit_text, format_resolution_text,
+    dxgi_ratio_label, fg_chip_text, fg_dev_output_text, fit_fg_chip_label, fit_text,
+    format_resolution_text,
     format_scaler_chip, gib, glass_alpha, paint_glass_backdrop, size_label, stripe_alpha,
     vram_pressure, vram_pressure_color,
 };
@@ -222,26 +223,23 @@ pub(super) fn paint_compact(opts: PanelOpts, input: &PanelInput, output: (u32, u
                 right_edge -= 4.0;
             }
             if show_fg {
-                let fw = 48.0;
+                let fw = if show_bound { 68.0 } else { 72.0 };
                 right_edge -= fw;
-                let fg_full = format!("FG \u{00D7}{}", input.fg_each);
-                let fg_lbl = if Canvas::measure(Face::Ui, 10.0 * k, 700, &fg_full).0 <= (fw - 10.0) * k {
-                    fg_full.as_str()
-                } else {
-                    "FG"
-                };
-                draw_chip(
-                    &mut c,
-                    right_edge * k,
-                    chip_y,
-                    fw * k,
-                    chip_h,
-                    k,
-                    O_FG,
-                    O_FG,
-                    opacity,
-                    fg_lbl,
-                );
+                let max_tw = (fw - 10.0) * k;
+                if let Some(fg_lbl) = fit_fg_chip_label(opts, input, 10.0 * k, max_tw) {
+                    draw_chip(
+                        &mut c,
+                        right_edge * k,
+                        chip_y,
+                        fw * k,
+                        chip_h,
+                        k,
+                        O_FG,
+                        O_FG,
+                        opacity,
+                        &fg_lbl,
+                    );
+                }
             }
         } else {
             draw_text_mid(
@@ -1433,5 +1431,47 @@ mod tests {
         assert_eq!(DevPlan::compute(PanelOpts { vram: false, ..all_on }, true).nom_h, 512.0);
         assert_eq!(DevPlan::compute(all_on, false).nom_h, 600.0);
         assert_eq!(DevPlan::compute(PanelOpts { vram: false, ..all_on }, false).nom_w, 432.0);
+    }
+
+    #[test]
+    fn normal_and_dev_cards_render_generated_fps_and_degrade_when_none() {
+        use crate::overlay::perf::{Bound, HudExtra, SystemMetrics, compute_ring_stats};
+
+        let all_on = PanelOpts { small_detail: true, graph: true, vram: true, fg: true };
+        let make_input = |shown_fps: Option<f64>, fg_proxy: bool, bound: Option<Bound>| PanelInput {
+            title_fps: Some(28.0),
+            title_ms: Some(35.7),
+            shown_fps,
+            fg_each: 3,
+            fg_backend: "XeSS",
+            fg_proxy,
+            times: vec![35.7; 32],
+            stats: compute_ring_stats(vec![35.7; 32]),
+            dropped: 0,
+            gpu_busy: Some(98.0),
+            copied_mb: None,
+            commit_bytes: 0,
+            vram: None,
+            pipelines: [10, 20, 0, 0],
+            sys: SystemMetrics::default(),
+            extra: HudExtra {
+                bound,
+                ..HudExtra::default()
+            },
+        };
+
+        for bound in [Some(Bound::Gpu), None] {
+            let norm_proxy = paint_compact(all_on, &make_input(Some(84.0), true, bound), (1920, 1080));
+            let norm_meas = paint_compact(all_on, &make_input(Some(84.0), false, bound), (1920, 1080));
+            let norm_none = paint_compact(all_on, &make_input(None, true, bound), (1920, 1080));
+            assert_eq!((norm_proxy.w, norm_proxy.h), (norm_none.w, norm_none.h));
+            assert_ne!(norm_proxy.px, norm_none.px, "Normal must render shown_fps differently from warm-up");
+            assert_ne!(norm_proxy.px, norm_meas.px, "Normal must distinguish proxy (~84) from measured (84)");
+        }
+
+        let dev_fps = paint_dev_with_dstorage(all_on, &make_input(Some(84.0), false, Some(Bound::Gpu)), (1920, 1080), false);
+        let dev_none = paint_dev_with_dstorage(all_on, &make_input(None, false, Some(Bound::Gpu)), (1920, 1080), false);
+        assert_eq!((dev_fps.w, dev_fps.h), (dev_none.w, dev_none.h));
+        assert_ne!(dev_fps.px, dev_none.px, "Dev must render shown_fps differently from warm-up");
     }
 }

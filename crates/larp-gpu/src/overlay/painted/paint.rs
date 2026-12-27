@@ -676,25 +676,43 @@ pub(super) fn fg_chip_text(opts: PanelOpts, fg_each: u32, fg_backend: &str) -> O
     Some(format!("{prefix} \u{00D7}{fg_each}"))
 }
 
-/// Formats the compact FG output readout (`FG ~120` proxy, `FG 118` measured, `FG ~--`/`FG --` warm-up).
-#[cfg_attr(not(test), allow(dead_code))]
-pub(super) fn fg_output_text(opts: PanelOpts, input: &PanelInput) -> Option<String> {
+/// Formats the compact FG chip text (`×2 ~54` proxy, `×2 54` measured, `FG ×2` warm-up
+/// when `shown_fps` is unavailable). Returns `None` when `panel_fg` is off or FG inactive.
+pub(super) fn fg_compact_chip_text(opts: PanelOpts, input: &PanelInput) -> Option<String> {
     if !opts.fg || input.fg_each <= 1 {
         return None;
     }
+    let Some(fps) = input.shown_fps.filter(|v| v.is_finite() && *v > 0.0) else {
+        return Some(format!("FG \u{00D7}{}", input.fg_each));
+    };
     if input.fg_proxy {
-        Some(
-            input
-                .shown_fps
-                .map_or_else(|| "FG ~--".to_owned(), |fps| format!("FG ~{fps:.0}")),
-        )
+        Some(format!("\u{00D7}{} ~{fps:.0}", input.fg_each))
     } else {
-        Some(
-            input
-                .shown_fps
-                .map_or_else(|| "FG --".to_owned(), |fps| format!("FG {fps:.0}")),
-        )
+        Some(format!("\u{00D7}{} {fps:.0}", input.fg_each))
     }
+}
+
+/// Picks the richest compact FG chip label that fits within `max_tw` pixels:
+/// `×N ~FPS` / `×N FPS` -> `FG ×N` -> `×N` -> `FG`.
+pub(super) fn fit_fg_chip_label(
+    opts: PanelOpts,
+    input: &PanelInput,
+    font_sz: f32,
+    max_tw: f32,
+) -> Option<String> {
+    let primary = fg_compact_chip_text(opts, input)?;
+    if Canvas::measure(Face::Ui, font_sz, 700, &primary).0 <= max_tw {
+        return Some(primary);
+    }
+    let fallback_fg_mul = format!("FG \u{00D7}{}", input.fg_each);
+    if Canvas::measure(Face::Ui, font_sz, 700, &fallback_fg_mul).0 <= max_tw {
+        return Some(fallback_fg_mul);
+    }
+    let fallback_mul = format!("\u{00D7}{}", input.fg_each);
+    if Canvas::measure(Face::Ui, font_sz, 700, &fallback_mul).0 <= max_tw {
+        return Some(fallback_mul);
+    }
+    Some("FG".to_owned())
 }
 
 /// Formats the Dev mode FG output readout (`FG 118`, or `FG 118 (~120)` when both measured
@@ -795,17 +813,32 @@ mod tests {
             sys: crate::overlay::perf::SystemMetrics::default(),
             extra: HudExtra::default(),
         };
-        assert_eq!(fg_output_text(on, &input).as_deref(), Some("FG ~120"));
+        assert_eq!(fg_compact_chip_text(on, &input).as_deref(), Some("\u{00D7}2 ~120"));
         assert_eq!(fg_dev_output_text(on, &input).as_deref(), Some("FG ~120"));
-        assert_eq!(fg_output_text(off, &input), None);
+        assert_eq!(fg_compact_chip_text(off, &input), None);
         assert_eq!(fg_dev_output_text(off, &input), None);
+        assert_eq!(
+            fit_fg_chip_label(on, &input, 10.0, 68.0).as_deref(),
+            Some("\u{00D7}2 ~120")
+        );
+        // Constrained width degrades cleanly: ×2 ~120 -> FG ×2 -> ×2 -> FG.
+        let fg_mul_w = Canvas::measure(Face::Ui, 10.0, 700, "FG \u{00D7}2").0;
+        let full_w = Canvas::measure(Face::Ui, 10.0, 700, "\u{00D7}2 ~120").0;
+        if fg_mul_w < full_w {
+            assert_eq!(
+                fit_fg_chip_label(on, &input, 10.0, fg_mul_w + 0.5).as_deref(),
+                Some("FG \u{00D7}2")
+            );
+        }
+        assert_eq!(fit_fg_chip_label(on, &input, 10.0, 4.0).as_deref(), Some("FG"));
+
         input.shown_fps = None;
-        assert_eq!(fg_output_text(on, &input).as_deref(), Some("FG ~--"));
+        assert_eq!(fg_compact_chip_text(on, &input).as_deref(), Some("FG \u{00D7}2"));
         input.fg_proxy = false;
-        assert_eq!(fg_output_text(on, &input).as_deref(), Some("FG --"));
+        assert_eq!(fg_compact_chip_text(on, &input).as_deref(), Some("FG \u{00D7}2"));
         assert_eq!(fg_dev_output_text(on, &input).as_deref(), Some("FG --"));
         input.shown_fps = Some(118.0);
-        assert_eq!(fg_output_text(on, &input).as_deref(), Some("FG 118"));
+        assert_eq!(fg_compact_chip_text(on, &input).as_deref(), Some("\u{00D7}2 118"));
         assert_eq!(fg_dev_output_text(on, &input).as_deref(), Some("FG 118 (~120)"));
         input.shown_fps = Some(120.0);
         assert_eq!(fg_dev_output_text(on, &input).as_deref(), Some("FG 120"));
