@@ -9,7 +9,7 @@
 
 use std::collections::HashSet;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -61,18 +61,45 @@ fn recommended_warm_jobs(total_ram_mb: u64, logical_cores: usize) -> usize {
     ram_cap.clamp(1, core_cap)
 }
 
+/// Per-pipeline job terminal state for CAS-exclusive progress accounting.
+const JOB_PENDING: u8 = 0;
+const JOB_COMPLETED: u8 = 1;
+const JOB_TIMED_OUT: u8 = 2;
+
+/// Claims a job's terminal state on behalf of a finishing worker (`0 -> 1`).
+/// Returns `false` if the hang watchdog already timed out the job (`2`).
+fn claim_job_completion(state: &AtomicU8) -> bool {
+    state
+        .compare_exchange(JOB_PENDING, JOB_COMPLETED, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+}
+
+/// Claims a job's terminal state on behalf of the hang watchdog (`0 -> 2`).
+/// Returns `false` if the worker already completed it (`1`) or it timed out earlier (`2`).
+fn claim_job_timeout(state: &AtomicU8) -> bool {
+    state
+        .compare_exchange(JOB_PENDING, JOB_TIMED_OUT, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+}
+
 // Detached offline workers own their context until thread exit. Only the
 // driver call publishes a timestamp, including on cached-blob retries.
-type Slots = Vec<Mutex<Option<(String, Instant)>>>;
+struct InFlightItem {
+    job_idx: usize,
+    key: String,
+    started: Instant,
+}
+
+type Slots = Vec<Mutex<Option<InFlightItem>>>;
 thread_local! {
-    static OFFLINE: std::cell::RefCell<Option<(Arc<Slots>, usize, String)>> =
+    static OFFLINE: std::cell::RefCell<Option<(Arc<Slots>, usize, usize, String)>> =
         const { std::cell::RefCell::new(None) };
 }
 
 pub(super) fn driver_call<T>(create: impl FnOnce() -> T) -> T {
     OFFLINE.with_borrow(|worker| {
-        let _guard = worker.as_ref().map(|(slots, i, key)| {
-            InFlightGuard::enter(&slots[*i], key.clone())
+        let _guard = worker.as_ref().map(|(slots, i, job_idx, key)| {
+            InFlightGuard::enter(&slots[*i], *job_idx, key.clone())
         });
         create()
     })
@@ -81,9 +108,20 @@ pub(super) fn driver_call<T>(create: impl FnOnce() -> T) -> T {
 #[test]
 fn gate_wait_is_never_quarantined() {
     let slots = Arc::new(vec![Mutex::new(None)]);
-    OFFLINE.set(Some((slots.clone(), 0, "test".into())));
-    let scan = || scan_hung_pipelines(&slots, Instant::now() + PIPELINE_HANG_TIMEOUT,
-        PIPELINE_HANG_TIMEOUT, true, 1, &mut HashSet::new()).newly_quarantined.len();
+    let states = vec![AtomicU8::new(JOB_PENDING)];
+    OFFLINE.set(Some((slots.clone(), 0, 0, "test".into())));
+    let scan = || {
+        scan_hung_pipelines(
+            &slots,
+            &states,
+            Instant::now() + PIPELINE_HANG_TIMEOUT,
+            PIPELINE_HANG_TIMEOUT,
+            1,
+            &mut HashSet::new(),
+        )
+        .newly_quarantined
+        .len()
+    };
     assert_eq!(scan(), 0);
     driver_call(|| assert_eq!(scan(), 1));
     assert_eq!(scan(), 0);
@@ -92,12 +130,16 @@ fn gate_wait_is_never_quarantined() {
 
 /// RAII guard tracking one worker's active item for stall diagnostics.
 struct InFlightGuard<'a> {
-    slot: &'a Mutex<Option<(String, Instant)>>,
+    slot: &'a Mutex<Option<InFlightItem>>,
 }
 
 impl<'a> InFlightGuard<'a> {
-    fn enter(slot: &'a Mutex<Option<(String, Instant)>>, key: String) -> Self {
-        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((key, Instant::now()));
+    fn enter(slot: &'a Mutex<Option<InFlightItem>>, job_idx: usize, key: String) -> Self {
+        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(InFlightItem {
+            job_idx,
+            key,
+            started: Instant::now(),
+        });
         Self { slot }
     }
 }
@@ -159,14 +201,18 @@ impl StallWatchdog {
 }
 
 fn snapshot_in_flight(
-    in_flight: &[Mutex<Option<(String, Instant)>>],
+    in_flight: &[Mutex<Option<InFlightItem>>],
     now: Instant,
 ) -> Vec<(usize, String, u64)> {
     let mut active = Vec::new();
     for (worker, slot) in in_flight.iter().enumerate() {
         let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((key, started)) = guard.as_ref() {
-            active.push((worker, key.clone(), now.saturating_duration_since(*started).as_secs()));
+        if let Some(item) = guard.as_ref() {
+            active.push((
+                worker,
+                item.key.clone(),
+                now.saturating_duration_since(item.started).as_secs(),
+            ));
         }
     }
     active.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
@@ -179,7 +225,7 @@ fn report_watchdog(
     watchdog: &mut StallWatchdog,
     done: usize,
     total: usize,
-    in_flight: &[Mutex<Option<(String, Instant)>>],
+    in_flight: &[Mutex<Option<InFlightItem>>],
 ) {
     let now = Instant::now();
     match watchdog.observe(done, total, now) {
@@ -212,38 +258,47 @@ fn report_watchdog(
 struct HangScan {
     /// Pipeline keys newly quarantined on this tick (`(key, elapsed_secs)`).
     newly_quarantined: Vec<(String, u64)>,
-    /// `true` when no unstarted work remains and every remaining live worker is
-    /// stuck inside the driver on a quarantined pipeline past `timeout`.
+    /// Number of job indices newly transitioned `JOB_PENDING -> JOB_TIMED_OUT`.
+    newly_timed_out: usize,
+    /// `true` when every remaining live worker (`left > 0`) is stuck inside
+    /// the driver past `timeout`, even while unstarted jobs remain.
     should_escape: bool,
 }
 
 fn scan_hung_pipelines(
-    in_flight: &[Mutex<Option<(String, Instant)>>],
+    in_flight: &[Mutex<Option<InFlightItem>>],
+    job_states: &[AtomicU8],
     now: Instant,
     timeout: Duration,
-    no_unstarted: bool,
     left: usize,
     quarantined: &mut HashSet<String>,
 ) -> HangScan {
     let mut newly_quarantined = Vec::new();
+    let mut newly_timed_out = 0usize;
     let mut active_count = 0usize;
     let mut hung_count = 0usize;
     for slot in in_flight {
         let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((key, started)) = guard.as_ref() {
+        if let Some(item) = guard.as_ref() {
             active_count += 1;
-            let elapsed = now.saturating_duration_since(*started);
+            let elapsed = now.saturating_duration_since(item.started);
             if elapsed >= timeout {
-                if quarantined.insert(key.clone()) {
-                    newly_quarantined.push((key.clone(), elapsed.as_secs()));
+                if let Some(state) = job_states.get(item.job_idx)
+                    && claim_job_timeout(state)
+                {
+                    newly_timed_out += 1;
+                }
+                if quarantined.insert(item.key.clone()) {
+                    newly_quarantined.push((item.key.clone(), elapsed.as_secs()));
                 }
                 hung_count += 1;
             }
         }
     }
-    let should_escape = no_unstarted && left > 0 && active_count == left && hung_count == left;
+    let should_escape = left > 0 && active_count == left && hung_count == left;
     HangScan {
         newly_quarantined,
+        newly_timed_out,
         should_escape,
     }
 }
@@ -451,7 +506,14 @@ pub fn warm_offline(
         // Drain every queued blob write to disk BEFORE flushing the warm
         // manifest so the manifest never names an unwritten blob.
         super::blobs::flush_writes();
-        if let Some(Err(e)) = super::manifest::flush() {
+        if stats.escaped {
+            tracing::warn!(
+                done = stats.done,
+                total = stats.total,
+                failed = stats.failed,
+                "warm: skipping pipeline warm manifest flush after incomplete all-hung escape"
+            );
+        } else if let Some(Err(e)) = super::manifest::flush() {
             tracing::warn!(error = %e, "warm: failed to write pipeline warm manifest");
         }
         stats
@@ -489,6 +551,7 @@ struct StageStats {
     cached: usize,
     built: usize,
     failed: usize,
+    escaped: bool,
 }
 
 fn load_catalog(
@@ -622,7 +685,7 @@ fn warm_shaders(
     }
 
     let worker_count = jobs.min(total);
-    let in_flight: Vec<Mutex<Option<(String, Instant)>>> =
+    let in_flight: Vec<Mutex<Option<InFlightItem>>> =
         (0..worker_count).map(|_| Mutex::new(None)).collect();
     let remaining = Mutex::new(worker_count);
     let finished = Condvar::new();
@@ -650,7 +713,7 @@ fn warm_shaders(
                         WarmShader::Resolved(shader) => format!("{}:{}", shader.stage, shader.hash),
                         WarmShader::Unreferenced(_) => format!("unreferenced:{idx}"),
                     };
-                    let _guard = InFlightGuard::enter(&in_flight[i], key);
+                    let _guard = InFlightGuard::enter(&in_flight[i], idx, key);
                     let ok = match item {
                         WarmShader::Resolved(shader) => shader.translated().is_some(),
                         WarmShader::Unreferenced(bytes) => crate::shader_cache::host_shader(bytes).is_ok(),
@@ -700,6 +763,7 @@ fn warm_shaders(
         cached: final_snap.cached,
         built: final_snap.built,
         failed: final_snap.failed,
+        escaped: false,
     }
 }
 
@@ -771,12 +835,45 @@ fn warm_pipelines(
     cancel: &AtomicBool,
     on_progress: &(impl Fn(WarmProgress) + Sync),
 ) -> StageStats {
+    warm_pipelines_with(
+        pipelines,
+        |p| p.key().to_owned(),
+        |p| warm_one_pipeline(p),
+        |key| super::make::record_warm_bad_timeout(key),
+        jobs,
+        PIPELINE_HANG_TIMEOUT,
+        PROGRESS_INTERVAL,
+        cancel,
+        on_progress,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn warm_pipelines_with<T: Send + Sync + 'static>(
+    pipelines: &[T],
+    key_of: impl Fn(&T) -> String + Send + Sync + 'static,
+    run_one: impl Fn(&T) -> PipelineOutcome + Send + Sync + 'static,
+    mut record_timeout: impl FnMut(&str) -> bool,
+    jobs: usize,
+    timeout: Duration,
+    poll_interval: Duration,
+    cancel: &AtomicBool,
+    on_progress: &(impl Fn(WarmProgress) + Sync),
+) -> StageStats
+where
+    T: Clone,
+{
     let total = pipelines.len();
     let pipelines = Arc::new(pipelines.to_vec());
+    let key_of = Arc::new(key_of);
+    let run_one = Arc::new(run_one);
     let next = Arc::new(AtomicUsize::new(0));
     let cached = Arc::new(AtomicUsize::new(0));
     let compiled = Arc::new(AtomicUsize::new(0));
     let failed = Arc::new(AtomicUsize::new(0));
+    let job_states: Arc<Vec<AtomicU8>> = Arc::new(
+        (0..total).map(|_| AtomicU8::new(JOB_PENDING)).collect(),
+    );
     let worker_cancel = Arc::new(AtomicBool::new(cancel.load(Ordering::Relaxed)));
 
     let snapshot = || -> WarmProgress {
@@ -799,8 +896,8 @@ fn warm_pipelines(
         return StageStats::default();
     }
 
-    let worker_count = jobs.min(total);
-    let in_flight: Arc<Vec<Mutex<Option<(String, Instant)>>>> = Arc::new(
+    let worker_count = jobs.max(1).min(total);
+    let in_flight: Arc<Slots> = Arc::new(
         (0..worker_count).map(|_| Mutex::new(None)).collect(),
     );
     let done_state = Arc::new((Mutex::new(worker_count), Condvar::new()));
@@ -810,10 +907,13 @@ fn warm_pipelines(
     // `warm_pipelines` forever on join.
     for i in 0..worker_count {
         let pipelines = Arc::clone(&pipelines);
+        let key_of = Arc::clone(&key_of);
+        let run_one = Arc::clone(&run_one);
         let next = Arc::clone(&next);
         let cached = Arc::clone(&cached);
         let compiled = Arc::clone(&compiled);
         let failed = Arc::clone(&failed);
+        let job_states = Arc::clone(&job_states);
         let worker_cancel = Arc::clone(&worker_cancel);
         let in_flight = Arc::clone(&in_flight);
         let worker_done = Arc::clone(&done_state);
@@ -828,16 +928,20 @@ fn warm_pipelines(
                 }
                 let idx = next.fetch_add(1, Ordering::Relaxed);
                 let Some(p) = pipelines.get(idx) else { break };
-                OFFLINE.set(Some((in_flight.clone(), i, p.key().to_owned())));
-                match warm_one_pipeline(p) {
-                    PipelineOutcome::Cached => {
-                        cached.fetch_add(1, Ordering::Relaxed);
-                    }
-                    PipelineOutcome::Compiled => {
-                        compiled.fetch_add(1, Ordering::Relaxed);
-                    }
-                    PipelineOutcome::Failed => {
-                        failed.fetch_add(1, Ordering::Relaxed);
+                OFFLINE.set(Some((in_flight.clone(), i, idx, key_of(p))));
+                let outcome = run_one(p);
+                OFFLINE.set(None);
+                if claim_job_completion(&job_states[idx]) {
+                    match outcome {
+                        PipelineOutcome::Cached => {
+                            cached.fetch_add(1, Ordering::Relaxed);
+                        }
+                        PipelineOutcome::Compiled => {
+                            compiled.fetch_add(1, Ordering::Relaxed);
+                        }
+                        PipelineOutcome::Failed => {
+                            failed.fetch_add(1, Ordering::Relaxed);
+                        }
                     }
                 }
             }
@@ -861,6 +965,7 @@ fn warm_pipelines(
     let mut last_done = 0usize;
     let mut watchdog = StallWatchdog::new(Instant::now());
     let mut quarantined = HashSet::new();
+    let mut escaped = false;
     let (remaining, finished) = &*done_state;
     loop {
         let left = remaining.lock().unwrap_or_else(|e| e.into_inner());
@@ -868,7 +973,7 @@ fn warm_pipelines(
             break;
         }
         let (guard, _) = finished
-            .wait_timeout(left, PROGRESS_INTERVAL)
+            .wait_timeout(left, poll_interval)
             .unwrap_or_else(|e| e.into_inner());
         let left_count = *guard;
         drop(guard);
@@ -878,19 +983,19 @@ fn warm_pipelines(
         }
 
         let now = Instant::now();
-        let no_unstarted =
-            next.load(Ordering::Relaxed) >= total || worker_cancel.load(Ordering::Relaxed);
         let scan = scan_hung_pipelines(
             &in_flight,
+            &job_states,
             now,
-            PIPELINE_HANG_TIMEOUT,
-            no_unstarted,
+            timeout,
             left_count,
             &mut quarantined,
         );
+        if scan.newly_timed_out > 0 {
+            failed.fetch_add(scan.newly_timed_out, Ordering::Relaxed);
+        }
         for (key, elapsed_secs) in scan.newly_quarantined {
-            let recorded = super::make::record_warm_bad_timeout(&key);
-            failed.fetch_add(1, Ordering::Relaxed);
+            let recorded = record_timeout(&key);
             tracing::warn!(
                 pipeline = %key,
                 elapsed_secs,
@@ -908,9 +1013,15 @@ fn warm_pipelines(
 
         if scan.should_escape {
             worker_cancel.store(true, Ordering::Relaxed);
+            escaped = true;
+            let started = next.load(Ordering::Relaxed).min(total);
+            let unstarted = total.saturating_sub(started);
             tracing::warn!(
                 quarantined = quarantined.len(),
                 stuck_workers = left_count,
+                unstarted,
+                done = snap.done,
+                total,
                 "warm: all remaining pipeline workers are hung inside the driver; exiting cleanly after quarantining into warm-bad.txt"
             );
             break;
@@ -925,6 +1036,7 @@ fn warm_pipelines(
         cached: final_snap.cached,
         built: final_snap.built,
         failed: final_snap.failed,
+        escaped,
     }
 }
 
@@ -1036,77 +1148,78 @@ mod tests {
         let t0 = Instant::now();
         let timeout = PIPELINE_HANG_TIMEOUT;
         let in_flight = vec![
-            Mutex::new(Some(("key-a".to_owned(), t0))),
-            Mutex::new(Some(("key-b".to_owned(), t0 + Duration::from_secs(110)))),
+            Mutex::new(Some(InFlightItem {
+                job_idx: 0,
+                key: "key-a".to_owned(),
+                started: t0,
+            })),
+            Mutex::new(Some(InFlightItem {
+                job_idx: 1,
+                key: "key-b".to_owned(),
+                started: t0 + Duration::from_secs(110),
+            })),
         ];
+        let states = vec![AtomicU8::new(JOB_PENDING), AtomicU8::new(JOB_PENDING)];
         let mut quarantined = HashSet::new();
 
         // Below timeout: nothing quarantined, no escape.
         let s = scan_hung_pipelines(
             &in_flight,
+            &states,
             t0 + Duration::from_secs(119),
             timeout,
-            true,
             2,
             &mut quarantined,
         );
         assert!(s.newly_quarantined.is_empty());
+        assert_eq!(s.newly_timed_out, 0);
         assert!(!s.should_escape);
 
         // Worker 0 crosses timeout while worker 1 is still active and healthy.
         let s = scan_hung_pipelines(
             &in_flight,
+            &states,
             t0 + Duration::from_secs(120),
             timeout,
-            true,
             2,
             &mut quarantined,
         );
         assert_eq!(s.newly_quarantined, vec![("key-a".to_owned(), 120)]);
+        assert_eq!(s.newly_timed_out, 1);
         assert!(!s.should_escape);
 
-        // Repeated scan does not re-quarantine key-a.
+        // Repeated scan does not re-quarantine key-a or double-count timeout.
         let s = scan_hung_pipelines(
             &in_flight,
+            &states,
             t0 + Duration::from_secs(125),
             timeout,
-            true,
             2,
             &mut quarantined,
         );
         assert!(s.newly_quarantined.is_empty());
+        assert_eq!(s.newly_timed_out, 0);
         assert!(!s.should_escape);
 
         // Worker 1 clears its slot before decrementing `left`: wait for `left == active_count`.
         *in_flight[1].lock().unwrap() = None;
         let s = scan_hung_pipelines(
             &in_flight,
+            &states,
             t0 + Duration::from_secs(126),
             timeout,
-            true,
             2,
             &mut quarantined,
         );
         assert!(s.newly_quarantined.is_empty());
         assert!(!s.should_escape);
 
-        // Unstarted items remain: do not escape yet.
+        // Every remaining live worker is hung: escape cleanly even if unstarted jobs remain.
         let s = scan_hung_pipelines(
             &in_flight,
+            &states,
             t0 + Duration::from_secs(126),
             timeout,
-            false,
-            1,
-            &mut quarantined,
-        );
-        assert!(!s.should_escape);
-
-        // No unstarted items remain and every remaining worker is hung: escape cleanly.
-        let s = scan_hung_pipelines(
-            &in_flight,
-            t0 + Duration::from_secs(126),
-            timeout,
-            true,
             1,
             &mut quarantined,
         );
@@ -1116,30 +1229,166 @@ mod tests {
         // Zero remaining workers never triggers escape.
         let s = scan_hung_pipelines(
             &in_flight,
+            &states,
             t0 + Duration::from_secs(126),
             timeout,
-            true,
             0,
             &mut quarantined,
         );
         assert!(!s.should_escape);
 
-        // Two workers hung on the same key: quarantined once, escapes cleanly.
+        // Two workers hung on the same key: quarantined once, both jobs timed out once, escapes cleanly.
         let dup_flight = vec![
-            Mutex::new(Some(("key-dup".to_owned(), t0))),
-            Mutex::new(Some(("key-dup".to_owned(), t0))),
+            Mutex::new(Some(InFlightItem {
+                job_idx: 0,
+                key: "key-dup".to_owned(),
+                started: t0,
+            })),
+            Mutex::new(Some(InFlightItem {
+                job_idx: 1,
+                key: "key-dup".to_owned(),
+                started: t0,
+            })),
         ];
+        let dup_states = vec![AtomicU8::new(JOB_PENDING), AtomicU8::new(JOB_PENDING)];
         let mut dup_q = HashSet::new();
         let s = scan_hung_pipelines(
             &dup_flight,
+            &dup_states,
             t0 + Duration::from_secs(130),
             timeout,
-            true,
             2,
             &mut dup_q,
         );
         assert_eq!(s.newly_quarantined, vec![("key-dup".to_owned(), 130)]);
+        assert_eq!(s.newly_timed_out, 2);
         assert!(s.should_escape);
+    }
+
+    #[test]
+    fn timeout_then_late_completion_counts_once_and_conserves_progress() {
+        let state = AtomicU8::new(JOB_PENDING);
+        // Watchdog claims timeout (0 -> 2).
+        assert!(claim_job_timeout(&state));
+        assert!(!claim_job_timeout(&state));
+        // Late worker completion (0 -> 1) must be rejected so cached/built/failed never double-counts.
+        assert!(!claim_job_completion(&state));
+
+        let completed_state = AtomicU8::new(JOB_PENDING);
+        assert!(claim_job_completion(&completed_state));
+        assert!(!claim_job_timeout(&completed_state));
+
+        // End-to-end 2-worker run where job 0 times out then completes late while job 1 succeeds.
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let release_worker = Arc::clone(&release);
+        let worker_done = Arc::new((Mutex::new(false), Condvar::new()));
+        let worker_done_signal = Arc::clone(&worker_done);
+        let timed_out_keys = Arc::new(Mutex::new(Vec::new()));
+        let timed_out_rec = Arc::clone(&timed_out_keys);
+        let cancel = AtomicBool::new(false);
+
+        let stats = warm_pipelines_with(
+            &["job-slow", "job-fast"],
+            |k| (*k).to_owned(),
+            move |k| {
+                driver_call(|| {
+                    if *k == "job-slow" {
+                        let (lock, cv) = &*release_worker;
+                        let mut go = lock.lock().unwrap();
+                        while !*go {
+                            let (g, _) = cv.wait_timeout(go, Duration::from_millis(5)).unwrap();
+                            go = g;
+                        }
+                        let (dl, dcv) = &*worker_done_signal;
+                        *dl.lock().unwrap() = true;
+                        dcv.notify_all();
+                        PipelineOutcome::Compiled
+                    } else {
+                        PipelineOutcome::Cached
+                    }
+                })
+            },
+            move |key| {
+                timed_out_rec.lock().unwrap().push(key.to_owned());
+                // Release the slow worker immediately AFTER timeout so it races back with Compiled.
+                let (lock, cv) = &*release;
+                *lock.lock().unwrap() = true;
+                cv.notify_all();
+                true
+            },
+            2,
+            Duration::from_millis(40),
+            Duration::from_millis(10),
+            &cancel,
+            &|_| {},
+        );
+
+        // Wait for the late worker to finish its post-timeout path.
+        let (dl, dcv) = &*worker_done;
+        let mut done_flag = dl.lock().unwrap();
+        while !*done_flag {
+            let (g, _) = dcv.wait_timeout(done_flag, Duration::from_millis(50)).unwrap();
+            done_flag = g;
+        }
+
+        assert_eq!(stats.total, 2);
+        assert_eq!(stats.cached, 1);
+        assert_eq!(stats.built, 0, "late completion after timeout must not increment built");
+        assert_eq!(stats.failed, 1);
+        assert_eq!(stats.done, stats.cached + stats.built + stats.failed);
+        assert_eq!(*timed_out_keys.lock().unwrap(), vec!["job-slow".to_owned()]);
+    }
+
+    #[test]
+    fn single_worker_hang_with_unstarted_jobs_escapes_cleanly() {
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let release_worker = Arc::clone(&release);
+        let job2_ran = Arc::new(AtomicBool::new(false));
+        let job2_ran_worker = Arc::clone(&job2_ran);
+        let cancel = AtomicBool::new(false);
+
+        let started = Instant::now();
+        let stats = warm_pipelines_with(
+            &["job-1-hung", "job-2-unstarted"],
+            |k| (*k).to_owned(),
+            move |k| {
+                driver_call(|| {
+                    if *k == "job-1-hung" {
+                        let (lock, cv) = &*release_worker;
+                        let mut go = lock.lock().unwrap();
+                        while !*go {
+                            let (g, _) = cv.wait_timeout(go, Duration::from_millis(10)).unwrap();
+                            go = g;
+                        }
+                        PipelineOutcome::Compiled
+                    } else {
+                        job2_ran_worker.store(true, Ordering::Relaxed);
+                        PipelineOutcome::Compiled
+                    }
+                })
+            },
+            |_| true,
+            1,
+            Duration::from_millis(40),
+            Duration::from_millis(10),
+            &cancel,
+            &|_| {},
+        );
+        let elapsed = started.elapsed();
+
+        // Release detached worker cleanly so the test process leaks no sleeping thread.
+        let (lock, cv) = &*release;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+
+        assert!(elapsed < Duration::from_secs(2), "single-worker hang must escape instead of deadlocking ({elapsed:?})");
+        assert!(stats.escaped, "all-hung escape must mark stage incomplete so manifest is not flushed");
+        assert_eq!(stats.total, 2);
+        assert_eq!(stats.done, 1);
+        assert_eq!(stats.failed, 1);
+        assert_eq!(stats.built, 0);
+        assert_eq!(stats.cached, 0);
+        assert!(!job2_ran.load(Ordering::Relaxed), "worker_cancel must prevent unstarted jobs from running after escape");
     }
 
     #[test]

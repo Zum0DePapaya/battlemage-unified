@@ -69,12 +69,79 @@ impl History {
         let denoise = role == Role::Denoise;
         std::mem::replace(&mut self.owed, denoise) || denoise
     }
+
+    fn invalidate(&mut self) {
+        self.owed = false;
+    }
 }
 
-struct BackupEntry {
-    atlas: Weak<HostTexture>,
-    backup: ID3D12Resource,
+struct BackupEntry<K = Weak<HostTexture>, B = ID3D12Resource> {
+    atlas: K,
+    backup: B,
     history: History,
+}
+
+fn backup_with<K, B: Clone>(
+    backups: &Mutex<Vec<BackupEntry<K, B>>>,
+    matches: impl Fn(&K) -> bool,
+    make_key: impl FnOnce() -> K,
+    role: Role,
+    mut make_backup: impl FnMut() -> Option<B>,
+) -> Option<B> {
+    let mut make_key = Some(make_key);
+    let mut made = None;
+    loop {
+        let mut entries = backups.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = entries.iter().position(|e| matches(&e.atlas)) {
+            let mut entry = entries.remove(i);
+            let result = entry.history.visit(role).then(|| entry.backup.clone());
+            entries.push(entry);
+            return result;
+        }
+        if role == Role::Tracer {
+            return None;
+        }
+        if let Some(backup) = made.take() {
+            let evicted = (entries.len() == MAX_BACKUPS).then(|| entries.remove(0));
+            entries.push(BackupEntry {
+                atlas: (make_key.take().expect("key constructor used once"))(),
+                backup,
+                history: History { owed: true },
+            });
+            let result = entries.last().unwrap().backup.clone();
+            drop(entries);
+            drop(evicted);
+            return Some(result);
+        }
+        drop(entries);
+        // Recheck after allocation in case another recorder won the race.
+        made = Some(make_backup()?);
+    }
+}
+
+fn invalidate_backup<K, B>(backups: &Mutex<Vec<BackupEntry<K, B>>>, matches: impl Fn(&K) -> bool) {
+    let mut entries = backups.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = entries.iter_mut().find(|e| matches(&e.atlas)) {
+        entry.history.invalidate();
+    }
+}
+
+fn claim_denoise_backup<K, B: Clone>(
+    next: &AtomicU32,
+    busy: &'static [AtomicBool],
+    backups: &Mutex<Vec<BackupEntry<K, B>>>,
+    matches: impl Fn(&K) -> bool,
+    make_key: impl FnOnce() -> K,
+    make_backup: impl FnMut() -> Option<B>,
+    on_exhausted: impl FnOnce(),
+) -> Option<(u32, PairLease, B)> {
+    let Some((pair, lease)) = PairLease::claim_any(next, busy) else {
+        invalidate_backup(backups, &matches);
+        on_exhausted();
+        return None;
+    };
+    let backup = backup_with(backups, matches, make_key, Role::Denoise, make_backup)?;
+    Some((pair, lease, backup))
 }
 
 // HostList::hold releases the pair on abandonment or after GPU retirement.
@@ -203,37 +270,13 @@ impl Unpacker {
         desc: &D3D12_RESOURCE_DESC,
         role: Role,
     ) -> Option<ID3D12Resource> {
-        let mut made = None;
-        loop {
-            let mut entries = self.backups.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(i) = entries
-                .iter()
-                .position(|e| e.atlas.as_ptr() == Arc::as_ptr(atlas))
-            {
-                let mut entry = entries.remove(i);
-                let result = entry.history.visit(role).then(|| entry.backup.clone());
-                entries.push(entry);
-                return result;
-            }
-            if role == Role::Tracer {
-                return None;
-            }
-            if let Some(backup) = made.take() {
-                let evicted = (entries.len() == MAX_BACKUPS).then(|| entries.remove(0));
-                entries.push(BackupEntry {
-                    atlas: Arc::downgrade(atlas),
-                    backup,
-                    history: History { owed: true },
-                });
-                let result = entries.last().unwrap().backup.clone();
-                drop(entries);
-                drop(evicted);
-                return Some(result);
-            }
-            drop(entries);
-            // Recheck after allocation in case another recorder won the race.
-            made = Some(make_backup(device, desc).map_err(disable).ok()?);
-        }
+        backup_with(
+            &self.backups,
+            |k| k.as_ptr() == Arc::as_ptr(atlas),
+            || Arc::downgrade(atlas),
+            role,
+            || make_backup(device, desc).map_err(disable).ok(),
+        )
     }
 }
 
@@ -355,12 +398,18 @@ pub(crate) fn unpack_after_denoise(list: &HostList, state: &mut State, role: Rol
         return;
     };
     static BUSY: [AtomicBool; RING_PAIRS as usize] = [const { AtomicBool::new(false) }; RING_PAIRS as usize];
-    let Some(backup) = pass.backup(device, &atlas, &desc, role) else {
-        return;
-    };
-    let Some((pair, lease)) = PairLease::claim_any(&pass.next, &BUSY) else {
-        static WARN: std::sync::Once = std::sync::Once::new();
-        WARN.call_once(|| tracing::warn!("shadow atlas descriptor pair still in use, skipping unpack"));
+    let Some((pair, lease, backup)) = claim_denoise_backup(
+        &pass.next,
+        &BUSY,
+        &pass.backups,
+        |k| k.as_ptr() == Arc::as_ptr(&atlas),
+        || Arc::downgrade(&atlas),
+        || make_backup(device, &desc).map_err(disable).ok(),
+        || {
+            static WARN: std::sync::Once = std::sync::Once::new();
+            WARN.call_once(|| tracing::warn!("shadow atlas descriptor pair still in use, skipping unpack"));
+        },
+    ) else {
         return;
     };
     let slot = pair * 2;
@@ -488,6 +537,135 @@ mod tests {
         assert!(h.visit(Role::Denoise));
         assert!(h.visit(Role::Denoise));
         assert!(h.visit(Role::of("e6ac855a4cddb16d").unwrap()));
+    }
+
+    #[test]
+    fn lease_first_denoise_denoise_tracer_keeps_backup_and_clears_after_trace() {
+        static BUSY: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
+        let next = AtomicU32::new(0);
+        let backups: Mutex<Vec<BackupEntry<usize, u32>>> = Mutex::new(Vec::new());
+        let mut allocs = 0u32;
+
+        let (_, lease1, b1) = claim_denoise_backup(
+            &next,
+            &BUSY,
+            &backups,
+            |&k| k == 1,
+            || 1,
+            || {
+                allocs += 1;
+                Some(100 + allocs)
+            },
+            || panic!("ring should not be exhausted"),
+        )
+        .unwrap();
+        assert_eq!(b1, 101);
+        assert_eq!(allocs, 1);
+        drop(lease1);
+
+        // Second consecutive denoise reuses the existing backup and keeps owed = true.
+        let (_, lease2, b2) = claim_denoise_backup(
+            &next,
+            &BUSY,
+            &backups,
+            |&k| k == 1,
+            || 1,
+            || {
+                allocs += 1;
+                Some(100 + allocs)
+            },
+            || panic!("ring should not be exhausted"),
+        )
+        .unwrap();
+        assert_eq!(b2, 101);
+        assert_eq!(allocs, 1);
+        drop(lease2);
+
+        // Subsequent tracer restores once, then clears owed.
+        assert_eq!(
+            backup_with(&backups, |&k| k == 1, || 1, Role::Tracer, || panic!("tracer never allocates")),
+            Some(101)
+        );
+        assert_eq!(
+            backup_with(&backups, |&k| k == 1, || 1, Role::Tracer, || panic!("tracer never allocates")),
+            None
+        );
+    }
+
+    #[test]
+    fn lease_exhaustion_on_denoise_invalidates_prior_owed_backup() {
+        static BUSY: [AtomicBool; 1] = [const { AtomicBool::new(false) }; 1];
+        let next = AtomicU32::new(0);
+        let backups: Mutex<Vec<BackupEntry<usize, u32>>> = Mutex::new(Vec::new());
+
+        // Frame 1 denoise populates backup with owed = true.
+        let (_, lease1, b1) = claim_denoise_backup(
+            &next,
+            &BUSY,
+            &backups,
+            |&k| k == 42,
+            || 42,
+            || Some(777),
+            || panic!("first claim must succeed"),
+        )
+        .unwrap();
+        assert_eq!(b1, 777);
+        drop(lease1);
+
+        // Exhaust descriptor ring before Frame 2 denoise.
+        let held = PairLease::claim(&BUSY[0]).unwrap();
+        let mut warned = false;
+        let skipped = claim_denoise_backup(
+            &next,
+            &BUSY,
+            &backups,
+            |&k| k == 42,
+            || 42,
+            || panic!("must not allocate when ring is exhausted"),
+            || warned = true,
+        );
+        assert!(skipped.is_none());
+        assert!(warned);
+        drop(held);
+
+        // Next tracer must NOT restore the stale Frame 1 backup.
+        assert_eq!(
+            backup_with(&backups, |&k| k == 42, || 42, Role::Tracer, || None),
+            None
+        );
+    }
+
+    #[test]
+    fn fresh_atlas_lease_exhaustion_never_creates_owed_entry() {
+        static BUSY: [AtomicBool; 1] = [const { AtomicBool::new(false) }; 1];
+        let next = AtomicU32::new(0);
+        let backups: Mutex<Vec<BackupEntry<usize, u32>>> = Mutex::new(Vec::new());
+
+        let held = PairLease::claim(&BUSY[0]).unwrap();
+        let mut alloc_called = false;
+        let mut warned = false;
+        let skipped = claim_denoise_backup(
+            &next,
+            &BUSY,
+            &backups,
+            |&k| k == 99,
+            || 99,
+            || {
+                alloc_called = true;
+                Some(555)
+            },
+            || warned = true,
+        );
+        assert!(skipped.is_none());
+        assert!(warned);
+        assert!(!alloc_called, "backup resource must not be allocated when no lease is available");
+        assert!(backups.lock().unwrap().is_empty(), "exhausted fresh atlas must not leave an owed entry");
+        drop(held);
+
+        assert_eq!(
+            backup_with(&backups, |&k| k == 99, || 99, Role::Tracer, || None),
+            None
+        );
     }
 
     #[test]

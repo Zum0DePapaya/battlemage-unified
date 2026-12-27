@@ -330,6 +330,34 @@ pub(crate) fn failed_reason() -> Option<String> {
 
 /// Tracks whether `swap_chain()` capped `max_interpolated_frames` to `1` (2x)
 /// due to `cardmem::small_card()` VRAM safety.
+/// VRAM / UMA budget cap (`<= 9 GiB` / `9216 MiB`) at or below which XeSS-FG
+/// limits frame generation to 2x (`max_interpolated_frames = 1`). Keeps 8 GB
+/// discrete GPUs and `<= 9 GiB` UMA safe while allowing 10 GB B570 (`10074-10240 MiB`),
+/// 12 GB+ discrete GPUs, and `> 9 GiB` UMA free choice of 3x/4x in F10.
+const FG_SMALL_CARD_MAX: u64 = 9 << 30;
+
+fn fg_small_card_cap(physical_bytes: u64, uma: bool, uma_budget_bytes: Option<u64>) -> bool {
+    if crate::cardmem::is_uma_memory(physical_bytes, uma) {
+        uma_budget_bytes.is_some_and(|b| b > 0 && b <= FG_SMALL_CARD_MAX)
+    } else {
+        physical_bytes > 0 && physical_bytes <= FG_SMALL_CARD_MAX
+    }
+}
+
+fn fg_small_card_capped_now() -> bool {
+    let Some(host) = crate::host::host_if_initialized() else {
+        return false;
+    };
+    let physical = host.adapter_memory();
+    let uma = crate::host::is_uma_if_ready();
+    let uma_budget = if crate::cardmem::is_uma_memory(physical, uma) {
+        host.video_memory().map(|[system, ..]| system)
+    } else {
+        None
+    };
+    fg_small_card_cap(physical, uma, uma_budget)
+}
+
 static SMALL_CARD_CAPPED: AtomicBool = AtomicBool::new(false);
 
 fn format_menu_status_active(version: &str, each: u32, requested: u32, small_card_capped: bool) -> String {
@@ -1031,7 +1059,7 @@ pub(crate) fn swap_chain(
         return None;
     }
     let flags = PREFERRED_INIT_FLAGS.load(Relaxed);
-    let small_card_capped = crate::cardmem::small_card();
+    let small_card_capped = fg_small_card_capped_now();
     let max_interp_param = if small_card_capped { 1 } else { u32::MAX };
     let mut params = InitParams {
         application_swap_chain: null_mut(),
@@ -3284,13 +3312,42 @@ mod tests {
         assert_eq!(effective_interpolated(3, most_after_4x_refusal), 2);
         assert_eq!(effective_interpolated(4, most_after_4x_refusal), 2);
 
-        // Menu status explains the small_card() 2x cap when the user requested 3x/4x.
+        // Menu status explains the VRAM 2x cap when the user requested 3x/4x.
         let capped = format_menu_status_active("1.3.1", 2, 3, true);
         assert!(capped.contains("2x") && capped.contains("capped from 3x"), "got: {capped}");
         let uncapped_2x = format_menu_status_active("1.3.1", 2, 2, true);
         assert!(!uncapped_2x.contains("capped"), "got: {uncapped_2x}");
         let active_3x = format_menu_status_active("1.3.1", 3, 3, false);
         assert!(!active_3x.contains("capped") && active_3x.contains("3x"), "got: {active_3x}");
+    }
+
+    #[test]
+    fn xefg_small_card_cap_unlocks_10gb_b570_while_capping_8gb_and_low_uma() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        let max_param = |phys, uma, budget| if fg_small_card_cap(phys, uma, budget) { 1 } else { u32::MAX };
+
+        // 8 GiB discrete (A750 / RTX 5060): capped at 2x (max_interpolated_frames = 1).
+        assert!(fg_small_card_cap(8 * GIB, false, None));
+        assert_eq!(max_param(8 * GIB, false, None), 1);
+
+        // 10 GB B570 (10074..=10240 MiB discrete): uncapped (u32::MAX) for free 3x/4x choice.
+        assert!(!fg_small_card_cap(10_074 * MIB, false, None));
+        assert_eq!(max_param(10_074 * MIB, false, None), u32::MAX);
+        assert!(!fg_small_card_cap(10 * GIB, false, None));
+        assert_eq!(max_param(10 * GIB, false, None), u32::MAX);
+
+        // 12 GiB B580 discrete: uncapped.
+        assert!(!fg_small_card_cap(12 * GIB, false, None));
+        assert_eq!(max_param(12 * GIB, false, None), u32::MAX);
+
+        // 8382 MiB 130V UMA: capped at 2x.
+        assert!(fg_small_card_cap(128 * MIB, true, Some(8_382 * MIB)));
+        assert_eq!(max_param(128 * MIB, true, Some(8_382 * MIB)), 1);
+
+        // 20 GiB B390 UMA: uncapped.
+        assert!(!fg_small_card_cap(128 * MIB, true, Some(20 * GIB)));
+        assert_eq!(max_param(128 * MIB, true, Some(20 * GIB)), u32::MAX);
     }
 
     #[test]

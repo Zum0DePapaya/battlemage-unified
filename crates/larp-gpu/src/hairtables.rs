@@ -71,9 +71,11 @@ impl Tables {
                 continue;
             }
             for (table, view) in self.slots.iter().zip(views) {
-                if let Some(View::Shader(resource, _)) = view {
-                    table.store(resource, Release);
-                }
+                let resource = match view {
+                    Some(View::Shader(resource, _)) => resource,
+                    _ => 0,
+                };
+                table.store(resource, Release);
             }
             return;
         }
@@ -135,12 +137,39 @@ mod tests {
         assert!(!tables.holds(0) && !tables.holds(0x10));
         tables.note([Some(View::Shader(0x10, None)), Some(View::Shader(0x20, None))]);
         assert!(tables.holds(0x10) && tables.holds(0x20) && !tables.holds(0x30));
-        // A view that is missing or of another kind leaves the one known.
+        // A view that is missing or of another kind clears its slot instead of retaining stale IDs.
         tables.note([None, Some(View::Constant(0x30, 256))]);
-        assert!(tables.holds(0x10) && tables.holds(0x20) && !tables.holds(0x30));
+        assert!(!tables.holds(0x10) && !tables.holds(0x20) && !tables.holds(0x30));
         // Made again by the title: the new one, and no longer the old.
         tables.note([Some(View::Shader(0x40, None)), None]);
         assert!(tables.holds(0x40) && !tables.holds(0x10));
+    }
+
+    #[test]
+    fn partial_missing_non_srv_and_absent_root_clear_stale_slots() {
+        let tables = Tables::new();
+        // [A, B] -> [None, C] clears slot 0 (A) and publishes C in slot 1.
+        tables.note([Some(View::Shader(0x100, None)), Some(View::Shader(0x200, None))]);
+        assert!(tables.holds(0x100) && tables.holds(0x200));
+        tables.note([None, Some(View::Shader(0x300, None))]);
+        assert!(!tables.holds(0x100), "slot 0 must be cleared when updated to None");
+        assert!(!tables.holds(0x200), "slot 1 old resource must be replaced");
+        assert!(tables.holds(0x300), "slot 1 new SRV must be published");
+
+        // Non-SRV views clear their respective slots.
+        tables.note([Some(View::Shader(0x400, None)), Some(View::Shader(0x500, None))]);
+        tables.note([
+            Some(View::Constant(0x600, 256)),
+            Some(View::Unordered(0x700, 0, None)),
+        ]);
+        assert!(!tables.holds(0x400) && !tables.holds(0x500));
+        assert!(!tables.holds(0x600) && !tables.holds(0x700));
+
+        // Absent root ([None, None]) clears both slots cleanly.
+        tables.note([Some(View::Shader(0x800, None)), Some(View::Shader(0x900, None))]);
+        assert!(tables.holds(0x800) && tables.holds(0x900));
+        tables.note([None, None]);
+        assert!(!tables.holds(0x800) && !tables.holds(0x900));
     }
 
     #[test]
@@ -152,8 +181,8 @@ mod tests {
         // Another object released: the tables stay.
         tables.forget(0x30);
         assert!(tables.holds(0x20));
-        // Named again by a later resolve: a table again.
-        tables.note([Some(View::Shader(0x10, None)), None]);
+        // Named again by a later resolve: both tables are active.
+        tables.note([Some(View::Shader(0x10, None)), Some(View::Shader(0x20, None))]);
         assert!(tables.holds(0x10) && tables.holds(0x20));
     }
 

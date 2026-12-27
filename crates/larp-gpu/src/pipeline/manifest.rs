@@ -515,15 +515,23 @@ impl Parts {
     }
 }
 
-/// This run's identity, `None` (no manifest) if the executable cannot be read.
-fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
-    let exe = match exe_hash() {
-        Ok(exe) => exe,
+/// Cached blake3 hash of the running executable (`std::env::current_exe()`),
+/// shared by the warm manifest and `warm-bad.txt` fingerprinting so disk I/O
+/// happens at most once per process.
+pub(super) fn executable_identity() -> Option<[u8; 32]> {
+    static EXE: OnceLock<Option<[u8; 32]>> = OnceLock::new();
+    *EXE.get_or_init(|| match exe_hash() {
+        Ok(exe) => Some(exe),
         Err(e) => {
             tracing::warn!(error = %e, "pipeline warm manifest: off, the executable cannot be read");
-            return None;
+            None
         }
-    };
+    })
+}
+
+/// This run's identity, `None` (no manifest) if the executable cannot be read.
+fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
+    let exe = executable_identity()?;
     let host = crate::host::host();
     let parts = Parts {
         dir: dir.as_os_str().as_encoded_bytes().to_vec(),
@@ -559,7 +567,7 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
 /// file are in the executable's hash
 /// ([`Parts::exe`]). Not `build`'s hash itself: that file is left as it is.
 /// An input added to `build` is to be added here.
-fn translation_settings() -> [u8; 32] {
+pub(super) fn translation_settings() -> [u8; 32] {
     translation_settings_for_alchemist(
         larp_shader::emit::host_float_bits(),
         larp_shader::emit::no_live_quads_key().as_deref(),

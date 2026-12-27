@@ -3938,7 +3938,8 @@ impl State {
         ready
     }
 
-    /// Remember the two colour textures bound by the hair resolve.
+    /// Remember the two colour textures bound by the hair resolve, or clear
+    /// stale table IDs when root slot 0 is not a descriptor table.
     fn note_hair_tables(&self) {
         if let Some(&Root::Table(first)) = self.compute.first() {
             crate::hairtables::note_with(|| {
@@ -3948,6 +3949,8 @@ impl State {
                     crate::descriptor::view(handle)
                 })
             });
+        } else {
+            crate::hairtables::note_with(|| [None, None]);
         }
     }
 
@@ -5342,12 +5345,12 @@ impl State {
             once!("dispatch: dropped, with a graphics pipeline");
             return;
         }
-        if p.hair_resolve {
-            self.note_hair_tables();
-        }
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
+        }
+        if p.hair_resolve {
+            self.note_hair_tables();
         }
         let asked = [x, y, z];
         let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
@@ -8206,9 +8209,6 @@ impl State {
             ));
             return false;
         }
-        if kind == DISPATCH && p.hair_resolve {
-            self.note_hair_tables();
-        }
         let _keeping = if kind == MESH {
             self.mesh_run_start(list)
         } else {
@@ -8310,6 +8310,9 @@ impl State {
         if !ran {
             why("prepare failed");
             return false;
+        }
+        if kind == DISPATCH && p.hair_resolve {
+            self.note_hair_tables();
         }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {

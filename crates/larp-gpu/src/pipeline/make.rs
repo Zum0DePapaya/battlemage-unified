@@ -4115,29 +4115,54 @@ fn amd_host() -> bool {
 }
 
 /// What a warm-bad entry depends on besides the title: the translator with
-/// its settings, the crate build, the host vendor, its driver's version, and
-/// the active replacement shaders' identity. A translator, replacement, or
-/// driver update retries guarded pipelines automatically; bare-key lines
-/// apply regardless.
+/// its effective settings, the executable build identity, the host vendor and
+/// PCI adapter `(vendor_id, device_id)`, its driver's version, and the active
+/// replacement shaders' identity. A translator, `larp-gpu` build, replacement,
+/// adapter, or driver update retries guarded pipelines automatically; valid
+/// bare 32-hex key lines apply regardless.
 fn warm_fingerprint() -> String {
+    // Initialize host adapter detection first so vendor/device IDs and
+    // host-dependent translation settings are populated consistently.
+    let amd = amd_host();
+    let exe = super::manifest::executable_identity().unwrap_or([0u8; 32]);
+    let translation = super::manifest::translation_settings();
     warm_fingerprint_for(
-        amd_host(),
+        amd,
         crate::host::is_intel(),
+        crate::host::host_vendor(),
+        crate::host::host_device_id(),
         driver_version(),
         &crate::shader_replace::identity(),
+        &exe,
+        &translation,
     )
 }
 
-fn warm_fingerprint_for(amd: bool, intel: bool, driver: i64, replacements: &[u8; 32]) -> String {
+#[allow(clippy::too_many_arguments)]
+fn warm_fingerprint_for(
+    amd: bool,
+    intel: bool,
+    vendor_id: u32,
+    device_id: u32,
+    driver: i64,
+    replacements: &[u8; 32],
+    exe_identity: &[u8; 32],
+    translation: &[u8; 32],
+) -> String {
     let mut h = blake3::Hasher::new();
+    h.update(b"v2\0");
     for source in larp_shader::sources() {
         h.update(&(source.len() as u64).to_le_bytes());
         h.update(source.as_bytes());
     }
     h.update(env!("CARGO_PKG_VERSION").as_bytes());
     h.update(&[u8::from(amd), u8::from(intel)]);
+    h.update(&vendor_id.to_le_bytes());
+    h.update(&device_id.to_le_bytes());
     h.update(&driver.to_le_bytes());
     h.update(replacements);
+    h.update(exe_identity);
+    h.update(translation);
     h.finalize().to_hex()[..16].to_owned()
 }
 
@@ -4196,10 +4221,8 @@ fn parse_bad_keys(text: &str, fingerprint: &str) -> HashSet<String> {
             continue;
         };
         if let Some(second) = parts.next() {
-            if let Some(fp) = second.strip_prefix("fp=")
-                && is_hex(fp, 16)
-            {
-                if fp == fingerprint {
+            if let Some(fp) = second.strip_prefix("fp=") {
+                if is_hex(fp, 16) && is_hex(first, 32) && fp == fingerprint {
                     keys.insert(first.to_owned());
                 }
                 continue;
@@ -4211,7 +4234,9 @@ fn parse_bad_keys(text: &str, fingerprint: &str) -> HashSet<String> {
                 continue;
             }
         }
-        keys.insert(first.to_owned());
+        if is_hex(first, 32) {
+            keys.insert(first.to_owned());
+        }
     }
     keys
 }
@@ -5502,24 +5527,25 @@ mod tests {
                 k_fp_first,
                 k_legacy.clone(),
                 k_bare.clone(),
-                "manual-skip-key".to_owned(),
-                k_bad_tag.clone(),
             ])
         );
         assert_eq!(
             parse_bad_keys(&text, "0011223344556677"),
-            HashSet::from([
-                k_stale,
-                k_legacy.clone(),
-                k_bare.clone(),
-                "manual-skip-key".to_owned(),
-                k_bad_tag.clone(),
-            ])
+            HashSet::from([k_stale, k_legacy.clone(), k_bare.clone()])
         );
         assert_eq!(
             parse_bad_keys(&text, "ffffffffffffffff"),
-            HashSet::from([k_legacy, k_bare, "manual-skip-key".to_owned(), k_bad_tag,])
+            HashSet::from([k_legacy, k_bare])
         );
+        // Malformed fp= tags and non-32-hex garbage must never fall through to bare quarantine.
+        let malformed = format!(
+            "{k_bad_tag} fp=bad reason\n\
+             {k_bad_tag} fp=1234 short\n\
+             not-a-hex-key fp=8899aabbccddeeff\n\
+             garbage-token\n\
+             deadbeef too-short\n"
+        );
+        assert!(parse_bad_keys(&malformed, "8899aabbccddeeff").is_empty());
     }
 
     #[test]
@@ -5536,13 +5562,29 @@ mod tests {
         let rep0 = [0x11u8; 32];
         let mut rep1 = rep0;
         rep1[0] ^= 0x80;
-        let base = warm_fingerprint_for(false, false, 12345, &rep0);
-        let intel = warm_fingerprint_for(false, true, 12345, &rep0);
-        let replaced = warm_fingerprint_for(false, false, 12345, &rep1);
+        let exe0 = [0x22u8; 32];
+        let mut exe1 = exe0;
+        exe1[0] ^= 0x01;
+        let tr0 = [0x33u8; 32];
+        let mut tr1 = tr0;
+        tr1[0] ^= 0x01;
+
+        let base = warm_fingerprint_for(false, false, 0x8086, 0xe20b, 12345, &rep0, &exe0, &tr0);
+        let intel = warm_fingerprint_for(false, true, 0x8086, 0xe20b, 12345, &rep0, &exe0, &tr0);
+        let replaced = warm_fingerprint_for(false, false, 0x8086, 0xe20b, 12345, &rep1, &exe0, &tr0);
+        let other_dev = warm_fingerprint_for(false, false, 0x8086, 0xe20c, 12345, &rep0, &exe0, &tr0);
+        let other_vendor = warm_fingerprint_for(false, false, 0x10de, 0xe20b, 12345, &rep0, &exe0, &tr0);
+        let other_exe = warm_fingerprint_for(false, false, 0x8086, 0xe20b, 12345, &rep0, &exe1, &tr0);
+        let other_tr = warm_fingerprint_for(false, false, 0x8086, 0xe20b, 12345, &rep0, &exe0, &tr1);
+
         assert_eq!(base.len(), 16);
         assert!(is_hex(&base, 16));
         assert_ne!(base, intel, "flipping Intel host flag must change warm-bad fingerprint");
         assert_ne!(base, replaced, "changing shader-replace identity must change warm-bad fingerprint");
+        assert_ne!(base, other_dev, "changing adapter PCI device_id must change warm-bad fingerprint");
+        assert_ne!(base, other_vendor, "changing adapter PCI vendor_id must change warm-bad fingerprint");
+        assert_ne!(base, other_exe, "changing executable build hash must change warm-bad fingerprint");
+        assert_ne!(base, other_tr, "changing translation settings must change warm-bad fingerprint");
         assert_ne!(intel, replaced);
     }
 
