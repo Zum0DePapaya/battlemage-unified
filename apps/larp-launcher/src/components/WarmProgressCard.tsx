@@ -172,7 +172,7 @@ export function WarmProgressCard({ compact = false }: WarmProgressCardProps) {
             )}
             <span>{ctx.uiT("warm.cached", { count: wp.cached })}</span>
             <span>{ctx.uiT("warm.new", { count: wp.built })}</span>
-            {wp.failed > 0 && wp.failed <= 25 && wp.stage !== "error" ? (
+            {wp.failed > 0 && wp.failed <= 25 && wp.stage !== "error" && !wp.incomplete ? (
               <span
                 style={{ color: "var(--warn)", fontWeight: 600 }}
                 title="A few unused catalog permutations are skipped by the driver — safe to ignore."
@@ -182,7 +182,7 @@ export function WarmProgressCard({ compact = false }: WarmProgressCardProps) {
             ) : (
               <span
                 style={
-                  wp.failed > 25 || (wp.failed > 0 && wp.stage === "error")
+                  wp.failed > 25 || (wp.failed > 0 && (wp.stage === "error" || wp.incomplete))
                     ? { color: "var(--danger)", fontWeight: 700 }
                     : undefined
                 }

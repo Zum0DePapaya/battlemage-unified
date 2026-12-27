@@ -61,6 +61,7 @@ export type WarmStageKind =
   | "error";
 
 export interface WarmProgressPayload {
+  runId?: number;
   running: boolean;
   stage: WarmStageKind;
   done: number;
@@ -68,6 +69,7 @@ export interface WarmProgressPayload {
   cached: number;
   built: number;
   failed: number;
+  incomplete?: boolean;
   elapsedMs: number | null;
   message: string;
 }

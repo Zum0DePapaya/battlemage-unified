@@ -151,3 +151,60 @@ export function updateWarmEta(
   const remainingSecs = remaining / itemsPerSec;
   return { state, label: formatCoarseEtaSeconds(remainingSecs) };
 }
+
+export interface WarmProgressLike {
+  runId?: number;
+  running: boolean;
+  stage: string;
+  done: number;
+  total: number;
+}
+
+function warmStageRank(stage: string): number {
+  if (stage === "pipelines") return 2;
+  if (stage === "shaders") return 1;
+  return 0;
+}
+
+/**
+ * Returns whether an incoming `WARM_PROGRESS` event belongs to the current or
+ * a newer warm run (rejecting stale late events from older `runId`s).
+ */
+export function isCurrentWarmRunEvent(
+  incoming: Pick<WarmProgressLike, "runId">,
+  activeRunId: number,
+): boolean {
+  if (incoming.runId == null) return true;
+  return incoming.runId >= activeRunId;
+}
+
+/**
+ * Merges the synchronous `start_warm` reply (`initial`) with any `WARM_PROGRESS`
+ * event (`cur`) that arrived before the IPC promise resolved:
+ * - Only merges progress when `cur.runId === initial.runId` (or runId absent).
+ * - Preserves terminal states and newer progress for the same run, including
+ *   same-stage zero-count ties where `cur.total > initial.total` (e.g. `0/500` over `0/0`).
+ */
+export function mergeInitialWarmReply<T extends WarmProgressLike>(
+  cur: T | null,
+  initial: T,
+): T {
+  if (!cur) return initial;
+  if (cur.runId != null && initial.runId != null && cur.runId !== initial.runId) {
+    return cur.runId > initial.runId ? cur : initial;
+  }
+  if (!cur.running && cur.stage !== "idle") return cur;
+  if (cur.running && initial.running) {
+    const curRank = warmStageRank(cur.stage);
+    const initRank = warmStageRank(initial.stage);
+    if (
+      curRank > initRank ||
+      (curRank === initRank &&
+        (cur.done > initial.done ||
+          (cur.done === initial.done && cur.total > initial.total)))
+    ) {
+      return cur;
+    }
+  }
+  return initial;
+}

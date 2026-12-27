@@ -65,6 +65,8 @@ import {
   computeWarmPercent,
   createWarmEtaState,
   formatWarmElapsed,
+  isCurrentWarmRunEvent,
+  mergeInitialWarmReply,
   updateWarmEta,
   type WarmEtaState,
 } from "./lib/warm";
@@ -254,6 +256,7 @@ export default function App() {
   });
   const [warmProgress, setWarmProgress] = useState<WarmProgressPayload | null>(null);
   const warmDismissTimer = useRef<number | null>(null);
+  const warmRunIdRef = useRef<number>(0);
   const [warmNowMs, setWarmNowMs] = useState<number>(() => Date.now());
   const warmStartRef = useRef<number | null>(null);
   const warmEtaStateRef = useRef<WarmEtaState>(createWarmEtaState());
@@ -729,6 +732,12 @@ export default function App() {
     );
     track(
       onLauncherEvent(IPC_EVENTS.WARM_PROGRESS, (payload) => {
+        if (!isCurrentWarmRunEvent(payload, warmRunIdRef.current)) {
+          return;
+        }
+        if (payload.runId != null && payload.runId > warmRunIdRef.current) {
+          warmRunIdRef.current = payload.runId;
+        }
         if (warmDismissTimer.current) {
           window.clearTimeout(warmDismissTimer.current);
           warmDismissTimer.current = null;
@@ -745,8 +754,11 @@ export default function App() {
             } else {
               notify(cleanMsg || uiTRef.current("toast.warmDone"));
             }
+            const finishedRunId = payload.runId;
             warmDismissTimer.current = window.setTimeout(() => {
-              setWarmProgress((cur) => (cur && !cur.running ? null : cur));
+              setWarmProgress((cur) =>
+                cur && !cur.running && cur.runId === finishedRunId ? null : cur,
+              );
             }, 12000);
           } else if (payload.stage === "cancelled") {
             notify(uiTRef.current("toast.warmCancelled"));
@@ -1076,20 +1088,10 @@ export default function App() {
       setWarmProgress(null);
       try {
         const initial = await ipc.startWarm(shadersOnly ?? null, jobs ?? null, drawnOnly ?? null);
-        setWarmProgress((cur) => {
-          if (!cur) return initial;
-          if (!cur.running && cur.stage !== "idle") return cur;
-          if (cur.running && initial.running) {
-            const rank = (s: WarmProgressPayload["stage"]) =>
-              s === "pipelines" ? 2 : s === "shaders" ? 1 : 0;
-            const curRank = rank(cur.stage);
-            const initRank = rank(initial.stage);
-            if (curRank > initRank || (curRank === initRank && cur.done > initial.done)) {
-              return cur;
-            }
-          }
-          return initial;
-        });
+        if (initial.runId != null && initial.runId > warmRunIdRef.current) {
+          warmRunIdRef.current = initial.runId;
+        }
+        setWarmProgress((cur) => mergeInitialWarmReply(cur, initial));
       } catch (e) {
         notify(uiTRef.current("toast.warmStartFailed", { error: errText(e) }));
       } finally {

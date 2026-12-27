@@ -926,18 +926,18 @@ async fn fix_nv_profile(app: State<'_, AppState>, mb: u32) -> Reply<NvProfileRes
     .await
 }
 
-fn read_pipeline_cache_dir(st: &AppState, resolved: &ResolvedPaths) -> Option<PathBuf> {
+fn resolve_launcher_pipelines_dir(
+    st: &AppState,
+    resolved: &ResolvedPaths,
+    custom_env: &std::collections::BTreeMap<String, String>,
+) -> Result<Option<PathBuf>, String> {
     let _io = st.settings_io.lock().unwrap();
-    settings_io::load_all_settings(
+    doctor::resolve_child_pipelines_dir(
+        resolved.cache_dir.as_deref().map(Path::new),
+        resolved.larp_root.as_deref().map(Path::new),
         resolved.settings_ini.as_deref().map(Path::new),
-        None,
-        None,
+        custom_env,
     )
-    .ok()
-    .and_then(|s| s.layer.get("pipeline_cache_dir").cloned())
-    .map(|s| s.trim().to_owned())
-    .filter(|s| !s.is_empty())
-    .map(PathBuf::from)
 }
 
 #[tauri::command]
@@ -981,9 +981,10 @@ async fn clean_legacy_settings(app: State<'_, AppState>) -> Reply<AllSettingsSna
 async fn cache_info(app: State<'_, AppState>) -> Reply<CacheInfo> {
     let st = app.inner().clone();
     blocking(move || {
-        let resolved = st.resolved_paths();
-        let pipe_dir = read_pipeline_cache_dir(&st, &resolved);
-        Ok(doctor::collect_cache_info(
+        let state_val = st.snapshot_state();
+        let resolved = resolve_paths(&state_val.paths);
+        let pipe_dir = resolve_launcher_pipelines_dir(&st, &resolved, &state_val.launch.custom_env)?;
+        Ok(doctor::collect_cache_info_at(
             resolved.cache_dir.as_deref().map(Path::new),
             pipe_dir.as_deref(),
         ))
@@ -1001,9 +1002,10 @@ async fn clean_compiled_cache(app: State<'_, AppState>) -> Reply<CleanCacheResul
                     .to_owned(),
             );
         }
-        let resolved = st.resolved_paths();
-        let pipe_dir = read_pipeline_cache_dir(&st, &resolved);
-        doctor::clean_compiled_cache(
+        let state_val = st.snapshot_state();
+        let resolved = resolve_paths(&state_val.paths);
+        let pipe_dir = resolve_launcher_pipelines_dir(&st, &resolved, &state_val.launch.custom_env)?;
+        doctor::clean_compiled_cache_at(
             resolved.cache_dir.as_deref().map(Path::new),
             pipe_dir.as_deref(),
         )
@@ -1021,12 +1023,10 @@ async fn prune_old_cache(app: State<'_, AppState>) -> Reply<CleanCacheResult> {
                     .to_owned(),
             );
         }
-        let resolved = st.resolved_paths();
-        let pipe_dir = read_pipeline_cache_dir(&st, &resolved);
-        doctor::prune_old_cache(
-            resolved.cache_dir.as_deref().map(Path::new),
-            pipe_dir.as_deref(),
-        )
+        let state_val = st.snapshot_state();
+        let resolved = resolve_paths(&state_val.paths);
+        let pipe_dir = resolve_launcher_pipelines_dir(&st, &resolved, &state_val.launch.custom_env)?;
+        doctor::prune_old_cache_at(pipe_dir.as_deref(), true)
     })
     .await
 }
@@ -1367,14 +1367,12 @@ fn assemble_tester_report(st: &AppState) -> (ResolvedPaths, String) {
         )
         .unwrap_or_default()
     };
-    let pipe_dir = settings
-        .layer
-        .get("pipeline_cache_dir")
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty());
-    let cache = doctor::collect_cache_info(
+    let pipe_dir = resolve_launcher_pipelines_dir(st, &resolved, &state_val.launch.custom_env)
+        .ok()
+        .flatten();
+    let cache = doctor::collect_cache_info_at(
         resolved.cache_dir.as_deref().map(Path::new),
-        pipe_dir.as_deref().map(Path::new),
+        pipe_dir.as_deref(),
     );
     let scan = sdk::sdk_scan(resolved.larp_exe.as_deref().map(Path::new), &st.hash_cache);
     let report_md = doctor::build_tester_report(&TesterReportInput {

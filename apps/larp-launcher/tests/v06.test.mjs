@@ -22,6 +22,10 @@ import {
   CUSTOM_ENV_TRAP_DENYLIST,
   parseAndValidateCustomEnvText,
 } from "../src/lib/launchPrefs.ts";
+import {
+  isCurrentWarmRunEvent,
+  mergeInitialWarmReply,
+} from "../src/lib/warm.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "../../..");
@@ -628,14 +632,52 @@ test("W7K: LARP_KEEP_GRAPHICS_PIPELINES denylisted, startWarm terminal-event rac
   const read = (rel) => fs.readFileSync(path.join(srcRoot, rel), "utf8");
 
   const app = read("App.tsx");
-  assert.ok(app.includes("if (!cur.running && cur.stage !== \"idle\") return cur;"));
+  assert.ok(app.includes("mergeInitialWarmReply(cur, initial)"));
+  assert.ok(app.includes("isCurrentWarmRunEvent(payload, warmRunIdRef.current)"));
+
+  const card = read("components/WarmProgressCard.tsx");
+  assert.ok(card.includes('wp.failed > 0 && wp.failed <= 25 && wp.stage !== "error" && !wp.incomplete'));
 
   const ipcSrc = read("ipc-contract.ts");
   assert.ok(ipcSrc.includes("cleanLegacySettings:"));
   assert.ok(ipcSrc.includes("legacySettingsIssues?: LegacySettingIssue[];"));
+  assert.ok(ipcSrc.includes("runId?: number;"));
+  assert.ok(ipcSrc.includes("incomplete?: boolean;"));
 
   const play = read("pages/PlayPage.tsx");
   assert.ok(play.includes("Clean Legacy Settings"));
   assert.ok(play.includes("ipc.cleanLegacySettings()"));
   assert.ok(play.includes("legacyIssues.length > 0"));
+});
+
+test("W7M-RC2: warm runId filtering and same-stage zero-count total tie merge guard", () => {
+  // Stale events from older runs are rejected.
+  assert.equal(isCurrentWarmRunEvent({ runId: 1 }, 2), false);
+  assert.equal(isCurrentWarmRunEvent({ runId: 2 }, 2), true);
+  assert.equal(isCurrentWarmRunEvent({ runId: 3 }, 2), true);
+  assert.equal(isCurrentWarmRunEvent({}, 2), true);
+
+  const initial = { runId: 2, running: true, stage: "shaders", done: 0, total: 0 };
+
+  // Same-stage zero-count tie with known total (0/500) MUST NOT be overwritten by 0/0 initial reply.
+  const shaders0of500 = { runId: 2, running: true, stage: "shaders", done: 0, total: 500 };
+  assert.deepEqual(mergeInitialWarmReply(shaders0of500, initial), shaders0of500);
+
+  // Same-stage done progress (5/500) preserved.
+  const shaders5of500 = { runId: 2, running: true, stage: "shaders", done: 5, total: 500 };
+  assert.deepEqual(mergeInitialWarmReply(shaders5of500, initial), shaders5of500);
+
+  // Terminal state from the SAME run arriving before start_warm reply is preserved.
+  const doneSameRun = { runId: 2, running: false, stage: "done", done: 0, total: 0 };
+  assert.deepEqual(mergeInitialWarmReply(doneSameRun, initial), doneSameRun);
+
+  // Stale state from an OLDER run (runId: 1) MUST NOT block the new run's initial reply (runId: 2).
+  const stalePrevRun = { runId: 1, running: false, stage: "done", done: 500, total: 500 };
+  assert.deepEqual(mergeInitialWarmReply(stalePrevRun, initial), initial);
+  const staleRunning = { runId: 1, running: true, stage: "pipelines", done: 100, total: 200 };
+  assert.deepEqual(mergeInitialWarmReply(staleRunning, initial), initial);
+
+  // Newer run (runId: 3) is preserved over an older delayed reply (runId: 2).
+  const newerRun = { runId: 3, running: true, stage: "shaders", done: 0, total: 0 };
+  assert.deepEqual(mergeInitialWarmReply(newerRun, initial), newerRun);
 });

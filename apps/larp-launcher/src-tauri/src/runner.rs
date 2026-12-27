@@ -9,7 +9,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -46,6 +46,8 @@ pub enum WarmStageKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WarmProgressPayload {
+    #[serde(default)]
+    pub run_id: u64,
     pub running: bool,
     pub stage: WarmStageKind,
     pub done: usize,
@@ -53,6 +55,8 @@ pub struct WarmProgressPayload {
     pub cached: usize,
     pub built: usize,
     pub failed: usize,
+    #[serde(default)]
+    pub incomplete: bool,
     pub elapsed_ms: Option<u64>,
     pub message: String,
 }
@@ -60,6 +64,7 @@ pub struct WarmProgressPayload {
 impl Default for WarmProgressPayload {
     fn default() -> Self {
         Self {
+            run_id: 0,
             running: false,
             stage: WarmStageKind::Idle,
             done: 0,
@@ -67,6 +72,7 @@ impl Default for WarmProgressPayload {
             cached: 0,
             built: 0,
             failed: 0,
+            incomplete: false,
             elapsed_ms: None,
             message: String::new(),
         }
@@ -89,6 +95,7 @@ pub enum WarmLineEvent {
         pipelines_done: usize,
         pipelines_total: usize,
         elapsed_ms: u64,
+        incomplete: bool,
     },
     NoCatalog {
         message: String,
@@ -661,6 +668,7 @@ pub struct GameRunner {
     last_run: Arc<Mutex<Option<(u64, u32)>>>,
     warm: Arc<Mutex<Option<RunningWarm>>>,
     launching: Arc<AtomicBool>,
+    warm_run_seq: Arc<AtomicU64>,
     warm_progress: Arc<Mutex<WarmProgressPayload>>,
     bench_progress: Arc<Mutex<BenchProgressPayload>>,
     bench_cancel_requested: Arc<AtomicBool>,
@@ -1129,20 +1137,6 @@ impl GameRunner {
         });
         let shaders_only_flag = shaders_only.unwrap_or(false);
         let drawn_only_flag = drawn_only.unwrap_or(false);
-        let cache_dir = resolved.cache_dir.as_deref().map(PathBuf::from);
-        let pipeline_cache_dir = {
-            let _io = settings_io_lock.lock().unwrap();
-            crate::settings_io::load_all_settings(
-                resolved.settings_ini.as_deref().map(Path::new),
-                None,
-                None,
-            )
-            .ok()
-            .and_then(|s| s.layer.get("pipeline_cache_dir").cloned())
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
-        };
         let args = build_larp_warm_args(shaders_only_flag, drawn_only_flag, effective_jobs);
 
         let mut env_overrides: Vec<(String, OsString)> = build_shared_larp_env(&resolved, &larp_exe)
@@ -1153,9 +1147,40 @@ impl GameRunner {
             env_overrides.push((k, OsString::from(v)));
         }
 
+        // Hold settings_io_lock across pipeline-dir resolution, warm-bad clearing, and
+        // child spawn so the resolved snapshot matches the spawned child's settings/env.
+        let _io = settings_io_lock.lock().unwrap();
+        if is_any_larp_running(self.is_tracked_running() || self.is_warm_running()) {
+            return Err(
+                "Cannot pre-compile shaders while larp.exe or another pre-compilation is running."
+                    .to_owned(),
+            );
+        }
+
+        let resolved_pipelines_dir = match crate::doctor::resolve_child_pipelines_dir(
+            resolved.cache_dir.as_deref().map(Path::new),
+            resolved.larp_root.as_deref().map(Path::new),
+            resolved.settings_ini.as_deref().map(Path::new),
+            &launch_prefs.custom_env,
+        ) {
+            Ok(dir) => dir,
+            Err(e) => {
+                let _ = app.emit(
+                    EVENT_LOG,
+                    LogLinePayload {
+                        stream: "launcher".to_owned(),
+                        text: format!(
+                            "Warning: skipping warm-bad clear & post-warm cache prune (could not resolve pipeline cache dir): {e}"
+                        ),
+                    },
+                );
+                None
+            }
+        };
+
         if !shaders_only_flag
             && !drawn_only_flag
-            && crate::doctor::clear_warm_bad(cache_dir.as_deref(), pipeline_cache_dir.as_deref())
+            && crate::doctor::clear_warm_bad_at(resolved_pipelines_dir.as_deref())
         {
             let _ = app.emit(
                 EVENT_LOG,
@@ -1164,14 +1189,6 @@ impl GameRunner {
                     text: "Cleared stale warm-bad.txt before full shader pre-compilation."
                         .to_owned(),
                 },
-            );
-        }
-
-        let _io = settings_io_lock.lock().unwrap();
-        if is_any_larp_running(self.is_tracked_running() || self.is_warm_running()) {
-            return Err(
-                "Cannot pre-compile shaders while larp.exe or another pre-compilation is running."
-                    .to_owned(),
             );
         }
 
@@ -1217,8 +1234,10 @@ impl GameRunner {
 
         let cancel_requested = Arc::new(AtomicBool::new(false));
         let started_instant = Instant::now();
+        let run_id = self.warm_run_seq.fetch_add(1, Ordering::Relaxed) + 1;
 
         let initial = WarmProgressPayload {
+            run_id,
             running: true,
             stage: WarmStageKind::Shaders,
             done: 0,
@@ -1226,6 +1245,7 @@ impl GameRunner {
             cached: 0,
             built: 0,
             failed: 0,
+            incomplete: false,
             elapsed_ms: None,
             message: "Starting shader pre-compilation…".to_owned(),
         };
@@ -1247,7 +1267,7 @@ impl GameRunner {
         let stdout_handle = child.take_stdout().map(|stdout| {
             let runner_p = self.clone();
             let app_p = app.clone();
-            thread::spawn(move || pump_warm_stdout(stdout, runner_p, app_p))
+            thread::spawn(move || pump_warm_stdout(stdout, runner_p, app_p, run_id))
         });
 
         let stderr_handle = child.take_stderr().map(|stderr| {
@@ -1261,12 +1281,12 @@ impl GameRunner {
                 child,
                 runner_wait,
                 app,
+                run_id,
                 started_instant,
                 cancel_requested,
                 stdout_handle,
                 stderr_handle,
-                cache_dir,
-                pipeline_cache_dir,
+                resolved_pipelines_dir,
                 shaders_only_flag,
             );
         });
@@ -1607,12 +1627,20 @@ pub fn parse_warm_line(line: &str) -> Option<WarmLineEvent> {
         let mut shaders = None;
         let mut pipelines = None;
         let mut elapsed_ms = None;
+        let mut incomplete = false;
         for kv in rest.split_whitespace() {
             let (k, v) = kv.split_once('=')?;
             match k {
                 "shaders" => shaders = parse_slash_pair(v),
                 "pipelines" => pipelines = parse_slash_pair(v),
                 "elapsed_ms" => elapsed_ms = v.parse::<u64>().ok(),
+                "incomplete" => {
+                    incomplete = match v {
+                        "1" | "true" => true,
+                        "0" | "false" => false,
+                        _ => return None,
+                    };
+                }
                 _ => {}
             }
         }
@@ -1624,6 +1652,7 @@ pub fn parse_warm_line(line: &str) -> Option<WarmLineEvent> {
             pipelines_done,
             pipelines_total,
             elapsed_ms: elapsed_ms?,
+            incomplete,
         });
     }
 
@@ -1634,6 +1663,7 @@ pub fn parse_warm_line(line: &str) -> Option<WarmLineEvent> {
 struct WarmStdoutSummary {
     no_catalog: Option<String>,
     done: Option<(usize, usize, usize, usize, u64)>,
+    incomplete: bool,
     last_stage: Option<(usize, usize, usize, usize, usize)>,
 }
 
@@ -1641,6 +1671,7 @@ fn pump_warm_stdout<R: std::io::Read>(
     reader: R,
     runner: GameRunner,
     app: AppHandle,
+    run_id: u64,
 ) -> WarmStdoutSummary {
     let mut summary = WarmStdoutSummary::default();
     let mut buf = BufReader::new(reader);
@@ -1678,6 +1709,7 @@ fn pump_warm_stdout<R: std::io::Read>(
                         _ => trimmed.clone(),
                     };
                     let payload = WarmProgressPayload {
+                        run_id,
                         running: true,
                         stage,
                         done,
@@ -1685,6 +1717,7 @@ fn pump_warm_stdout<R: std::io::Read>(
                         cached,
                         built,
                         failed,
+                        incomplete: false,
                         elapsed_ms: None,
                         message: label,
                     };
@@ -1700,6 +1733,7 @@ fn pump_warm_stdout<R: std::io::Read>(
                     pipelines_done,
                     pipelines_total,
                     elapsed_ms,
+                    incomplete,
                 } => {
                     summary.done = Some((
                         shaders_done,
@@ -1708,6 +1742,7 @@ fn pump_warm_stdout<R: std::io::Read>(
                         pipelines_total,
                         elapsed_ms,
                     ));
+                    summary.incomplete = incomplete;
                 }
             }
         }
@@ -1749,16 +1784,154 @@ fn cancelled_warm_message(exit_code: Option<i32>) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn finalize_warm_outcome(
+    run_id: u64,
+    shaders_only: bool,
+    was_cancelled: bool,
+    exit_code: Option<i32>,
+    wait_err: Option<String>,
+    last_stderr: Option<String>,
+    stdout_summary: WarmStdoutSummary,
+    wall_ms: u64,
+) -> (WarmProgressPayload, bool) {
+    let (last_done, last_total, last_cached, last_built, last_failed) =
+        stdout_summary.last_stage.unwrap_or((0, 0, 0, 0, 0));
+
+    let should_prune = !shaders_only
+        && !was_cancelled
+        && wait_err.is_none()
+        && exit_code == Some(0)
+        && !stdout_summary.incomplete
+        && stdout_summary.no_catalog.is_none();
+
+    let payload = if was_cancelled {
+        WarmProgressPayload {
+            run_id,
+            running: false,
+            stage: WarmStageKind::Cancelled,
+            done: last_done,
+            total: last_total,
+            cached: last_cached,
+            built: last_built,
+            failed: last_failed,
+            incomplete: stdout_summary.incomplete,
+            elapsed_ms: Some(stdout_summary.done.map_or(wall_ms, |d| d.4)),
+            message: cancelled_warm_message(exit_code),
+        }
+    } else if stdout_summary.incomplete {
+        let (done, total, elapsed_ms) = match stdout_summary.done {
+            Some((sd, st, pd, pt, ms)) => {
+                if pt > 0 {
+                    (pd, pt, ms)
+                } else {
+                    (sd, st, ms)
+                }
+            }
+            None => (last_done, last_total, wall_ms),
+        };
+        WarmProgressPayload {
+            run_id,
+            running: false,
+            stage: WarmStageKind::Error,
+            done,
+            total,
+            cached: last_cached,
+            built: last_built,
+            failed: last_failed,
+            incomplete: true,
+            elapsed_ms: Some(elapsed_ms),
+            message: format!(
+                "Shader pre-compilation exited incomplete ({done}/{total}, {last_failed} timed out): driver-hung pipeline(s) were quarantined in warm-bad.txt — re-run Pre-compile Shaders to finish remaining pipelines."
+            ),
+        }
+    } else if wait_err.is_some() || exit_code != Some(0) {
+        let msg = wait_err
+            .or(last_stderr)
+            .unwrap_or_else(|| {
+                format!(
+                    "larp warm exited with code {}",
+                    exit_code.map_or_else(|| "?".to_owned(), |c| c.to_string())
+                )
+            });
+        WarmProgressPayload {
+            run_id,
+            running: false,
+            stage: WarmStageKind::Error,
+            done: last_done,
+            total: last_total,
+            cached: last_cached,
+            built: last_built,
+            failed: last_failed,
+            incomplete: false,
+            elapsed_ms: Some(wall_ms),
+            message: msg,
+        }
+    } else if let Some(no_cat) = stdout_summary.no_catalog {
+        WarmProgressPayload {
+            run_id,
+            running: false,
+            stage: WarmStageKind::Done,
+            done: 0,
+            total: 0,
+            cached: 0,
+            built: 0,
+            failed: 0,
+            incomplete: false,
+            elapsed_ms: Some(0),
+            message: no_cat,
+        }
+    } else if let Some((sd, st, pd, pt, elapsed_ms)) = stdout_summary.done {
+        let (done, total) = if pt > 0 { (pd, pt) } else { (sd, st) };
+        WarmProgressPayload {
+            run_id,
+            running: false,
+            stage: WarmStageKind::Done,
+            done,
+            total,
+            cached: last_cached,
+            built: last_built,
+            failed: last_failed,
+            incomplete: false,
+            elapsed_ms: Some(elapsed_ms),
+            message: format!(
+                "Shaders {sd}/{st} · Pipelines {pd}/{pt} ({:.1}s)",
+                (elapsed_ms as f64) / 1000.0
+            ),
+        }
+    } else {
+        WarmProgressPayload {
+            run_id,
+            running: false,
+            stage: WarmStageKind::Done,
+            done: last_done,
+            total: last_total,
+            cached: last_cached,
+            built: last_built,
+            failed: last_failed,
+            incomplete: false,
+            elapsed_ms: Some(wall_ms),
+            message: format!(
+                "Shader pre-compilation complete ({:.1}s)",
+                (wall_ms as f64) / 1000.0
+            ),
+        }
+    };
+
+    (payload, should_prune)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn wait_for_warm_end(
     mut child: SpawnedChild,
     runner: GameRunner,
     app: AppHandle,
+    run_id: u64,
     started_instant: Instant,
     cancel_requested: Arc<AtomicBool>,
     stdout_handle: Option<thread::JoinHandle<WarmStdoutSummary>>,
     stderr_handle: Option<thread::JoinHandle<Option<String>>>,
-    cache_dir: Option<PathBuf>,
-    pipeline_cache_dir: Option<PathBuf>,
+    resolved_pipelines_dir: Option<PathBuf>,
     shaders_only: bool,
 ) {
     let wait_res = child.wait();
@@ -1780,97 +1953,19 @@ fn wait_for_warm_end(
         *guard = None;
     }
 
-    let (last_done, last_total, last_cached, last_built, last_failed) =
-        stdout_summary.last_stage.unwrap_or((0, 0, 0, 0, 0));
-
-    let should_prune = !shaders_only
-        && !was_cancelled
-        && wait_err.is_none()
-        && exit_code == Some(0)
-        && stdout_summary.no_catalog.is_none();
-
-    let mut final_payload = if was_cancelled {
-        WarmProgressPayload {
-            running: false,
-            stage: WarmStageKind::Cancelled,
-            done: last_done,
-            total: last_total,
-            cached: last_cached,
-            built: last_built,
-            failed: last_failed,
-            elapsed_ms: Some(stdout_summary.done.map_or(wall_ms, |d| d.4)),
-            message: cancelled_warm_message(exit_code),
-        }
-    } else if wait_err.is_some() || exit_code != Some(0) {
-        let msg = wait_err
-            .or(last_stderr)
-            .unwrap_or_else(|| {
-                format!(
-                    "larp warm exited with code {}",
-                    exit_code.map_or_else(|| "?".to_owned(), |c| c.to_string())
-                )
-            });
-        WarmProgressPayload {
-            running: false,
-            stage: WarmStageKind::Error,
-            done: last_done,
-            total: last_total,
-            cached: last_cached,
-            built: last_built,
-            failed: last_failed,
-            elapsed_ms: Some(wall_ms),
-            message: msg,
-        }
-    } else if let Some(no_cat) = stdout_summary.no_catalog {
-        WarmProgressPayload {
-            running: false,
-            stage: WarmStageKind::Done,
-            done: 0,
-            total: 0,
-            cached: 0,
-            built: 0,
-            failed: 0,
-            elapsed_ms: Some(0),
-            message: no_cat,
-        }
-    } else if let Some((sd, st, pd, pt, elapsed_ms)) = stdout_summary.done {
-        let (done, total) = if pt > 0 { (pd, pt) } else { (sd, st) };
-        WarmProgressPayload {
-            running: false,
-            stage: WarmStageKind::Done,
-            done,
-            total,
-            cached: last_cached,
-            built: last_built,
-            failed: last_failed,
-            elapsed_ms: Some(elapsed_ms),
-            message: format!(
-                "Shaders {sd}/{st} · Pipelines {pd}/{pt} ({:.1}s)",
-                (elapsed_ms as f64) / 1000.0
-            ),
-        }
-    } else {
-        WarmProgressPayload {
-            running: false,
-            stage: WarmStageKind::Done,
-            done: last_done,
-            total: last_total,
-            cached: last_cached,
-            built: last_built,
-            failed: last_failed,
-            elapsed_ms: Some(wall_ms),
-            message: format!(
-                "Shader pre-compilation complete ({:.1}s)",
-                (wall_ms as f64) / 1000.0
-            ),
-        }
-    };
+    let (mut final_payload, should_prune) = finalize_warm_outcome(
+        run_id,
+        shaders_only,
+        was_cancelled,
+        exit_code,
+        wait_err,
+        last_stderr,
+        stdout_summary,
+        wall_ms,
+    );
 
     if should_prune {
-        match crate::doctor::prune_old_cache_keep_quarantine(
-            cache_dir.as_deref(),
-            pipeline_cache_dir.as_deref(),
-        ) {
+        match crate::doctor::prune_old_cache_at(resolved_pipelines_dir.as_deref(), false) {
             Ok(res) if res.freed_bytes > 0 => {
                 let mb = (res.freed_bytes as f64) / (1024.0 * 1024.0);
                 let label = if mb >= 10.0 {
@@ -2529,6 +2624,31 @@ mod tests {
                 pipelines_done: 1200,
                 pipelines_total: 1200,
                 elapsed_ms: 14230,
+                incomplete: false,
+            })
+        );
+
+        assert_eq!(
+            parse_warm_line("WARM_DONE shaders=450/450 pipelines=1/2 elapsed_ms=9999 incomplete=1"),
+            Some(WarmLineEvent::Done {
+                shaders_done: 450,
+                shaders_total: 450,
+                pipelines_done: 1,
+                pipelines_total: 2,
+                elapsed_ms: 9999,
+                incomplete: true,
+            })
+        );
+
+        assert_eq!(
+            parse_warm_line("WARM_DONE shaders=450/450 pipelines=2/2 elapsed_ms=9999 incomplete=0"),
+            Some(WarmLineEvent::Done {
+                shaders_done: 450,
+                shaders_total: 450,
+                pipelines_done: 2,
+                pipelines_total: 2,
+                elapsed_ms: 9999,
+                incomplete: false,
             })
         );
 
@@ -2542,6 +2662,59 @@ mod tests {
 
         assert_eq!(parse_warm_line("   "), None);
         assert_eq!(parse_warm_line("INFO larp_gpu: unrelated log line"), None);
+    }
+
+    #[test]
+    fn incomplete_warm_runs_suppress_prune_and_stamp_run_id() {
+        for (done, total) in [(1usize, 2usize), (1usize, 1usize)] {
+            for exit_code in [Some(1), Some(0)] {
+                let (payload, should_prune) = finalize_warm_outcome(
+                    7,
+                    false,
+                    false,
+                    exit_code,
+                    None,
+                    None,
+                    WarmStdoutSummary {
+                        no_catalog: None,
+                        done: Some((10, 10, done, total, 4321)),
+                        incomplete: true,
+                        last_stage: Some((done, total, 0, 0, 1)),
+                    },
+                    5000,
+                );
+                assert!(!should_prune, "incomplete {done}/{total} (exit={exit_code:?}) must suppress prune");
+                assert_eq!(payload.run_id, 7);
+                assert_eq!(payload.stage, WarmStageKind::Error);
+                assert!(payload.incomplete);
+                assert!(!payload.running);
+                assert_eq!(payload.done, done);
+                assert_eq!(payload.total, total);
+                assert!(payload.message.contains("warm-bad.txt"));
+                assert!(payload.message.contains("re-run"));
+            }
+        }
+
+        // Complete 2/2 run with exit 0 enables post-warm prune and stamps run_id.
+        let (ok_payload, ok_prune) = finalize_warm_outcome(
+            8,
+            false,
+            false,
+            Some(0),
+            None,
+            None,
+            WarmStdoutSummary {
+                no_catalog: None,
+                done: Some((10, 10, 2, 2, 1200)),
+                incomplete: false,
+                last_stage: Some((2, 2, 1, 1, 0)),
+            },
+            1500,
+        );
+        assert!(ok_prune);
+        assert_eq!(ok_payload.run_id, 8);
+        assert_eq!(ok_payload.stage, WarmStageKind::Done);
+        assert!(!ok_payload.incomplete);
     }
 
     #[test]

@@ -1615,8 +1615,16 @@ pub fn detect_legacy_settings_issues(
         Some((raw.to_owned(), raw.to_ascii_lowercase()))
     };
 
-    // 1. Half-refresh VSync (`sync_interval = 2`)
-    if let Some((raw, lc)) = get_lc(settings, "sync_interval")
+    let is_disabled_budget = |lc: &str| matches!(lc, "0" | "auto" | "default" | "off" | "none");
+
+    // 1. Half-refresh VSync (`sync_interval = 2`) — only takes effect when `frame_rate`
+    //    is absent or uncapped (`0` / `default`), matching `crates/larp-game/src/settings.rs:821-827`.
+    let frame_rate_uncapped = match get_lc(settings, "frame_rate") {
+        None => true,
+        Some((_, fr_lc)) => fr_lc == "0" || fr_lc == "default",
+    };
+    if frame_rate_uncapped
+        && let Some((raw, lc)) = get_lc(settings, "sync_interval")
         && lc == "2"
     {
         issues.push(LegacySettingIssue {
@@ -1690,7 +1698,9 @@ pub fn detect_legacy_settings_issues(
             });
         }
     }
-    if let Some((raw, _)) = get_lc(menu, "card_budget") {
+    if let Some((raw, lc)) = get_lc(menu, "card_budget")
+        && !is_disabled_budget(&lc)
+    {
         issues.push(LegacySettingIssue {
             file: "menu_style.ini".to_owned(),
             key: "card_budget".to_owned(),
@@ -1701,7 +1711,8 @@ pub fn detect_legacy_settings_issues(
     }
     if !is_uma_adapter(hw)
         && hw.vram_mb >= 11_000
-        && let Some((raw, _)) = get_lc(menu, "stream_budget")
+        && let Some((raw, lc)) = get_lc(menu, "stream_budget")
+        && !is_disabled_budget(&lc)
     {
         issues.push(LegacySettingIssue {
             file: "menu_style.ini".to_owned(),
@@ -3889,6 +3900,33 @@ mfg_unlocker = 1
             detect_legacy_settings_issues(&uma_settings, &uma_menu, &uma16).is_empty(),
             "UMA FG choice and UMA stream_budget must never be flagged"
         );
+
+        // Inactive/disabled values must NOT be flagged:
+        // - `sync_interval=2` when `frame_rate` is capped (e.g. `60` or `120`)
+        // - `card_budget` / `stream_budget` set to `0`, `auto`, `default`, `off`, `none`
+        for inactive in ["0", "auto", "AUTO", "default", "DEFAULT", "off", "none"] {
+            let mut s = BTreeMap::new();
+            s.insert("sync_interval".into(), "2".into());
+            s.insert("frame_rate".into(), "60".into());
+            let mut m = BTreeMap::new();
+            m.insert("card_budget".into(), inactive.into());
+            m.insert("stream_budget".into(), inactive.into());
+            let inactive_issues = detect_legacy_settings_issues(&s, &m, &b580);
+            assert!(
+                inactive_issues.is_empty(),
+                "inactive value '{inactive}' with frame_rate=60 must not be flagged, got: {inactive_issues:?}"
+            );
+        }
+
+        // `sync_interval=2` with `frame_rate=0` or `frame_rate=default` MUST still be flagged.
+        for uncapped in ["0", "default", "DEFAULT"] {
+            let mut s = BTreeMap::new();
+            s.insert("sync_interval".into(), "2".into());
+            s.insert("frame_rate".into(), uncapped.into());
+            let flagged = detect_legacy_settings_issues(&s, &BTreeMap::new(), &b580);
+            assert_eq!(flagged.len(), 1, "frame_rate={uncapped} must flag sync_interval=2");
+            assert_eq!(flagged[0].key, "sync_interval");
+        }
 
         // Clean presets must produce zero legacy issues on B580.
         for preset in [
