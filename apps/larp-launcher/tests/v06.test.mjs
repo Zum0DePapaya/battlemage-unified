@@ -587,3 +587,30 @@ test("W7G-M7: unified console resolver and unambiguous preset detection (Low vs 
   assert.ok(play.includes('from "../lib/presets"'));
   assert.ok(gfx.includes('from "../lib/presets"'));
 });
+
+test("W7J: warm elapsed/ETA lifted to App, harmless warm failures softened, Defender/Fast Warm tip present", () => {
+  const srcRoot = path.join(repoRoot, "apps/larp-launcher/src");
+  const read = (rel) => fs.readFileSync(path.join(srcRoot, rel), "utf8");
+
+  const ctx = read("context.ts");
+  assert.ok(ctx.includes("warmElapsedMs: number | null;"));
+  assert.ok(ctx.includes("warmEtaLabel: string | null;"));
+
+  const app = read("App.tsx");
+  assert.ok(app.includes("warmStartRef"));
+  assert.ok(app.includes("warmEtaStateRef"));
+  assert.ok(app.includes("formatWarmElapsed(warmElapsedMs)"));
+  assert.ok(app.includes("warmProgress.running && warmEtaLabel ? warmEtaLabel : null"));
+
+  const card = read("components/WarmProgressCard.tsx");
+  assert.ok(!card.includes("warmStartRef"), "WarmProgressCard must not keep local warmStartRef that resets on tab switch");
+  assert.ok(card.includes("ctx.warmElapsedMs"));
+  assert.ok(card.includes("ctx.warmEtaLabel"));
+  assert.ok(card.includes('wp.failed > 0 && wp.failed <= 25 && wp.stage !== "error"'));
+  assert.ok(card.includes("Skipped: {wp.failed}"));
+  assert.ok(card.includes("A few unused catalog permutations are skipped by the driver"));
+
+  const tip = "Tip: Use Automatic threads and exclude the cache folder in Windows Defender for faster warming. Use Fast Warm (Drawn Only) to warm only played shaders in minutes.";
+  assert.ok(read("pages/SdkPage.tsx").includes(tip));
+  assert.ok(read("pages/PlayPage.tsx").includes(tip));
+});

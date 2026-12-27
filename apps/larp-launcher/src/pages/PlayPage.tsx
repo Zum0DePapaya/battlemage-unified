@@ -1126,6 +1126,12 @@ export default function PlayPage() {
                         </div>
                         <Zap size={14} className="flex-none mt-0.5" style={{ color: "var(--accent-2)" }} />
                       </button>
+                      <div
+                        className="px-2.5 pt-1.5 pb-1 text-[10.5px] leading-snug border-t mt-1"
+                        style={{ color: "var(--text-faint)", borderColor: "var(--border-subtle)" }}
+                      >
+                        Tip: Use Automatic threads and exclude the cache folder in Windows Defender for faster warming. Use Fast Warm (Drawn Only) to warm only played shaders in minutes.
+                      </div>
                     </div>
                   )}
                 </div>

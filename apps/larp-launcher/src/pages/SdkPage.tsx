@@ -223,6 +223,10 @@ export default function SdkPage() {
           </div>
         </div>
 
+        <p className="text-[11.5px]" style={{ color: "var(--text-faint)" }}>
+          Tip: Use Automatic threads and exclude the cache folder in Windows Defender for faster warming. Use Fast Warm (Drawn Only) to warm only played shaders in minutes.
+        </p>
+
         {ctx.warmProgress && ctx.warmProgress.stage !== "idle" && <WarmProgressCard compact />}
 
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">

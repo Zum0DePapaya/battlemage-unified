@@ -1,13 +1,6 @@
-import { useEffect, useRef, useState } from "react";
 import { CheckCircle2, Flame, Info, Loader2, Square, X, XCircle } from "lucide-react";
 import { useLauncher } from "../context";
-import {
-  computeWarmPercent,
-  createWarmEtaState,
-  formatWarmElapsed,
-  updateWarmEta,
-  type WarmEtaState,
-} from "../lib/warm";
+import { computeWarmPercent, formatWarmElapsed } from "../lib/warm";
 
 const ANSI_CSI_RE = new RegExp("\\u001b\\[[0-9;?]*[ -/]*[@-~]", "g");
 
@@ -22,26 +15,6 @@ interface WarmProgressCardProps {
 export function WarmProgressCard({ compact = false }: WarmProgressCardProps) {
   const ctx = useLauncher();
   const wp = ctx.warmProgress;
-  const [nowMs, setNowMs] = useState<number>(() => Date.now());
-  const warmStartRef = useRef<number | null>(null);
-  const etaStateRef = useRef<WarmEtaState>(createWarmEtaState());
-
-  const isRunning = Boolean(wp?.running);
-  useEffect(() => {
-    if (!isRunning) {
-      warmStartRef.current = null;
-      etaStateRef.current = createWarmEtaState();
-      return;
-    }
-    if (warmStartRef.current == null) {
-      warmStartRef.current = Date.now();
-    }
-    setNowMs(Date.now());
-    const id = window.setInterval(() => {
-      setNowMs(Date.now());
-    }, 1000);
-    return () => window.clearInterval(id);
-  }, [isRunning]);
 
   if (!wp || wp.stage === "idle") {
     return null;
@@ -69,24 +42,8 @@ export function WarmProgressCard({ compact = false }: WarmProgressCardProps) {
   })();
 
   const pct = computeWarmPercent(wp.stage, wp.done, wp.total, isNoCatalog);
-
-  const currentNowMs = wp.running ? Math.max(nowMs, Date.now()) : nowMs;
-  if (wp.running && warmStartRef.current == null) {
-    warmStartRef.current = currentNowMs;
-  }
-
-  let etaLabel: string | null = null;
-  if (wp.running && wp.total > 0) {
-    const updated = updateWarmEta(etaStateRef.current, wp.stage, wp.done, wp.total, currentNowMs, pct);
-    etaStateRef.current = updated.state;
-    etaLabel = updated.label;
-  }
-
-  const liveElapsedMs = wp.running
-    ? (wp.elapsedMs != null && wp.elapsedMs > 0
-        ? wp.elapsedMs
-        : Math.max(0, currentNowMs - (warmStartRef.current ?? currentNowMs)))
-    : wp.elapsedMs ?? null;
+  const etaLabel = ctx.warmEtaLabel;
+  const liveElapsedMs = ctx.warmElapsedMs;
 
   const accentBorder =
     wp.stage === "error"
@@ -215,9 +172,24 @@ export function WarmProgressCard({ compact = false }: WarmProgressCardProps) {
             )}
             <span>{ctx.uiT("warm.cached", { count: wp.cached })}</span>
             <span>{ctx.uiT("warm.new", { count: wp.built })}</span>
-            <span style={wp.failed > 0 ? { color: "var(--danger)", fontWeight: 700 } : undefined}>
-              {ctx.uiT("warm.failed", { count: wp.failed })}
-            </span>
+            {wp.failed > 0 && wp.failed <= 25 && wp.stage !== "error" ? (
+              <span
+                style={{ color: "var(--warn)", fontWeight: 600 }}
+                title="A few unused catalog permutations are skipped by the driver — safe to ignore."
+              >
+                Skipped: {wp.failed}
+              </span>
+            ) : (
+              <span
+                style={
+                  wp.failed > 25 || (wp.failed > 0 && wp.stage === "error")
+                    ? { color: "var(--danger)", fontWeight: 700 }
+                    : undefined
+                }
+              >
+                {ctx.uiT("warm.failed", { count: wp.failed })}
+              </span>
+            )}
           </div>
         )}
       </div>

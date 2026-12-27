@@ -66,6 +66,8 @@ export interface LauncherContextValue {
   running: boolean;
   warmProgress: WarmProgressPayload | null;
   warming: boolean;
+  warmElapsedMs: number | null;
+  warmEtaLabel: string | null;
   warmSpeed: WarmSpeedId;
   setWarmSpeed: (next: WarmSpeedId) => void;
   benchProgress: BenchProgressPayload | null;

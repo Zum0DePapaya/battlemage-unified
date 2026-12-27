@@ -61,6 +61,13 @@ import { useGamepadNav } from "./hooks/useGamepadNav";
 import { errText, humanizeKey } from "./lib/format";
 import { createUiTranslator, resolveUiLocale, type UiKey } from "./lib/i18n";
 import { computeVramEstimate } from "./lib/vram";
+import {
+  computeWarmPercent,
+  createWarmEtaState,
+  formatWarmElapsed,
+  updateWarmEta,
+  type WarmEtaState,
+} from "./lib/warm";
 import type { WarmSpeedId } from "./components/WarmSpeedSelect";
 import {
   createBootstrapHydrator,
@@ -247,6 +254,9 @@ export default function App() {
   });
   const [warmProgress, setWarmProgress] = useState<WarmProgressPayload | null>(null);
   const warmDismissTimer = useRef<number | null>(null);
+  const [warmNowMs, setWarmNowMs] = useState<number>(() => Date.now());
+  const warmStartRef = useRef<number | null>(null);
+  const warmEtaStateRef = useRef<WarmEtaState>(createWarmEtaState());
   const [warmSpeed, setWarmSpeedState] = useState<WarmSpeedId>(readStoredWarmSpeed);
   const setWarmSpeed = useCallback((next: WarmSpeedId) => {
     setWarmSpeedState(next);
@@ -309,6 +319,57 @@ export default function App() {
   const benching = Boolean(benchProgress?.running);
   const hardLocked = warming || benching || starting;
   const disabled = running || hardLocked;
+
+  useEffect(() => {
+    if (!warming) {
+      warmStartRef.current = null;
+      warmEtaStateRef.current = createWarmEtaState();
+      return;
+    }
+    if (warmStartRef.current == null) {
+      warmStartRef.current = Date.now();
+    }
+    setWarmNowMs(Date.now());
+    const id = window.setInterval(() => {
+      setWarmNowMs(Date.now());
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [warming]);
+
+  const warmActive = Boolean(warmProgress && warmProgress.stage !== "idle");
+  const warmIsNoCatalog = Boolean(
+    warmProgress &&
+      warmProgress.stage === "done" &&
+      warmProgress.total === 0 &&
+      warmProgress.message.toLowerCase().includes("no shader catalog"),
+  );
+  const warmPct = warmProgress
+    ? computeWarmPercent(warmProgress.stage, warmProgress.done, warmProgress.total, warmIsNoCatalog)
+    : 0;
+  const warmCurrentNowMs = warming ? Math.max(warmNowMs, Date.now()) : warmNowMs;
+  if (warming && warmStartRef.current == null) {
+    warmStartRef.current = warmCurrentNowMs;
+  }
+  let warmEtaLabel: string | null = null;
+  if (warmProgress && warmProgress.running && warmProgress.total > 0) {
+    const updated = updateWarmEta(
+      warmEtaStateRef.current,
+      warmProgress.stage,
+      warmProgress.done,
+      warmProgress.total,
+      warmCurrentNowMs,
+      warmPct,
+    );
+    warmEtaStateRef.current = updated.state;
+    warmEtaLabel = updated.label;
+  }
+  const warmElapsedMs: number | null = warmProgress
+    ? warmProgress.running
+      ? warmProgress.elapsedMs != null && warmProgress.elapsedMs > 0
+        ? warmProgress.elapsedMs
+        : Math.max(0, warmCurrentNowMs - (warmStartRef.current ?? warmCurrentNowMs))
+      : warmProgress.elapsedMs ?? null
+    : null;
 
   const notify = useCallback((msg: string) => {
     setToast(msg);
@@ -1207,6 +1268,8 @@ export default function App() {
     running,
     warmProgress,
     warming,
+    warmElapsedMs,
+    warmEtaLabel,
     warmSpeed,
     setWarmSpeed,
     benchProgress,
@@ -1338,11 +1401,6 @@ export default function App() {
 
   const runtimeReady = Boolean(resolved?.larpExe);
   const appVersion = bootstrap?.appVersion ?? "0.6.0-test";
-  const warmActive = Boolean(warmProgress && warmProgress.stage !== "idle");
-  const warmPct =
-    warmProgress && warmProgress.total > 0
-      ? Math.min(100, Math.round((warmProgress.done / warmProgress.total) * 100))
-      : 0;
 
   return (
     <LauncherContext.Provider value={ctxValue}>
@@ -1685,7 +1743,7 @@ export default function App() {
         {/* Persistent non-modal Shader Pre-Compile Progress Strip */}
         {warmActive && warmProgress && (
           <div
-            className="flex items-center gap-3 px-4 h-9 flex-none"
+            className="flex items-center gap-2.5 px-4 h-9 flex-none min-w-0"
             style={{
               background: "var(--bg-panel)",
               borderTop: "var(--border-width) solid var(--border-default)",
@@ -1693,13 +1751,13 @@ export default function App() {
             role="status"
             aria-live="polite"
           >
-            <span className={`l-dot ${warmProgress.running ? "l-dot-accent l-pulse" : warmProgress.stage === "done" ? "l-dot-ok" : "l-dot-warn"}`} />
-            <span className="mono-sm text-[11.5px] font-medium truncate">
+            <span className={`l-dot flex-none ${warmProgress.running ? "l-dot-accent l-pulse" : warmProgress.stage === "done" ? "l-dot-ok" : "l-dot-warn"}`} />
+            <span className="mono-sm text-[11.5px] font-medium truncate min-w-0">
               {warmProgress.running
                 ? `Pre-compiling ${warmProgress.stage}: ${warmProgress.done}/${warmProgress.total || "?"}`
                 : warmProgress.message || `Warm ${warmProgress.stage}`}
             </span>
-            <div className="flex-1 max-w-[260px] h-1.5 rounded-full overflow-hidden" style={{ background: "var(--bg-high)" }}>
+            <div className="flex-1 min-w-[64px] max-w-[220px] h-1.5 rounded-full overflow-hidden" style={{ background: "var(--bg-high)" }}>
               <div
                 className="h-full rounded-full transition-all duration-150"
                 style={{
@@ -1708,15 +1766,21 @@ export default function App() {
                 }}
               />
             </div>
-            <span className="mono-sm text-[11px]" style={{ color: "var(--text-muted)" }}>
-              {warmProgress.total > 0 ? `${warmPct}%` : ""}
+            <span className="mono-sm tnum text-[11px] flex-none whitespace-nowrap" style={{ color: "var(--text-muted)" }}>
+              {[
+                warmProgress.total > 0 ? `${warmPct}%` : null,
+                warmElapsedMs != null ? formatWarmElapsed(warmElapsedMs) : null,
+                warmProgress.running && warmEtaLabel ? warmEtaLabel : null,
+              ]
+                .filter(Boolean)
+                .join(" · ")}
             </span>
             {warmProgress.running ? (
-              <button type="button" className="l-btn !min-h-[24px] !py-0 !px-2.5 text-[11.5px] ml-auto" onClick={() => void stopWarm()}>
+              <button type="button" className="l-btn !min-h-[24px] !py-0 !px-2.5 text-[11.5px] ml-auto flex-none" onClick={() => void stopWarm()}>
                 Cancel Warm
               </button>
             ) : (
-              <button type="button" className="l-btn l-btn-ghost !min-h-[24px] !py-0 !px-2 text-[11.5px] ml-auto" onClick={dismissWarm}>
+              <button type="button" className="l-btn l-btn-ghost !min-h-[24px] !py-0 !px-2 text-[11.5px] ml-auto flex-none" onClick={dismissWarm}>
                 Dismiss
               </button>
             )}

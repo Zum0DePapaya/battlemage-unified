@@ -1565,7 +1565,21 @@ const CONSOLE_EXTRA_GRAPHICS_KEYS: &[&str] = &[
     "weapon_texture_limit",
 ];
 
-fn reset_console_graphics_defaults(patch: &mut SettingsPatch) {
+/// Extra baseline keys beyond `QUALITY_PRESETS` and `CONSOLE_EXTRA_GRAPHICS_KEYS`
+/// that must be cleared on every preset switch so polluted `[untested]`, VSync,
+/// or vendor overrides never survive applying a clean preset.
+const PRESET_BASELINE_RESET_KEYS: &[&str] = &[
+    "volumetrics_raymarch_resolution_unclamped",
+    "sun_shadow_sharpness",
+    "sync_interval",
+    "nvapi_cvv",
+];
+
+/// Resets graphics, `[untested]`, VSync, and wrong-vendor keys to clean defaults
+/// before applying any preset's overrides. Preserves user `resolution`, `language`,
+/// `hdr*`, `hud_*`, `controls`, `prompts`, and `display_mode`, and never forces
+/// `frame_rate = "30"` or a B580 `stream_budget` cap.
+fn reset_preset_baseline_defaults(patch: &mut SettingsPatch, hw: &HardwareInfo) {
     if let Some(preset) = schema::find_quality_preset("low") {
         for &(k, _) in preset.entries {
             patch.settings.insert(k.to_owned(), "default".to_owned());
@@ -1573,6 +1587,18 @@ fn reset_console_graphics_defaults(patch: &mut SettingsPatch) {
     }
     for &k in CONSOLE_EXTRA_GRAPHICS_KEYS {
         patch.settings.insert(k.to_owned(), "default".to_owned());
+    }
+    for &k in PRESET_BASELINE_RESET_KEYS {
+        patch.settings.insert(k.to_owned(), "default".to_owned());
+    }
+    // Keep AMD Anti-Lag 2 off (#113) and prevent stale values leaking across presets.
+    patch.settings.insert("antilag2".into(), "off".into());
+
+    // On non-NVIDIA adapters, clear NVIDIA-only Reflex and Streamline/MFG menu overrides.
+    if hw.vendor != GpuVendor::Nvidia {
+        patch.settings.insert("reflex".into(), "off".into());
+        patch.menu.insert("fg_backend".into(), String::new());
+        patch.menu.insert("mfg_unlocker".into(), String::new());
     }
 }
 
@@ -1637,6 +1663,8 @@ pub fn compute_preset_patch(
     let upscaler = vendor_upscaler(hw.vendor, xess_sr_installed);
     let tier = vram_tier(hw);
     let tex_detail = safe_texture_detail(hw);
+
+    reset_preset_baseline_defaults(&mut patch, hw);
 
     match id {
         PresetId::B580Smooth => {
@@ -1856,7 +1884,6 @@ pub fn compute_preset_patch(
             // clears title graphics overrides to `"default"` so the engine uses its Series S tier,
             // keeps frame_rate = "120" (never "30"), vendor-appropriate upscaler, Balanced scaling,
             // 0.4 sharpening on Intel/B580 (0.2 elsewhere), and uncapped Auto stream_budget.
-            reset_console_graphics_defaults(&mut patch);
             patch.menu.insert("console".into(), "series-s".into());
             patch.menu.insert("stream_budget".into(), String::new());
             patch.settings.insert("frame_rate".into(), "120".into());
@@ -1877,7 +1904,6 @@ pub fn compute_preset_patch(
             // clears title graphics overrides to `"default"` so the engine uses its Series X tier,
             // keeps frame_rate = "120" (never "30"), vendor-appropriate upscaler, Quality scaling,
             // 0.4 sharpening on Intel/B580 (off elsewhere), and uncapped Auto stream_budget.
-            reset_console_graphics_defaults(&mut patch);
             patch.menu.insert("console".into(), "series-x".into());
             patch.menu.insert("stream_budget".into(), String::new());
             patch.settings.insert("frame_rate".into(), "120".into());
@@ -1898,7 +1924,6 @@ pub fn compute_preset_patch(
             // Series X console base + PS5 Pro quality overrides (excluding dead UNUSED_BY_TITLE_KEYS),
             // keeps frame_rate = "120" (never "30"), vendor-appropriate upscaler, Quality scaling,
             // 0.4 sharpening on Intel/B580 (off elsewhere), and uncapped Auto stream_budget.
-            reset_console_graphics_defaults(&mut patch);
             patch.menu.insert("console".into(), "series-x".into());
             patch.menu.insert("stream_budget".into(), String::new());
             patch.settings.insert("frame_rate".into(), "120".into());
@@ -1994,11 +2019,6 @@ pub fn compute_preset_patch(
                 patch.settings.insert("upscaler_sharpening".into(), "0.4".into());
             }
         }
-    }
-
-    // AMD Anti-Lag 2 must be off (#113).
-    if hw.vendor == GpuVendor::Amd {
-        patch.settings.insert("antilag2".into(), "off".into());
     }
 
     patch
@@ -3440,5 +3460,96 @@ mod tests {
         let sx = compute_preset_patch(PresetId::SeriesX, &b580, true, true);
         assert_eq!(sx.settings.get("global_illumination_quality").map(String::as_str), Some("default"));
         assert_eq!(sx.settings.get("bvh_quality").map(String::as_str), Some("default"));
+    }
+
+    #[test]
+    fn b580_smooth_and_recommended_cleanly_clear_polluted_untested_vsync_and_wrong_vendor_keys() {
+        let b580 = mock_hw(GpuVendor::Intel, 12_288);
+        let polluted_settings = "\
+[settings]
+resolution = 2560x1440
+language = de
+hdr = on
+sync_interval = 2
+reflex = boost
+antilag2 = on
+nvapi_cvv = on
+sun_shadow_sharpness = 200%
+
+[untested]
+volumetrics_raymarch_resolution_unclamped = on
+bvh_quality = ultra
+shadow_alpha_shadow_quality = high
+directional_screen_space_shadow_quality = 2
+tree_tessellation_enabled = on
+";
+        let polluted_menu = "\
+console = series-x
+display_mode = borderless
+stream_budget = 3400
+fg_backend = streamline
+mfg_unlocker = 1
+";
+
+        for (tag, preset) in [
+            ("b580-smooth", PresetId::B580Smooth),
+            ("recommended", PresetId::Recommended),
+        ] {
+            let dir = temp_dir(&format!("preset-clean-reset-{tag}"));
+            let s_path = dir.join("settings.ini");
+            let m_path = dir.join("menu_style.ini");
+            fs::write(&s_path, polluted_settings).unwrap();
+            fs::write(&m_path, polluted_menu).unwrap();
+
+            let patch = compute_preset_patch(preset, &b580, true, true);
+            assert_ne!(patch.settings.get("frame_rate").map(String::as_str), Some("30"));
+            assert_eq!(patch.menu.get("stream_budget").map(String::as_str), Some(""));
+
+            let snap = save_settings_patch(Some(&s_path), Some(&m_path), None, &patch, false)
+                .expect("clean reset save succeeds");
+
+            // Polluted VSync, wrong-vendor, and [untested] keys must be reset cleanly.
+            assert_eq!(snap.settings.get("sync_interval").map(String::as_str), Some("default"), "{tag}");
+            assert_eq!(snap.settings.get("reflex").map(String::as_str), Some("off"), "{tag}");
+            assert_eq!(snap.settings.get("antilag2").map(String::as_str), Some("off"), "{tag}");
+            assert_eq!(snap.settings.get("nvapi_cvv").map(String::as_str), Some("default"), "{tag}");
+            assert_eq!(
+                snap.settings.get("volumetrics_raymarch_resolution_unclamped").map(String::as_str),
+                Some("off"),
+                "{tag}"
+            );
+            assert_eq!(snap.settings.get("sun_shadow_sharpness").map(String::as_str), Some("default"), "{tag}");
+            assert_eq!(snap.settings.get("bvh_quality").map(String::as_str), Some("default"), "{tag}");
+            assert_eq!(snap.settings.get("shadow_alpha_shadow_quality").map(String::as_str), Some("default"), "{tag}");
+            assert_eq!(
+                snap.settings.get("directional_screen_space_shadow_quality").map(String::as_str),
+                Some("default"),
+                "{tag}"
+            );
+            assert_eq!(snap.settings.get("tree_tessellation_enabled").map(String::as_str), Some("default"), "{tag}");
+            assert_eq!(snap.menu.get("fg_backend"), None, "{tag} must strip fg_backend on Intel");
+            assert_eq!(snap.menu.get("mfg_unlocker"), None, "{tag} must strip mfg_unlocker on Intel");
+            assert_eq!(snap.menu.get("stream_budget"), None, "{tag} must uncap stream_budget on B580");
+            assert_eq!(snap.settings.get("frame_rate").map(String::as_str), Some("60"), "{tag}");
+
+            // User display/locale/HDR choices must survive untouched.
+            assert_eq!(snap.settings.get("resolution").map(String::as_str), Some("2560x1440"), "{tag}");
+            assert_eq!(snap.settings.get("language").map(String::as_str), Some("de"), "{tag}");
+            assert_eq!(snap.settings.get("hdr").map(String::as_str), Some("on"), "{tag}");
+            assert_eq!(snap.menu.get("display_mode").map(String::as_str), Some("borderless"), "{tag}");
+
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // NVIDIA presets leave NVIDIA-owned Reflex / menu fg_backend / mfg_unlocker untouched
+        // while still clearing polluted VSync / AMD Anti-Lag 2 / [untested] keys.
+        let nv12 = mock_hw(GpuVendor::Nvidia, 12_288);
+        let nv_rec = compute_preset_patch(PresetId::Recommended, &nv12, false, false);
+        assert_eq!(nv_rec.settings.get("sync_interval").map(String::as_str), Some("default"));
+        assert_eq!(nv_rec.settings.get("antilag2").map(String::as_str), Some("off"));
+        assert_eq!(nv_rec.settings.get("nvapi_cvv").map(String::as_str), Some("default"));
+        assert!(!nv_rec.settings.contains_key("reflex"));
+        assert!(!nv_rec.menu.contains_key("fg_backend"));
+        assert!(!nv_rec.menu.contains_key("mfg_unlocker"));
     }
 }
