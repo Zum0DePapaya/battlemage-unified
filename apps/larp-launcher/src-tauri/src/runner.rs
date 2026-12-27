@@ -96,6 +96,7 @@ pub enum WarmLineEvent {
         pipelines_total: usize,
         elapsed_ms: u64,
         incomplete: bool,
+        manifest_flushed: bool,
     },
     NoCatalog {
         message: String,
@@ -1160,6 +1161,7 @@ impl GameRunner {
         let resolved_pipelines_dir = match crate::doctor::resolve_child_pipelines_dir(
             resolved.cache_dir.as_deref().map(Path::new),
             resolved.larp_root.as_deref().map(Path::new),
+            resolved.data_dir.as_deref().map(Path::new),
             resolved.settings_ini.as_deref().map(Path::new),
             &launch_prefs.custom_env,
         ) {
@@ -1288,6 +1290,7 @@ impl GameRunner {
                 stderr_handle,
                 resolved_pipelines_dir,
                 shaders_only_flag,
+                drawn_only_flag,
             );
         });
 
@@ -1628,6 +1631,7 @@ pub fn parse_warm_line(line: &str) -> Option<WarmLineEvent> {
         let mut pipelines = None;
         let mut elapsed_ms = None;
         let mut incomplete = false;
+        let mut manifest_flushed = false;
         for kv in rest.split_whitespace() {
             let (k, v) = kv.split_once('=')?;
             match k {
@@ -1636,6 +1640,13 @@ pub fn parse_warm_line(line: &str) -> Option<WarmLineEvent> {
                 "elapsed_ms" => elapsed_ms = v.parse::<u64>().ok(),
                 "incomplete" => {
                     incomplete = match v {
+                        "1" | "true" => true,
+                        "0" | "false" => false,
+                        _ => return None,
+                    };
+                }
+                "manifest_flushed" => {
+                    manifest_flushed = match v {
                         "1" | "true" => true,
                         "0" | "false" => false,
                         _ => return None,
@@ -1653,6 +1664,7 @@ pub fn parse_warm_line(line: &str) -> Option<WarmLineEvent> {
             pipelines_total,
             elapsed_ms: elapsed_ms?,
             incomplete,
+            manifest_flushed,
         });
     }
 
@@ -1664,6 +1676,7 @@ struct WarmStdoutSummary {
     no_catalog: Option<String>,
     done: Option<(usize, usize, usize, usize, u64)>,
     incomplete: bool,
+    manifest_flushed: bool,
     last_stage: Option<(usize, usize, usize, usize, usize)>,
 }
 
@@ -1734,6 +1747,7 @@ fn pump_warm_stdout<R: std::io::Read>(
                     pipelines_total,
                     elapsed_ms,
                     incomplete,
+                    manifest_flushed,
                 } => {
                     summary.done = Some((
                         shaders_done,
@@ -1743,6 +1757,7 @@ fn pump_warm_stdout<R: std::io::Read>(
                         elapsed_ms,
                     ));
                     summary.incomplete = incomplete;
+                    summary.manifest_flushed = manifest_flushed;
                 }
             }
         }
@@ -1788,6 +1803,7 @@ fn cancelled_warm_message(exit_code: Option<i32>) -> String {
 fn finalize_warm_outcome(
     run_id: u64,
     shaders_only: bool,
+    drawn_only: bool,
     was_cancelled: bool,
     exit_code: Option<i32>,
     wait_err: Option<String>,
@@ -1799,11 +1815,14 @@ fn finalize_warm_outcome(
         stdout_summary.last_stage.unwrap_or((0, 0, 0, 0, 0));
 
     let should_prune = !shaders_only
+        && !drawn_only
         && !was_cancelled
         && wait_err.is_none()
         && exit_code == Some(0)
         && !stdout_summary.incomplete
-        && stdout_summary.no_catalog.is_none();
+        && stdout_summary.no_catalog.is_none()
+        && stdout_summary.done.is_some()
+        && stdout_summary.manifest_flushed;
 
     let payload = if was_cancelled {
         WarmProgressPayload {
@@ -1933,6 +1952,7 @@ fn wait_for_warm_end(
     stderr_handle: Option<thread::JoinHandle<Option<String>>>,
     resolved_pipelines_dir: Option<PathBuf>,
     shaders_only: bool,
+    drawn_only: bool,
 ) {
     let wait_res = child.wait();
     let stdout_summary = stdout_handle
@@ -1956,6 +1976,7 @@ fn wait_for_warm_end(
     let (mut final_payload, should_prune) = finalize_warm_outcome(
         run_id,
         shaders_only,
+        drawn_only,
         was_cancelled,
         exit_code,
         wait_err,
@@ -2625,11 +2646,29 @@ mod tests {
                 pipelines_total: 1200,
                 elapsed_ms: 14230,
                 incomplete: false,
+                manifest_flushed: false,
             })
         );
 
         assert_eq!(
-            parse_warm_line("WARM_DONE shaders=450/450 pipelines=1/2 elapsed_ms=9999 incomplete=1"),
+            parse_warm_line(
+                "WARM_DONE shaders=450/450 pipelines=1200/1200 elapsed_ms=14230 manifest_flushed=1"
+            ),
+            Some(WarmLineEvent::Done {
+                shaders_done: 450,
+                shaders_total: 450,
+                pipelines_done: 1200,
+                pipelines_total: 1200,
+                elapsed_ms: 14230,
+                incomplete: false,
+                manifest_flushed: true,
+            })
+        );
+
+        assert_eq!(
+            parse_warm_line(
+                "WARM_DONE shaders=450/450 pipelines=1/2 elapsed_ms=9999 manifest_flushed=0 incomplete=1"
+            ),
             Some(WarmLineEvent::Done {
                 shaders_done: 450,
                 shaders_total: 450,
@@ -2637,6 +2676,7 @@ mod tests {
                 pipelines_total: 2,
                 elapsed_ms: 9999,
                 incomplete: true,
+                manifest_flushed: false,
             })
         );
 
@@ -2649,7 +2689,15 @@ mod tests {
                 pipelines_total: 2,
                 elapsed_ms: 9999,
                 incomplete: false,
+                manifest_flushed: false,
             })
+        );
+
+        assert_eq!(
+            parse_warm_line(
+                "WARM_DONE shaders=1/1 pipelines=1/1 elapsed_ms=10 manifest_flushed=maybe"
+            ),
+            None
         );
 
         assert_eq!(
@@ -2672,6 +2720,7 @@ mod tests {
                     7,
                     false,
                     false,
+                    false,
                     exit_code,
                     None,
                     None,
@@ -2679,11 +2728,15 @@ mod tests {
                         no_catalog: None,
                         done: Some((10, 10, done, total, 4321)),
                         incomplete: true,
+                        manifest_flushed: false,
                         last_stage: Some((done, total, 0, 0, 1)),
                     },
                     5000,
                 );
-                assert!(!should_prune, "incomplete {done}/{total} (exit={exit_code:?}) must suppress prune");
+                assert!(
+                    !should_prune,
+                    "incomplete {done}/{total} (exit={exit_code:?}) must suppress prune"
+                );
                 assert_eq!(payload.run_id, 7);
                 assert_eq!(payload.stage, WarmStageKind::Error);
                 assert!(payload.incomplete);
@@ -2695,9 +2748,30 @@ mod tests {
             }
         }
 
-        // Complete 2/2 run with exit 0 enables post-warm prune and stamps run_id.
-        let (ok_payload, ok_prune) = finalize_warm_outcome(
+        // Fast Warm (drawn_only=true) MUST suppress auto-prune even with exit 0 + manifest_flushed.
+        let (_, drawn_prune) = finalize_warm_outcome(
             8,
+            false,
+            true,
+            false,
+            Some(0),
+            None,
+            None,
+            WarmStdoutSummary {
+                no_catalog: None,
+                done: Some((10, 10, 2, 2, 1200)),
+                incomplete: false,
+                manifest_flushed: true,
+                last_stage: Some((2, 2, 1, 1, 0)),
+            },
+            1500,
+        );
+        assert!(!drawn_prune, "drawn_only=true must suppress auto-prune");
+
+        // manifest_flushed=false (e.g. LARP_WARM_MANIFEST=0 or flush error) MUST suppress auto-prune.
+        let (_, unflushed_prune) = finalize_warm_outcome(
+            9,
+            false,
             false,
             false,
             Some(0),
@@ -2707,12 +2781,74 @@ mod tests {
                 no_catalog: None,
                 done: Some((10, 10, 2, 2, 1200)),
                 incomplete: false,
+                manifest_flushed: false,
+                last_stage: Some((2, 2, 1, 1, 0)),
+            },
+            1500,
+        );
+        assert!(!unflushed_prune, "manifest_flushed=false must suppress auto-prune");
+
+        // Missing WARM_DONE line (`done=None`) MUST suppress auto-prune.
+        let (_, no_done_prune) = finalize_warm_outcome(
+            10,
+            false,
+            false,
+            false,
+            Some(0),
+            None,
+            None,
+            WarmStdoutSummary {
+                no_catalog: None,
+                done: None,
+                incomplete: false,
+                manifest_flushed: true,
+                last_stage: Some((2, 2, 1, 1, 0)),
+            },
+            1500,
+        );
+        assert!(!no_done_prune, "done=None must suppress auto-prune");
+
+        // Cancelled warm (`was_cancelled=true`) MUST suppress auto-prune.
+        let (cancelled_payload, cancelled_prune) = finalize_warm_outcome(
+            11,
+            false,
+            false,
+            true,
+            Some(0),
+            None,
+            None,
+            WarmStdoutSummary {
+                no_catalog: None,
+                done: Some((10, 10, 1, 2, 600)),
+                incomplete: true,
+                manifest_flushed: false,
+                last_stage: Some((1, 2, 1, 0, 0)),
+            },
+            700,
+        );
+        assert!(!cancelled_prune, "cancelled=true must suppress auto-prune");
+        assert_eq!(cancelled_payload.stage, WarmStageKind::Cancelled);
+
+        // Complete full 2/2 run with exit 0 + manifest_flushed=true enables post-warm prune and stamps run_id.
+        let (ok_payload, ok_prune) = finalize_warm_outcome(
+            12,
+            false,
+            false,
+            false,
+            Some(0),
+            None,
+            None,
+            WarmStdoutSummary {
+                no_catalog: None,
+                done: Some((10, 10, 2, 2, 1200)),
+                incomplete: false,
+                manifest_flushed: true,
                 last_stage: Some((2, 2, 1, 1, 0)),
             },
             1500,
         );
         assert!(ok_prune);
-        assert_eq!(ok_payload.run_id, 8);
+        assert_eq!(ok_payload.run_id, 12);
         assert_eq!(ok_payload.stage, WarmStageKind::Done);
         assert!(!ok_payload.incomplete);
     }

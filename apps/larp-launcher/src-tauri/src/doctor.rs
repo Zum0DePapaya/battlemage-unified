@@ -1651,16 +1651,19 @@ fn unquote_pipeline_value(value: &str) -> &str {
 /// 1. Never reads inherited `std::env::var("LARP_PIPELINE_CACHE_DIR")`
 ///    (stripped by `runner::scrub_larp_env`).
 /// 2. Checks `LARP_PIPELINE_CACHE_DIR` in `filter_valid_custom_env(custom_env)` first.
-/// 3. Else checks `pipeline_cache_dir` in `settings.ini` (only empty or
-///    ASCII-case-insensitive `"default"` counts as unset — never strips
-///    `"auto"`/`"off"`/`"none"`). Fails closed (`Err`) if `settings.ini` exists
-///    on disk but cannot be read/parsed.
+/// 3. Else checks `pipeline_cache_dir` in `settings.ini` (when `settings_ini` is
+///    `None` and `data_dir` is provided, mirrors `apps/larp/src/warm.rs::find_settings`
+///    by inspecting the single 8-ascii-hex-digit subdirectory under `data_dir`).
+///    Only empty or ASCII-case-insensitive `"default"` counts as unset — never strips
+///    `"auto"`/`"off"`/`"none"`. Fails closed (`Err`) if `data_dir` or `settings.ini`
+///    exists on disk as a reparse point / non-regular entry or cannot be read/parsed.
 /// 4. Resolves relative override paths against `larp_root` (the child's CWD),
 ///    failing closed (`Err`) when `larp_root` is missing or not absolute.
 /// 5. Falls back to `<cache_dir>/pipelines` when no override is configured.
 pub fn resolve_child_pipelines_dir(
     cache_dir: Option<&Path>,
     larp_root: Option<&Path>,
+    data_dir: Option<&Path>,
     settings_ini: Option<&Path>,
     custom_env: &BTreeMap<String, String>,
 ) -> Result<Option<PathBuf>, String> {
@@ -1672,9 +1675,19 @@ pub fn resolve_child_pipelines_dir(
             (!cleaned.is_empty()).then(|| PathBuf::from(cleaned))
         });
 
+    let discovered_ini = if custom_override.is_none() && settings_ini.is_none() {
+        match data_dir {
+            Some(dir) => discover_single_title_settings_ini(dir)?,
+            None => None,
+        }
+    } else {
+        None
+    };
+    let effective_ini = settings_ini.or(discovered_ini.as_deref());
+
     let override_path = if let Some(dir) = custom_override {
         Some(dir)
-    } else if let Some(ini_path) = settings_ini {
+    } else if let Some(ini_path) = effective_ini {
         match fs::symlink_metadata(ini_path) {
             Ok(meta) => {
                 if !meta.is_file() || is_reparse_point(&meta) {
@@ -1749,6 +1762,77 @@ pub fn resolve_child_pipelines_dir(
             Ok(Some(abs))
         }
         None => Ok(None),
+    }
+}
+
+/// Mirrors `apps/larp/src/warm.rs::find_settings`: when `game_dir` is unset
+/// (`settings_ini == None`), checks whether `data_dir` has exactly one
+/// 8-ASCII-hex-digit subdirectory and returns `<dir>/<8hex>/settings.ini`.
+/// Fails closed if `data_dir` or a matching 8-hex entry is a reparse point or
+/// cannot be inspected.
+fn discover_single_title_settings_ini(data_dir: &Path) -> Result<Option<PathBuf>, String> {
+    match fs::symlink_metadata(data_dir) {
+        Ok(meta) => {
+            if !meta.is_dir() || is_reparse_point(&meta) {
+                return Err(format!(
+                    "{} is not a regular directory; cannot safely discover title settings.ini",
+                    data_dir.display()
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(format!(
+                "Failed to inspect {} to discover title settings.ini: {e}",
+                data_dir.display()
+            ));
+        }
+    }
+
+    let entries = fs::read_dir(data_dir).map_err(|e| {
+        format!(
+            "Failed to read {} to discover title settings.ini: {e}",
+            data_dir.display()
+        )
+    })?;
+
+    let mut titles = Vec::new();
+    for entry_res in entries {
+        let entry = entry_res.map_err(|e| {
+            format!(
+                "Failed to enumerate {} to discover title settings.ini: {e}",
+                data_dir.display()
+            )
+        })?;
+        let name = entry.file_name();
+        let is_8hex = name
+            .to_str()
+            .is_some_and(|s| s.len() == 8 && s.bytes().all(|b| b.is_ascii_hexdigit()));
+        if !is_8hex {
+            continue;
+        }
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path).map_err(|e| {
+            format!(
+                "Failed to inspect {} to discover title settings.ini: {e}",
+                path.display()
+            )
+        })?;
+        if is_reparse_point(&meta) {
+            return Err(format!(
+                "{} is a reparse point; cannot safely discover title settings.ini",
+                path.display()
+            ));
+        }
+        if meta.is_dir() {
+            titles.push(path);
+        }
+    }
+
+    if titles.len() == 1 {
+        Ok(Some(titles.pop().unwrap().join("settings.ini")))
+    } else {
+        Ok(None)
     }
 }
 
@@ -4797,8 +4881,8 @@ mod tests {
         let empty_env = BTreeMap::new();
 
         // 1. Default fallback when no custom_env and no INI override.
-        let def =
-            resolve_child_pipelines_dir(Some(&cache), Some(&root), Some(&ini), &empty_env).unwrap();
+        let def = resolve_child_pipelines_dir(Some(&cache), Some(&root), None, Some(&ini), &empty_env)
+            .unwrap();
         assert_eq!(def, Some(std::path::absolute(cache.join("pipelines")).unwrap()));
 
         // 2. INI setting wins when custom_env is absent (inherited env is never consulted).
@@ -4809,7 +4893,8 @@ mod tests {
         )
         .unwrap();
         let from_ini =
-            resolve_child_pipelines_dir(Some(&cache), Some(&root), Some(&ini), &empty_env).unwrap();
+            resolve_child_pipelines_dir(Some(&cache), Some(&root), None, Some(&ini), &empty_env)
+                .unwrap();
         assert_eq!(from_ini, Some(std::path::absolute(&ini_dir).unwrap()));
 
         // 3. custom_env LARP_PIPELINE_CACHE_DIR wins over INI.
@@ -4820,33 +4905,75 @@ mod tests {
             format!("\"{}\"", custom_dir.display()),
         );
         let from_custom =
-            resolve_child_pipelines_dir(Some(&cache), Some(&root), Some(&ini), &custom_env)
+            resolve_child_pipelines_dir(Some(&cache), Some(&root), None, Some(&ini), &custom_env)
                 .unwrap();
         assert_eq!(from_custom, Some(std::path::absolute(&custom_dir).unwrap()));
 
         // 4. Relative path resolves against larp_root (child CWD); "auto"/"off"/"none" are NOT stripped.
         fs::write(&ini, "[layer]\npipeline_cache_dir = auto\n").unwrap();
         let rel_auto =
-            resolve_child_pipelines_dir(Some(&cache), Some(&root), Some(&ini), &empty_env).unwrap();
+            resolve_child_pipelines_dir(Some(&cache), Some(&root), None, Some(&ini), &empty_env)
+                .unwrap();
         assert_eq!(rel_auto, Some(std::path::absolute(root.join("auto")).unwrap()));
 
         // 5. Only empty or "default" (case-insensitive) falls back to <cache>/pipelines.
         fs::write(&ini, "[layer]\npipeline_cache_dir = DEFAULT\n").unwrap();
         let def_kw =
-            resolve_child_pipelines_dir(Some(&cache), Some(&root), Some(&ini), &empty_env).unwrap();
+            resolve_child_pipelines_dir(Some(&cache), Some(&root), None, Some(&ini), &empty_env)
+                .unwrap();
         assert_eq!(def_kw, Some(std::path::absolute(cache.join("pipelines")).unwrap()));
 
         // 6. Relative path without larp_root fails closed (Err).
         fs::write(&ini, "[layer]\npipeline_cache_dir = rel-pipes\n").unwrap();
-        assert!(resolve_child_pipelines_dir(Some(&cache), None, Some(&ini), &empty_env).is_err());
+        assert!(
+            resolve_child_pipelines_dir(Some(&cache), None, None, Some(&ini), &empty_env).is_err()
+        );
 
         // 7. Unreadable settings.ini (e.g. directory at settings.ini path) fails closed (Err).
         let bad_ini = base.join("bad-settings-dir");
         fs::create_dir_all(&bad_ini).unwrap();
         assert!(
-            resolve_child_pipelines_dir(Some(&cache), Some(&root), Some(&bad_ini), &empty_env)
+            resolve_child_pipelines_dir(Some(&cache), Some(&root), None, Some(&bad_ini), &empty_env)
                 .is_err()
         );
+
+        // 8. When game_dir is unset (`settings_ini = None`), mirrors `apps/larp/src/warm.rs::find_settings`
+        //    by discovering `<data_dir>/<8hex>/settings.ini` (ignoring non-8hex folders).
+        let data_dir = base.join("data");
+        let title_dir = data_dir.join("4A5B6C7D");
+        let external_dir = base.join("external-pipelines");
+        fs::create_dir_all(&title_dir).unwrap();
+        fs::create_dir_all(data_dir.join("backups")).unwrap();
+        fs::write(
+            title_dir.join("settings.ini"),
+            format!("[layer]\npipeline_cache_dir = \"{}\"\n", external_dir.display()),
+        )
+        .unwrap();
+        let discovered =
+            resolve_child_pipelines_dir(Some(&cache), Some(&root), Some(&data_dir), None, &empty_env)
+                .unwrap();
+        assert_eq!(discovered, Some(std::path::absolute(&external_dir).unwrap()));
+
+        // 9. Non-regular discovered settings.ini fails closed (Err).
+        fs::remove_file(title_dir.join("settings.ini")).unwrap();
+        fs::create_dir_all(title_dir.join("settings.ini")).unwrap();
+        assert!(
+            resolve_child_pipelines_dir(Some(&cache), Some(&root), Some(&data_dir), None, &empty_env)
+                .is_err()
+        );
+        fs::remove_dir_all(title_dir.join("settings.ini")).unwrap();
+        fs::write(
+            title_dir.join("settings.ini"),
+            format!("[layer]\npipeline_cache_dir = \"{}\"\n", external_dir.display()),
+        )
+        .unwrap();
+
+        // 10. Multiple 8-hex subdirectories fall back to `<cache>/pipelines` (matching `warm.rs`).
+        fs::create_dir_all(data_dir.join("01234567")).unwrap();
+        let multi =
+            resolve_child_pipelines_dir(Some(&cache), Some(&root), Some(&data_dir), None, &empty_env)
+                .unwrap();
+        assert_eq!(multi, Some(std::path::absolute(cache.join("pipelines")).unwrap()));
 
         let _ = fs::remove_dir_all(&base);
     }

@@ -759,9 +759,19 @@ static IGC_GATE: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
 /// Number of threads currently waiting to acquire an Intel IGC permit on [`IGC_GATE`].
 static IGC_WAITERS: AtomicUsize = AtomicUsize::new(0);
 
+/// Monotonic sequence bumped on every Intel IGC permit grant or release so the
+/// offline warm watchdog can distinguish live permit handoffs from a genuine hang.
+static IGC_GATE_SEQ: AtomicU64 = AtomicU64::new(0);
+
 /// Returns how many threads are currently blocked waiting on [`IGC_GATE`].
+#[cfg(test)]
 pub(crate) fn igc_waiters() -> usize {
     IGC_WAITERS.load(Acquire)
+}
+
+/// Returns the current [`IGC_GATE`] permit grant/release sequence counter.
+pub(crate) fn igc_gate_seq() -> u64 {
+    IGC_GATE_SEQ.load(Acquire)
 }
 
 /// Wakes threads waiting on [`IGC_GATE`] so cancelled offline warm workers can exit cleanly.
@@ -869,6 +879,7 @@ impl IgcPermit {
         if limit == 0 {
             return Some(Self(false));
         }
+        let _wait_slot = super::warm::enter_permit_wait();
         let (lock, cvar) = &IGC_GATE;
         let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut waiting = IgcWaiterGuard(false);
@@ -887,6 +898,9 @@ impl IgcPermit {
             return None;
         }
         *active += 1;
+        IGC_GATE_SEQ.fetch_add(1, Release);
+        drop(active);
+        drop(_wait_slot);
         Some(Self(true))
     }
 
@@ -908,6 +922,7 @@ impl Drop for IgcPermit {
         let (lock, cvar) = &IGC_GATE;
         let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
         *active = active.saturating_sub(1);
+        IGC_GATE_SEQ.fetch_add(1, Release);
         drop(active);
         cvar.notify_all();
     }

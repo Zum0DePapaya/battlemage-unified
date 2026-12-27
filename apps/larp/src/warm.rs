@@ -60,14 +60,16 @@ pub(crate) fn format_done(
     pipelines_total: usize,
     elapsed_ms: u64,
     incomplete: bool,
+    manifest_flushed: bool,
 ) -> String {
+    let flushed = u8::from(manifest_flushed);
     if incomplete {
         format!(
-            "WARM_DONE shaders={shaders_done}/{shaders_total} pipelines={pipelines_done}/{pipelines_total} elapsed_ms={elapsed_ms} incomplete=1"
+            "WARM_DONE shaders={shaders_done}/{shaders_total} pipelines={pipelines_done}/{pipelines_total} elapsed_ms={elapsed_ms} manifest_flushed={flushed} incomplete=1"
         )
     } else {
         format!(
-            "WARM_DONE shaders={shaders_done}/{shaders_total} pipelines={pipelines_done}/{pipelines_total} elapsed_ms={elapsed_ms}"
+            "WARM_DONE shaders={shaders_done}/{shaders_total} pipelines={pipelines_done}/{pipelines_total} elapsed_ms={elapsed_ms} manifest_flushed={flushed}"
         )
     }
 }
@@ -183,13 +185,15 @@ fn finish_warm_summary(
     summary: WarmSummary,
     emit: &(impl Fn(&str) + Sync),
 ) -> Result<WarmSummary> {
+    let incomplete = summary.pipelines_escaped || summary.cancelled;
     emit(&format_done(
         summary.shaders_done,
         summary.shaders_total,
         summary.pipelines_done,
         summary.pipelines_total,
         summary.elapsed_ms,
-        summary.pipelines_escaped,
+        incomplete,
+        summary.manifest_flushed,
     ));
     if summary.pipelines_escaped {
         anyhow::bail!(
@@ -213,7 +217,7 @@ fn run_in_dir(
 ) -> Result<WarmSummary> {
     if !larp_gpu::pipeline::has_catalog(pipelines_dir) {
         emit(NO_CATALOG_MESSAGE);
-        emit(&format_done(0, 0, 0, 0, 0, false));
+        emit(&format_done(0, 0, 0, 0, 0, false, false));
         return Ok(WarmSummary {
             catalog_found: false,
             ..WarmSummary::default()
@@ -311,12 +315,16 @@ mod tests {
             "WARM_STAGE pipelines 30/40 (cached=12 compiled=17 failed=1)"
         );
         assert_eq!(
-            format_done(450, 450, 1200, 1200, 9876, false),
-            "WARM_DONE shaders=450/450 pipelines=1200/1200 elapsed_ms=9876"
+            format_done(450, 450, 1200, 1200, 9876, false, true),
+            "WARM_DONE shaders=450/450 pipelines=1200/1200 elapsed_ms=9876 manifest_flushed=1"
         );
         assert_eq!(
-            format_done(450, 450, 1, 2, 9876, true),
-            "WARM_DONE shaders=450/450 pipelines=1/2 elapsed_ms=9876 incomplete=1"
+            format_done(450, 450, 1200, 1200, 9876, false, false),
+            "WARM_DONE shaders=450/450 pipelines=1200/1200 elapsed_ms=9876 manifest_flushed=0"
+        );
+        assert_eq!(
+            format_done(450, 450, 1, 2, 9876, true, false),
+            "WARM_DONE shaders=450/450 pipelines=1/2 elapsed_ms=9876 manifest_flushed=0 incomplete=1"
         );
     }
 
@@ -332,6 +340,7 @@ mod tests {
                 pipelines_total: total,
                 pipelines_failed: 1,
                 pipelines_escaped: true,
+                manifest_flushed: false,
                 elapsed_ms: 1234,
                 ..WarmSummary::default()
             };
@@ -346,12 +355,36 @@ mod tests {
             assert_eq!(
                 emitted,
                 vec![format!(
-                    "WARM_DONE shaders=10/10 pipelines={done}/{total} elapsed_ms=1234 incomplete=1"
+                    "WARM_DONE shaders=10/10 pipelines={done}/{total} elapsed_ms=1234 manifest_flushed=0 incomplete=1"
                 )]
             );
         }
 
-        // Non-escaped run succeeds cleanly without incomplete=1.
+        // Cancelled run emits incomplete=1 manifest_flushed=0 while returning Ok.
+        let lines = Mutex::new(Vec::<String>::new());
+        let cancelled = WarmSummary {
+            catalog_found: true,
+            shaders_done: 10,
+            shaders_total: 10,
+            pipelines_done: 1,
+            pipelines_total: 2,
+            cancelled: true,
+            manifest_flushed: false,
+            elapsed_ms: 400,
+            ..WarmSummary::default()
+        };
+        assert!(
+            finish_warm_summary(cancelled, &|line| {
+                lines.lock().unwrap().push(line.to_owned());
+            })
+            .is_ok()
+        );
+        assert_eq!(
+            lines.into_inner().unwrap(),
+            vec!["WARM_DONE shaders=10/10 pipelines=1/2 elapsed_ms=400 manifest_flushed=0 incomplete=1".to_owned()]
+        );
+
+        // Non-escaped, flushed run succeeds cleanly without incomplete=1.
         let lines = Mutex::new(Vec::<String>::new());
         let complete = WarmSummary {
             catalog_found: true,
@@ -361,6 +394,7 @@ mod tests {
             pipelines_total: 2,
             pipelines_compiled: 2,
             pipelines_escaped: false,
+            manifest_flushed: true,
             elapsed_ms: 500,
             ..WarmSummary::default()
         };
@@ -372,7 +406,7 @@ mod tests {
         );
         assert_eq!(
             lines.into_inner().unwrap(),
-            vec!["WARM_DONE shaders=10/10 pipelines=2/2 elapsed_ms=500".to_owned()]
+            vec!["WARM_DONE shaders=10/10 pipelines=2/2 elapsed_ms=500 manifest_flushed=1".to_owned()]
         );
     }
 
@@ -400,7 +434,10 @@ mod tests {
         assert_eq!(summary.pipelines_total, 0);
         let emitted = lines.into_inner().unwrap();
         assert_eq!(emitted[0], NO_CATALOG_MESSAGE);
-        assert_eq!(emitted[1], "WARM_DONE shaders=0/0 pipelines=0/0 elapsed_ms=0");
+        assert_eq!(
+            emitted[1],
+            "WARM_DONE shaders=0/0 pipelines=0/0 elapsed_ms=0 manifest_flushed=0"
+        );
 
         // Existing empty directory
         std::fs::create_dir_all(&dir).unwrap();
@@ -415,6 +452,9 @@ mod tests {
         assert_eq!(summary.pipelines_done, 0);
         let emitted = lines.into_inner().unwrap();
         assert_eq!(emitted[0], NO_CATALOG_MESSAGE);
-        assert_eq!(emitted[1], "WARM_DONE shaders=0/0 pipelines=0/0 elapsed_ms=0");
+        assert_eq!(
+            emitted[1],
+            "WARM_DONE shaders=0/0 pipelines=0/0 elapsed_ms=0 manifest_flushed=0"
+        );
     }
 }

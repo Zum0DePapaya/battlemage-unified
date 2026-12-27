@@ -181,6 +181,9 @@ export function isCurrentWarmRunEvent(
 /**
  * Merges the synchronous `start_warm` reply (`initial`) with any `WARM_PROGRESS`
  * event (`cur`) that arrived before the IPC promise resolved:
+ * - If `cur` is `null` because the user (or auto-dismiss timer) already dismissed
+ *   this run (`initial.runId <= dismissedRunId`), ignores the stale `initial` reply
+ *   so it never resurrects `{ running: true }`.
  * - Only merges progress when `cur.runId === initial.runId` (or runId absent).
  * - Preserves terminal states and newer progress for the same run, including
  *   same-stage zero-count ties where `cur.total > initial.total` (e.g. `0/500` over `0/0`).
@@ -188,8 +191,14 @@ export function isCurrentWarmRunEvent(
 export function mergeInitialWarmReply<T extends WarmProgressLike>(
   cur: T | null,
   initial: T,
-): T {
-  if (!cur) return initial;
+  dismissedRunId = 0,
+): T | null {
+  if (!cur) {
+    if (initial.runId != null && initial.runId <= dismissedRunId) {
+      return null;
+    }
+    return initial;
+  }
   if (cur.runId != null && initial.runId != null && cur.runId !== initial.runId) {
     return cur.runId > initial.runId ? cur : initial;
   }

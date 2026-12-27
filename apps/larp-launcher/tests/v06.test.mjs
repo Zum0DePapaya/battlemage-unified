@@ -632,7 +632,7 @@ test("W7K: LARP_KEEP_GRAPHICS_PIPELINES denylisted, startWarm terminal-event rac
   const read = (rel) => fs.readFileSync(path.join(srcRoot, rel), "utf8");
 
   const app = read("App.tsx");
-  assert.ok(app.includes("mergeInitialWarmReply(cur, initial)"));
+  assert.ok(app.includes("mergeInitialWarmReply(cur, initial, dismissedWarmRunIdRef.current)"));
   assert.ok(app.includes("isCurrentWarmRunEvent(payload, warmRunIdRef.current)"));
 
   const card = read("components/WarmProgressCard.tsx");
@@ -680,4 +680,10 @@ test("W7M-RC2: warm runId filtering and same-stage zero-count total tie merge gu
   // Newer run (runId: 3) is preserved over an older delayed reply (runId: 2).
   const newerRun = { runId: 3, running: true, stage: "shaders", done: 0, total: 0 };
   assert.deepEqual(mergeInitialWarmReply(newerRun, initial), newerRun);
+
+  // Dismissed fast-completing run (runId: 2 dismissed before start_warm resolved) must NOT resurrect `{ running: true }`.
+  assert.equal(mergeInitialWarmReply(null, initial, 2), null);
+  assert.equal(mergeInitialWarmReply(null, initial, 3), null);
+  // A subsequent new run (runId: 3) after dismissing runId: 2 still initializes cleanly.
+  assert.deepEqual(mergeInitialWarmReply(null, newerRun, 2), newerRun);
 });

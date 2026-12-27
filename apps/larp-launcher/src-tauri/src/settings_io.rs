@@ -1617,13 +1617,13 @@ pub fn detect_legacy_settings_issues(
 
     let is_disabled_budget = |lc: &str| matches!(lc, "0" | "auto" | "default" | "off" | "none");
 
-    // 1. Half-refresh VSync (`sync_interval = 2`) — only takes effect when `frame_rate`
-    //    is absent or uncapped (`0` / `default`), matching `crates/larp-game/src/settings.rs:821-827`.
-    let frame_rate_uncapped = match get_lc(settings, "frame_rate") {
-        None => true,
-        Some((_, fr_lc)) => fr_lc == "0" || fr_lc == "default",
-    };
-    if frame_rate_uncapped
+    // 1. Half-refresh VSync (`sync_interval = 2`) — only overridden when `frame_rate`
+    //    matches a valid nonzero game choice (`30|40|60|120|240`), matching
+    //    `crates/larp-game/src/settings.rs:415,825`.
+    let frame_rate_overrides_vsync = get_lc(settings, "frame_rate").is_some_and(|(_, fr_lc)| {
+        matches!(fr_lc.as_str(), "30" | "40" | "60" | "120" | "240")
+    });
+    if !frame_rate_overrides_vsync
         && let Some((raw, lc)) = get_lc(settings, "sync_interval")
         && lc == "2"
     {
@@ -3918,14 +3918,31 @@ mfg_unlocker = 1
             );
         }
 
-        // `sync_interval=2` with `frame_rate=0` or `frame_rate=default` MUST still be flagged.
-        for uncapped in ["0", "default", "DEFAULT"] {
+        // `sync_interval=2` with uncapped or invalid `frame_rate` values (ignored by
+        // `crates/larp-game/src/settings.rs:415,825`) MUST still be flagged.
+        for uncapped_or_invalid in ["0", "default", "DEFAULT", "off", "144", "auto"] {
             let mut s = BTreeMap::new();
             s.insert("sync_interval".into(), "2".into());
-            s.insert("frame_rate".into(), uncapped.into());
+            s.insert("frame_rate".into(), uncapped_or_invalid.into());
             let flagged = detect_legacy_settings_issues(&s, &BTreeMap::new(), &b580);
-            assert_eq!(flagged.len(), 1, "frame_rate={uncapped} must flag sync_interval=2");
+            assert_eq!(
+                flagged.len(),
+                1,
+                "frame_rate={uncapped_or_invalid} must flag sync_interval=2"
+            );
             assert_eq!(flagged[0].key, "sync_interval");
+        }
+
+        // All valid nonzero `frame_rate` choices override `sync_interval=2`.
+        for valid_cap in ["30", "40", "60", "120", "240"] {
+            let mut s = BTreeMap::new();
+            s.insert("sync_interval".into(), "2".into());
+            s.insert("frame_rate".into(), valid_cap.into());
+            let capped_issues = detect_legacy_settings_issues(&s, &BTreeMap::new(), &b580);
+            assert!(
+                capped_issues.is_empty(),
+                "valid frame_rate={valid_cap} must suppress sync_interval=2 flag, got: {capped_issues:?}"
+            );
         }
 
         // Clean presets must produce zero legacy issues on B580.

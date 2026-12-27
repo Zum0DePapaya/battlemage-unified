@@ -83,14 +83,22 @@ fn claim_job_timeout(state: &AtomicU8) -> bool {
 }
 
 // Detached offline workers own their context until thread exit. Only the
-// driver call publishes a timestamp, including on cached-blob retries.
+// driver call publishes a hang timestamp, including on cached-blob retries;
+// `WaitingPermit` marks a worker blocked on `IGC_GATE` without starting the
+// hang timer so `scan_hung_pipelines` reads driver + permit state atomically
+// from the same per-worker slots.
 struct InFlightItem {
     job_idx: usize,
     key: String,
     started: Instant,
 }
 
-type Slots = Vec<Mutex<Option<InFlightItem>>>;
+enum WorkerSlot {
+    WaitingPermit,
+    DriverCall(InFlightItem),
+}
+
+type Slots = Vec<Mutex<Option<WorkerSlot>>>;
 
 struct OfflineWorker {
     slots: Arc<Slots>,
@@ -110,6 +118,37 @@ pub(super) fn offline_cancelled() -> bool {
         worker
             .as_ref()
             .is_some_and(|w| w.cancel.load(Ordering::Acquire))
+    })
+}
+
+/// RAII guard marking the current offline worker slot as waiting on an IGC
+/// permit (never quarantined; cleared before `IgcPermit::acquire_with` returns).
+pub(super) struct PermitWaitGuard {
+    slots: Arc<Slots>,
+    slot_idx: usize,
+}
+
+impl Drop for PermitWaitGuard {
+    fn drop(&mut self) {
+        let mut slot = self.slots[self.slot_idx]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if matches!(*slot, Some(WorkerSlot::WaitingPermit)) {
+            *slot = None;
+        }
+    }
+}
+
+pub(super) fn enter_permit_wait() -> Option<PermitWaitGuard> {
+    OFFLINE.with_borrow(|worker| {
+        let w = worker.as_ref()?;
+        *w.slots[w.slot_idx]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(WorkerSlot::WaitingPermit);
+        Some(PermitWaitGuard {
+            slots: Arc::clone(&w.slots),
+            slot_idx: w.slot_idx,
+        })
     })
 }
 
@@ -140,13 +179,16 @@ fn gate_wait_is_never_quarantined() {
             Instant::now() + PIPELINE_HANG_TIMEOUT,
             PIPELINE_HANG_TIMEOUT,
             1,
-            0,
             &mut HashSet::new(),
         )
         .newly_quarantined
         .len()
     };
     assert_eq!(scan(), 0);
+    {
+        let _wait = enter_permit_wait();
+        assert_eq!(scan(), 0);
+    }
     driver_call(|| assert_eq!(scan(), 1));
     assert_eq!(scan(), 0);
     OFFLINE.set(None);
@@ -154,16 +196,18 @@ fn gate_wait_is_never_quarantined() {
 
 /// RAII guard tracking one worker's active item for stall diagnostics.
 struct InFlightGuard<'a> {
-    slot: &'a Mutex<Option<InFlightItem>>,
+    slot: &'a Mutex<Option<WorkerSlot>>,
 }
 
 impl<'a> InFlightGuard<'a> {
-    fn enter(slot: &'a Mutex<Option<InFlightItem>>, job_idx: usize, key: String) -> Self {
-        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(InFlightItem {
-            job_idx,
-            key,
-            started: Instant::now(),
-        });
+    fn enter(slot: &'a Mutex<Option<WorkerSlot>>, job_idx: usize, key: String) -> Self {
+        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(WorkerSlot::DriverCall(
+            InFlightItem {
+                job_idx,
+                key,
+                started: Instant::now(),
+            },
+        ));
         Self { slot }
     }
 }
@@ -225,13 +269,13 @@ impl StallWatchdog {
 }
 
 fn snapshot_in_flight(
-    in_flight: &[Mutex<Option<InFlightItem>>],
+    in_flight: &[Mutex<Option<WorkerSlot>>],
     now: Instant,
 ) -> Vec<(usize, String, u64)> {
     let mut active = Vec::new();
     for (worker, slot) in in_flight.iter().enumerate() {
         let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(item) = guard.as_ref() {
+        if let Some(WorkerSlot::DriverCall(item)) = guard.as_ref() {
             active.push((
                 worker,
                 item.key.clone(),
@@ -249,7 +293,7 @@ fn report_watchdog(
     watchdog: &mut StallWatchdog,
     done: usize,
     total: usize,
-    in_flight: &[Mutex<Option<InFlightItem>>],
+    in_flight: &[Mutex<Option<WorkerSlot>>],
 ) {
     let now = Instant::now();
     match watchdog.observe(done, total, now) {
@@ -284,49 +328,59 @@ struct HangScan {
     newly_quarantined: Vec<(String, u64)>,
     /// Number of job indices newly transitioned `JOB_PENDING -> JOB_TIMED_OUT`.
     newly_timed_out: usize,
+    /// Number of live workers observed waiting on an IGC permit in `in_flight`.
+    waiting_permit: usize,
     /// `true` when every remaining live worker (`left > 0`) is stuck inside
-    /// the driver past `timeout`, even while unstarted jobs remain.
+    /// the driver past `timeout` or waiting on a permit while all active
+    /// driver calls are hung, even while unstarted jobs remain.
     should_escape: bool,
 }
 
 fn scan_hung_pipelines(
-    in_flight: &[Mutex<Option<InFlightItem>>],
+    in_flight: &[Mutex<Option<WorkerSlot>>],
     job_states: &[AtomicU8],
     now: Instant,
     timeout: Duration,
     left: usize,
-    waiters: usize,
     quarantined: &mut HashSet<String>,
 ) -> HangScan {
     let mut newly_quarantined = Vec::new();
     let mut newly_timed_out = 0usize;
     let mut active_count = 0usize;
     let mut hung_count = 0usize;
+    let mut waiting_permit = 0usize;
     for slot in in_flight {
         let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(item) = guard.as_ref() {
-            active_count += 1;
-            let elapsed = now.saturating_duration_since(item.started);
-            if elapsed >= timeout {
-                if let Some(state) = job_states.get(item.job_idx)
-                    && claim_job_timeout(state)
-                {
-                    newly_timed_out += 1;
-                }
-                if quarantined.insert(item.key.clone()) {
-                    newly_quarantined.push((item.key.clone(), elapsed.as_secs()));
-                }
-                hung_count += 1;
+        match guard.as_ref() {
+            Some(WorkerSlot::WaitingPermit) => {
+                waiting_permit += 1;
             }
+            Some(WorkerSlot::DriverCall(item)) => {
+                active_count += 1;
+                let elapsed = now.saturating_duration_since(item.started);
+                if elapsed >= timeout {
+                    if let Some(state) = job_states.get(item.job_idx)
+                        && claim_job_timeout(state)
+                    {
+                        newly_timed_out += 1;
+                    }
+                    if quarantined.insert(item.key.clone()) {
+                        newly_quarantined.push((item.key.clone(), elapsed.as_secs()));
+                    }
+                    hung_count += 1;
+                }
+            }
+            None => {}
         }
     }
     let should_escape = left > 0
         && hung_count > 0
         && active_count == hung_count
-        && hung_count.saturating_add(waiters) >= left;
+        && hung_count.saturating_add(waiting_permit) >= left;
     HangScan {
         newly_quarantined,
         newly_timed_out,
+        waiting_permit,
         should_escape,
     }
 }
@@ -429,6 +483,7 @@ pub struct WarmSummary {
     pub pipelines_compiled: usize,
     pub pipelines_failed: usize,
     pub pipelines_escaped: bool,
+    pub manifest_flushed: bool,
     pub cancelled: bool,
     pub elapsed_ms: u64,
 }
@@ -518,6 +573,7 @@ pub fn warm_offline(
     crate::host::allocator_collect();
 
     // Stage 2: D3D12 PSO blob compilation into PR #376 scoped `pipeline::blobs`.
+    let mut manifest_flushed = false;
     let pipeline_stats = if options.shaders_only || cancel.load(Ordering::Relaxed) {
         StageStats::default()
     } else {
@@ -542,12 +598,31 @@ pub fn warm_offline(
                 failed = stats.failed,
                 "warm: skipping pipeline warm manifest flush after incomplete all-hung escape"
             );
-        } else if let Some(Err(e)) = super::manifest::flush() {
-            tracing::warn!(error = %e, "warm: failed to write pipeline warm manifest");
+        } else if cancel.load(Ordering::Relaxed) {
+            tracing::info!(
+                done = stats.done,
+                total = stats.total,
+                "warm: skipping pipeline warm manifest flush after cancellation"
+            );
+        } else if options.drawn_only {
+            tracing::info!(
+                done = stats.done,
+                total = stats.total,
+                "warm: skipping pipeline warm manifest flush for drawn-only run"
+            );
+        } else {
+            match super::manifest::flush() {
+                Some(Ok(n)) => manifest_flushed = n > 0,
+                Some(Err(e)) => {
+                    tracing::warn!(error = %e, "warm: failed to write pipeline warm manifest");
+                }
+                None => {}
+            }
         }
         stats
     };
 
+    let cancelled = cancel.load(Ordering::Relaxed);
     Ok(WarmSummary {
         catalog_found: true,
         shaders_done: shader_stats.done,
@@ -561,7 +636,8 @@ pub fn warm_offline(
         pipelines_compiled: pipeline_stats.built,
         pipelines_failed: pipeline_stats.failed,
         pipelines_escaped: pipeline_stats.escaped,
-        cancelled: cancel.load(Ordering::Relaxed),
+        manifest_flushed: manifest_flushed && !cancelled,
+        cancelled,
         elapsed_ms: began.elapsed().as_millis() as u64,
     })
 }
@@ -715,8 +791,7 @@ fn warm_shaders(
     }
 
     let worker_count = jobs.min(total);
-    let in_flight: Vec<Mutex<Option<InFlightItem>>> =
-        (0..worker_count).map(|_| Mutex::new(None)).collect();
+    let in_flight: Slots = (0..worker_count).map(|_| Mutex::new(None)).collect();
     let remaining = Mutex::new(worker_count);
     let finished = Condvar::new();
 
@@ -874,7 +949,7 @@ fn warm_pipelines(
         |p| p.key().to_owned(),
         |p| warm_one_pipeline(p),
         |key| super::make::record_warm_bad_timeout(key),
-        super::blobs::igc_waiters,
+        super::blobs::igc_gate_seq,
         super::blobs::wake_igc_waiters,
         jobs,
         PIPELINE_HANG_TIMEOUT,
@@ -890,7 +965,7 @@ fn warm_pipelines_with<T: Send + Sync + 'static>(
     key_of: impl Fn(&T) -> String + Send + Sync + 'static,
     run_one: impl Fn(&T) -> PipelineOutcome + Send + Sync + 'static,
     mut record_timeout: impl FnMut(&str) -> bool,
-    igc_waiters: impl Fn() -> usize,
+    igc_gate_seq: impl Fn() -> u64,
     wake_igc_waiters: impl Fn(),
     jobs: usize,
     timeout: Duration,
@@ -1013,6 +1088,7 @@ where
     let mut watchdog = StallWatchdog::new(Instant::now());
     let mut quarantined = HashSet::new();
     let mut escaped = false;
+    let mut pending_waiter_escape: Option<(usize, usize, u64)> = None;
     let (remaining, finished) = &*done_state;
     loop {
         let left = remaining.lock().unwrap_or_else(|e| e.into_inner());
@@ -1030,14 +1106,13 @@ where
         }
 
         let now = Instant::now();
-        let waiters = igc_waiters();
+        let gate_seq = igc_gate_seq();
         let scan = scan_hung_pipelines(
             &in_flight,
             &job_states,
             now,
             timeout,
             left_count,
-            waiters,
             &mut quarantined,
         );
         if scan.newly_timed_out > 0 {
@@ -1060,7 +1135,25 @@ where
             on_progress(snap);
         }
 
-        if scan.should_escape {
+        let confirmed_escape = if !scan.should_escape {
+            pending_waiter_escape = None;
+            false
+        } else if scan.waiting_permit == 0 {
+            true
+        } else {
+            // When escape relies on permit-waiting workers, require 2 consecutive
+            // polls with unchanged progress, live worker count, and IGC permit
+            // sequence so a permit handoff waking a waiter cannot false-escape.
+            let state = (snap.done, left_count, gate_seq);
+            if pending_waiter_escape == Some(state) && igc_gate_seq() == gate_seq {
+                true
+            } else {
+                pending_waiter_escape = Some(state);
+                false
+            }
+        };
+
+        if confirmed_escape {
             worker_cancel.store(true, Ordering::Release);
             wake_igc_waiters();
             escaped = true;
@@ -1069,7 +1162,7 @@ where
             tracing::warn!(
                 quarantined = quarantined.len(),
                 stuck_workers = left_count,
-                permit_waiters = waiters,
+                permit_waiters = scan.waiting_permit,
                 unstarted,
                 done = snap.done,
                 total,
@@ -1199,16 +1292,16 @@ mod tests {
         let t0 = Instant::now();
         let timeout = PIPELINE_HANG_TIMEOUT;
         let in_flight = vec![
-            Mutex::new(Some(InFlightItem {
+            Mutex::new(Some(WorkerSlot::DriverCall(InFlightItem {
                 job_idx: 0,
                 key: "key-a".to_owned(),
                 started: t0,
-            })),
-            Mutex::new(Some(InFlightItem {
+            }))),
+            Mutex::new(Some(WorkerSlot::DriverCall(InFlightItem {
                 job_idx: 1,
                 key: "key-b".to_owned(),
                 started: t0 + Duration::from_secs(110),
-            })),
+            }))),
         ];
         let states = vec![AtomicU8::new(JOB_PENDING), AtomicU8::new(JOB_PENDING)];
         let mut quarantined = HashSet::new();
@@ -1220,7 +1313,6 @@ mod tests {
             t0 + Duration::from_secs(119),
             timeout,
             2,
-            0,
             &mut quarantined,
         );
         assert!(s.newly_quarantined.is_empty());
@@ -1234,7 +1326,6 @@ mod tests {
             t0 + Duration::from_secs(120),
             timeout,
             2,
-            0,
             &mut quarantined,
         );
         assert_eq!(s.newly_quarantined, vec![("key-a".to_owned(), 120)]);
@@ -1248,14 +1339,14 @@ mod tests {
             t0 + Duration::from_secs(125),
             timeout,
             2,
-            0,
             &mut quarantined,
         );
         assert!(s.newly_quarantined.is_empty());
         assert_eq!(s.newly_timed_out, 0);
         assert!(!s.should_escape);
 
-        // Worker 1 clears its slot before decrementing `left`: wait for `left == active_count`.
+        // Worker 1 clears its slot before decrementing `left` (or transitioning into driver_call):
+        // must NOT trigger false escape.
         *in_flight[1].lock().unwrap() = None;
         let s = scan_hung_pipelines(
             &in_flight,
@@ -1263,36 +1354,38 @@ mod tests {
             t0 + Duration::from_secs(126),
             timeout,
             2,
-            0,
             &mut quarantined,
         );
         assert!(s.newly_quarantined.is_empty());
+        assert_eq!(s.waiting_permit, 0);
         assert!(!s.should_escape);
 
         // With 1 hung holder + 1 permit waiter (left = 2), escape triggers without quarantining waiter.
+        *in_flight[1].lock().unwrap() = Some(WorkerSlot::WaitingPermit);
         let s = scan_hung_pipelines(
             &in_flight,
             &states,
             t0 + Duration::from_secs(126),
             timeout,
             2,
-            1,
             &mut quarantined,
         );
         assert!(s.newly_quarantined.is_empty());
+        assert_eq!(s.waiting_permit, 1);
         assert!(s.should_escape);
 
         // Every remaining live worker is hung: escape cleanly even if unstarted jobs remain.
+        *in_flight[1].lock().unwrap() = None;
         let s = scan_hung_pipelines(
             &in_flight,
             &states,
             t0 + Duration::from_secs(126),
             timeout,
             1,
-            0,
             &mut quarantined,
         );
         assert!(s.newly_quarantined.is_empty());
+        assert_eq!(s.waiting_permit, 0);
         assert!(s.should_escape);
 
         // Zero remaining workers never triggers escape.
@@ -1302,23 +1395,22 @@ mod tests {
             t0 + Duration::from_secs(126),
             timeout,
             0,
-            0,
             &mut quarantined,
         );
         assert!(!s.should_escape);
 
         // Two workers hung on the same key: quarantined once, both jobs timed out once, escapes cleanly.
         let dup_flight = vec![
-            Mutex::new(Some(InFlightItem {
+            Mutex::new(Some(WorkerSlot::DriverCall(InFlightItem {
                 job_idx: 0,
                 key: "key-dup".to_owned(),
                 started: t0,
-            })),
-            Mutex::new(Some(InFlightItem {
+            }))),
+            Mutex::new(Some(WorkerSlot::DriverCall(InFlightItem {
                 job_idx: 1,
                 key: "key-dup".to_owned(),
                 started: t0,
-            })),
+            }))),
         ];
         let dup_states = vec![AtomicU8::new(JOB_PENDING), AtomicU8::new(JOB_PENDING)];
         let mut dup_q = HashSet::new();
@@ -1328,7 +1420,6 @@ mod tests {
             t0 + Duration::from_secs(130),
             timeout,
             2,
-            0,
             &mut dup_q,
         );
         assert_eq!(s.newly_quarantined, vec![("key-dup".to_owned(), 130)]);
@@ -1582,7 +1673,7 @@ mod tests {
                 quarantined_rec.lock().unwrap().push(key.to_owned());
                 true
             },
-            super::super::blobs::igc_waiters,
+            super::super::blobs::igc_gate_seq,
             super::super::blobs::wake_igc_waiters,
             2,
             Duration::from_millis(60),
@@ -1637,6 +1728,153 @@ mod tests {
             vec!["job-holder".to_owned()],
             "only the hung permit holder may be quarantined, never the blocked permit waiter"
         );
+        assert_eq!(super::super::blobs::igc_waiters(), 0);
+    }
+
+    #[test]
+    fn woken_permit_waiter_transitioning_to_driver_call_does_not_false_escape() {
+        let permits_held = Arc::new((Mutex::new(0usize), Condvar::new()));
+        let permits_held_w = Arc::clone(&permits_held);
+        let release_helper = Arc::new((Mutex::new(false), Condvar::new()));
+        let release_helper_w = Arc::clone(&release_helper);
+        let release_hung = Arc::new((Mutex::new(false), Condvar::new()));
+        let release_hung_w = Arc::clone(&release_hung);
+        let hung_exited = Arc::new((Mutex::new(false), Condvar::new()));
+        let hung_exited_w = Arc::clone(&hung_exited);
+        let woken_completed = Arc::new(AtomicBool::new(false));
+        let woken_completed_w = Arc::clone(&woken_completed);
+        let cancel = AtomicBool::new(false);
+
+        let stats = warm_pipelines_with(
+            &["job-hung", "job-helper", "job-woken"],
+            |k| (*k).to_owned(),
+            move |k| {
+                if *k == "job-hung" {
+                    let Some(_permit) =
+                        super::super::blobs::IgcPermit::acquire_for_test(2, true, || false)
+                    else {
+                        return PipelineOutcome::Cancelled;
+                    };
+                    {
+                        let (l, cv) = &*permits_held_w;
+                        *l.lock().unwrap() += 1;
+                        cv.notify_all();
+                    }
+                    let out = driver_call(|| {
+                        let (l, cv) = &*release_hung_w;
+                        let mut go = l.lock().unwrap();
+                        while !*go {
+                            let (g, _) = cv.wait_timeout(go, Duration::from_millis(5)).unwrap();
+                            go = g;
+                        }
+                        PipelineOutcome::Compiled
+                    });
+                    drop(_permit);
+                    {
+                        let (l, cv) = &*hung_exited_w;
+                        *l.lock().unwrap() = true;
+                        cv.notify_all();
+                    }
+                    out
+                } else if *k == "job-helper" {
+                    let Some(_permit) =
+                        super::super::blobs::IgcPermit::acquire_for_test(2, true, || false)
+                    else {
+                        return PipelineOutcome::Cancelled;
+                    };
+                    {
+                        let (l, cv) = &*permits_held_w;
+                        *l.lock().unwrap() += 1;
+                        cv.notify_all();
+                    }
+                    driver_call(|| {
+                        let (l, cv) = &*release_helper_w;
+                        let mut go = l.lock().unwrap();
+                        while !*go {
+                            let (g, _) = cv.wait_timeout(go, Duration::from_millis(5)).unwrap();
+                            go = g;
+                        }
+                        PipelineOutcome::Compiled
+                    })
+                } else {
+                    // Wait until both permits are held so this worker genuinely parks in WaitingPermit.
+                    {
+                        let (l, cv) = &*permits_held_w;
+                        let mut held = l.lock().unwrap();
+                        while *held < 2 {
+                            let (g, _) = cv.wait_timeout(held, Duration::from_millis(5)).unwrap();
+                            held = g;
+                        }
+                    }
+                    let Some(_permit) =
+                        super::super::blobs::IgcPermit::acquire_for_test(2, true, || false)
+                    else {
+                        return PipelineOutcome::Cancelled;
+                    };
+                    // Hold in the post-acquire -> pre-driver_call gap across multiple
+                    // watchdog polls: the old igc_waiters() TOCTOU falsely escaped here.
+                    std::thread::sleep(Duration::from_millis(35));
+                    let out = driver_call(|| {
+                        std::thread::sleep(Duration::from_millis(15));
+                        woken_completed_w.store(true, Ordering::Release);
+                        // Release the hung holder now that job-woken proved no false escape occurred.
+                        let (l, cv) = &*release_hung_w;
+                        *l.lock().unwrap() = true;
+                        cv.notify_all();
+                        PipelineOutcome::Compiled
+                    });
+                    out
+                }
+            },
+            move |key| {
+                if key == "job-hung" {
+                    // Wait briefly so job-woken is parked in WaitingPermit, then let job-helper
+                    // finish and hand its permit to job-woken while left drops 3 -> 2.
+                    let deadline = Instant::now() + Duration::from_millis(200);
+                    while super::super::blobs::igc_waiters() == 0 && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    let (l, cv) = &*release_helper;
+                    *l.lock().unwrap() = true;
+                    cv.notify_all();
+                }
+                true
+            },
+            super::super::blobs::igc_gate_seq,
+            super::super::blobs::wake_igc_waiters,
+            3,
+            Duration::from_millis(60),
+            Duration::from_millis(10),
+            &cancel,
+            &|_| {},
+        );
+
+        // Ensure hung worker exited cleanly so IGC_GATE returns to 0.
+        {
+            let (l, cv) = &*release_hung;
+            *l.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        {
+            let (l, cv) = &*hung_exited;
+            let mut exited = l.lock().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !*exited && Instant::now() < deadline {
+                let (g, _) = cv.wait_timeout(exited, Duration::from_millis(10)).unwrap();
+                exited = g;
+            }
+            assert!(*exited, "hung worker must exit cleanly after release");
+        }
+
+        assert!(
+            woken_completed.load(Ordering::Acquire),
+            "permit-woken worker must complete driver_call without being aborted by false escape"
+        );
+        assert!(!stats.escaped, "healthy run with woken permit waiter must not false-escape");
+        assert_eq!(stats.total, 3);
+        assert_eq!(stats.built, 2);
+        assert_eq!(stats.failed, 1);
+        assert_eq!(stats.done, 3);
         assert_eq!(super::super::blobs::igc_waiters(), 0);
     }
 

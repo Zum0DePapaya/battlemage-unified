@@ -935,6 +935,7 @@ fn resolve_launcher_pipelines_dir(
     doctor::resolve_child_pipelines_dir(
         resolved.cache_dir.as_deref().map(Path::new),
         resolved.larp_root.as_deref().map(Path::new),
+        resolved.data_dir.as_deref().map(Path::new),
         resolved.settings_ini.as_deref().map(Path::new),
         custom_env,
     )

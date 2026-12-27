@@ -257,6 +257,7 @@ export default function App() {
   const [warmProgress, setWarmProgress] = useState<WarmProgressPayload | null>(null);
   const warmDismissTimer = useRef<number | null>(null);
   const warmRunIdRef = useRef<number>(0);
+  const dismissedWarmRunIdRef = useRef<number>(0);
   const [warmNowMs, setWarmNowMs] = useState<number>(() => Date.now());
   const warmStartRef = useRef<number | null>(null);
   const warmEtaStateRef = useRef<WarmEtaState>(createWarmEtaState());
@@ -756,9 +757,15 @@ export default function App() {
             }
             const finishedRunId = payload.runId;
             warmDismissTimer.current = window.setTimeout(() => {
-              setWarmProgress((cur) =>
-                cur && !cur.running && cur.runId === finishedRunId ? null : cur,
-              );
+              setWarmProgress((cur) => {
+                if (cur && !cur.running && cur.runId === finishedRunId) {
+                  if (finishedRunId != null && finishedRunId > dismissedWarmRunIdRef.current) {
+                    dismissedWarmRunIdRef.current = finishedRunId;
+                  }
+                  return null;
+                }
+                return cur;
+              });
             }, 12000);
           } else if (payload.stage === "cancelled") {
             notify(uiTRef.current("toast.warmCancelled"));
@@ -1091,7 +1098,9 @@ export default function App() {
         if (initial.runId != null && initial.runId > warmRunIdRef.current) {
           warmRunIdRef.current = initial.runId;
         }
-        setWarmProgress((cur) => mergeInitialWarmReply(cur, initial));
+        setWarmProgress((cur) =>
+          mergeInitialWarmReply(cur, initial, dismissedWarmRunIdRef.current),
+        );
       } catch (e) {
         notify(uiTRef.current("toast.warmStartFailed", { error: errText(e) }));
       } finally {
@@ -1116,7 +1125,13 @@ export default function App() {
       window.clearTimeout(warmDismissTimer.current);
       warmDismissTimer.current = null;
     }
-    setWarmProgress((cur) => (cur?.running ? cur : null));
+    setWarmProgress((cur) => {
+      if (cur?.running) return cur;
+      if (cur?.runId != null && cur.runId > dismissedWarmRunIdRef.current) {
+        dismissedWarmRunIdRef.current = cur.runId;
+      }
+      return null;
+    });
   }, []);
 
   const applySavePaths = useCallback(
