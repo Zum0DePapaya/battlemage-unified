@@ -1,6 +1,6 @@
 //! Compact RGBA `F9` HUD pills, top-edge horizontal `Bar`, and live `Bench` pill:
-//! - [`paint_minimal`]: `220×28` (or `280×28` with FG, `154×28` without SmallDetail), radius `8`.
-//! - [`paint_bar`]: `694×30` top-edge strip (`754×30` with FG), radius `7`, progressive simplification before fit floor.
+//! - [`paint_minimal`]: `220×28` (or `260×28` with FG, `154×28` without SmallDetail), radius `8`.
+//! - [`paint_bar`]: `694×30` top-edge strip (`738×30` with FG), radius `7`, progressive simplification before fit floor.
 //! - [`paint_bench_pill`]: `480×30` (or `256×30` compact) bottom-center benchmark pill using `panels::colour()`.
 
 use super::super::bench::{
@@ -12,9 +12,9 @@ use super::super::perf::{PanelInput, PanelOpts};
 use super::canvas::{Align, Canvas, Face};
 use super::paint::{
     EM_DASH, O_AMBER, O_FG, O_LABEL, O_MS, O_TEXT, O_WHITE, compute_fit, draw_bar_bottom_rule,
-    draw_chip, draw_dot, draw_kv_cell, draw_text_mid, draw_v_rule, draw_value_unit_cell, fit_text,
-    gib, glass_alpha, paint_glass_backdrop, stripe_alpha, vram_bar_color, vram_pressure,
-    vram_pressure_color,
+    draw_chip, draw_dot, draw_fps_hero_cell, draw_kv_cell, draw_text_mid, draw_v_rule,
+    draw_value_unit_cell, fg_shown_fps_int, fit_text, gib, glass_alpha, paint_glass_backdrop,
+    stripe_alpha, vram_bar_color, vram_pressure, vram_pressure_color,
 };
 
 fn fmt_fps_int(v: Option<f64>) -> String {
@@ -125,7 +125,7 @@ fn draw_tight_kv_cell(
     );
 }
 
-/// Minimal pill (`220×28`, `280×28` with FG, `154×28` without `SmallDetail`, radius `8`).
+/// Minimal pill (`220×28`, `260×28` with FG, `154×28` without `SmallDetail`, radius `8`).
 /// Falls back to `94×26` FPS-only, then hides when geometry pushes `k < 0.60`.
 pub(super) fn paint_minimal(opts: PanelOpts, input: &PanelInput, output: (u32, u32)) -> Canvas {
     paint_minimal_with_margin(opts, input, output, panels::painted_margin(output.1))
@@ -139,7 +139,8 @@ pub(super) fn paint_minimal_with_margin(
 ) -> Canvas {
     let base_w: f32 = if opts.small_detail { 220.0 } else { 154.0 };
     let show_fg = opts.fg && input.fg_each > 1;
-    let nom_w = base_w + if show_fg { 84.0 } else { 0.0 };
+    let fps_extra = if show_fg { 40.0 } else { 0.0 };
+    let nom_w = base_w + fps_extra;
     let nom_h = 28.0;
 
     let Some(fit) = compute_fit(nom_w, nom_h, output, margin, false, false) else {
@@ -175,32 +176,31 @@ pub(super) fn paint_minimal_with_margin(
     let div_y = (hf - div_h) * 0.5;
 
     let fps_s = fmt_fps_int(input.title_fps);
+    let fg_fps = fg_shown_fps_int(opts, input);
     let ms_s = fmt_ms_1(input.title_ms);
 
-    // x=15..83: title FPS + FPS unit
-    draw_value_unit_cell(
+    // x=15..(83+fps_extra): title FPS (or `{real} → {fg} FPS` when FG active)
+    draw_fps_hero_cell(
         &mut c,
         15.0 * k,
         0.0,
-        68.0 * k,
+        (68.0 + fps_extra) * k,
         hf,
         k,
         &fps_s,
-        None,
-        "FPS",
-        16.0,
-        700,
-        O_WHITE,
+        fg_fps.as_deref(),
+        &[16.0, 14.0, 12.5, 11.0, 9.5],
+        0.0,
         strong_shadow,
     );
 
-    // pipe x=87
-    draw_v_rule(&mut c, 87.0 * k, div_y, div_h, 0.18);
+    // pipe x=87+fps_extra
+    draw_v_rule(&mut c, (87.0 + fps_extra) * k, div_y, div_h, 0.18);
 
-    // x=92..148: ms + ms unit
+    // x=(92+fps_extra)..(148+fps_extra): ms + ms unit
     draw_value_unit_cell(
         &mut c,
-        92.0 * k,
+        (92.0 + fps_extra) * k,
         0.0,
         56.0 * k,
         hf,
@@ -215,13 +215,13 @@ pub(super) fn paint_minimal_with_margin(
     );
 
     if opts.small_detail {
-        // pipe x=153
-        draw_v_rule(&mut c, 153.0 * k, div_y, div_h, 0.18);
-        // x=158..214: tight 1% label + amber low FPS value
+        // pipe x=153+fps_extra
+        draw_v_rule(&mut c, (153.0 + fps_extra) * k, div_y, div_h, 0.18);
+        // x=(158+fps_extra)..(214+fps_extra): tight 1% label + amber low FPS value
         let low_s = fmt_low_fps(input.stats.low_1_ms());
         draw_tight_kv_cell(
             &mut c,
-            158.0 * k,
+            (158.0 + fps_extra) * k,
             0.0,
             56.0 * k,
             hf,
@@ -231,25 +231,6 @@ pub(super) fn paint_minimal_with_margin(
             O_AMBER,
             strong_shadow,
         );
-    }
-
-    if show_fg {
-        let chip_w = 78.0 * k;
-        let max_tw = (chip_w - 10.0 * k).max(4.0);
-        if let Some(txt) = super::paint::fit_fg_chip_label(opts, input, 10.0 * k, max_tw) {
-            draw_chip(
-                &mut c,
-                (base_w - 1.0) * k,
-                5.0 * k,
-                chip_w,
-                18.0 * k,
-                k,
-                O_FG,
-                O_FG,
-                opacity,
-                &txt,
-            );
-        }
     }
 
     c
@@ -273,8 +254,11 @@ impl BarPlan {
         show_ram: bool,
         show_fg: bool,
     ) -> f32 {
-        // 14 left + 68 FPS + 66 ms + 58 1% + 64 CPU + 10 right = 280
+        // 14 left + (68 or 112) FPS + 66 ms + 58 1% + 64 CPU + 10 right = 280 (+44 with FG)
         let mut w = 14.0 + 68.0 + 66.0 + 58.0 + 64.0 + 10.0;
+        if show_fg {
+            w += 44.0;
+        }
         if show_graph {
             w += 108.0;
         }
@@ -283,9 +267,6 @@ impl BarPlan {
         }
         if show_ram {
             w += 96.0; // dot 10 + RAM 86
-        }
-        if show_fg {
-            w += 84.0;
         }
         w
     }
@@ -330,7 +311,7 @@ impl BarPlan {
     }
 }
 
-/// Top-edge horizontal `Bar` (`694×30` default, `778×30` with FG, radius `7`, bottom accent rule).
+/// Top-edge horizontal `Bar` (`694×30` default, `738×30` with FG, radius `7`, bottom accent rule).
 /// Simplifies RAM -> graph -> VRAM before falling back to Minimal (top-edge) -> FPS-only -> hide.
 pub(super) fn paint_bar(opts: PanelOpts, input: &PanelInput, output: (u32, u32)) -> Canvas {
     let has_fg = input.fg_each > 1;
@@ -372,25 +353,25 @@ pub(super) fn paint_bar(opts: PanelOpts, input: &PanelInput, output: (u32, u32))
         first = false;
     };
 
-    // 1. FPS (w=68)
+    // 1. FPS (w=68 without FG, w=112 with FG for `{real} → {fg} FPS`)
     draw_sep(&mut c, x);
+    let fps_sec_w = if plan.show_fg { 112.0 } else { 68.0 };
     let fps_s = fmt_fps_int(input.title_fps);
-    draw_value_unit_cell(
+    let fg_fps = fg_shown_fps_int(opts, input);
+    draw_fps_hero_cell(
         &mut c,
         x + 4.0 * k,
         0.0,
-        60.0 * k,
+        (fps_sec_w - 8.0) * k,
         hf,
         k,
         &fps_s,
-        None,
-        "FPS",
-        16.0,
-        700,
-        O_WHITE,
+        fg_fps.as_deref(),
+        &[16.0, 14.0, 12.5, 11.0, 9.5],
+        0.0,
         strong_shadow,
     );
-    x += 68.0 * k;
+    x += fps_sec_w * k;
 
     // 2. title ms (w=66)
     draw_sep(&mut c, x);
@@ -578,28 +559,6 @@ pub(super) fn paint_bar(opts: PanelOpts, input: &PanelInput, output: (u32, u32))
             O_TEXT,
             strong_shadow,
         );
-        x += 86.0 * k;
-    }
-
-    // Optional FG chip (w=84, 78×18 chip at y=6) — ONLY when opts.fg && fg_each > 1
-    if plan.show_fg {
-        draw_sep(&mut c, x);
-        let chip_w = 78.0 * k;
-        let max_tw = (chip_w - 10.0 * k).max(4.0);
-        if let Some(txt) = super::paint::fit_fg_chip_label(opts, input, 10.0 * k, max_tw) {
-            draw_chip(
-                &mut c,
-                x + 4.0 * k,
-                6.0 * k,
-                chip_w,
-                18.0 * k,
-                k,
-                O_FG,
-                O_FG,
-                opacity,
-                &txt,
-            );
-        }
     }
 
     c
@@ -794,18 +753,19 @@ pub(super) fn paint_bench_pill(snap: &BenchHudSnapshot, output: (u32, u32)) -> C
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::overlay::painted::paint::has_fg_green_pixels;
     use crate::overlay::perf::{HudExtra, SystemMetrics, compute_ring_stats};
 
-    fn fg_input(shown_fps: Option<f64>, fg_proxy: bool) -> PanelInput {
+    fn fg_input(title_fps: f64, shown_fps: Option<f64>, fg_each: u32, fg_proxy: bool) -> PanelInput {
         PanelInput {
-            title_fps: Some(27.0),
-            title_ms: Some(37.0),
+            title_fps: Some(title_fps),
+            title_ms: Some(1000.0 / title_fps.max(1.0)),
             shown_fps,
-            fg_each: 2,
+            fg_each,
             fg_backend: "XeSS",
             fg_proxy,
-            times: vec![37.0; 32],
-            stats: compute_ring_stats(vec![37.0; 32]),
+            times: vec![35.7; 32],
+            stats: compute_ring_stats(vec![35.7; 32]),
             dropped: 0,
             gpu_busy: Some(95.0),
             copied_mb: None,
@@ -818,27 +778,65 @@ mod tests {
     }
 
     #[test]
-    fn minimal_and_bar_render_generated_fps_and_degrade_when_none() {
+    fn minimal_and_bar_render_generated_fps_in_hero_slot_without_overlap() {
         let all_on = PanelOpts { small_detail: true, graph: true, vram: true, fg: true };
+        let fg_off = PanelOpts { fg: false, ..all_on };
         assert_eq!(BarPlan::nominal_width(true, true, true, false), 694.0);
-        assert_eq!(BarPlan::nominal_width(true, true, true, true), 778.0);
+        assert_eq!(BarPlan::nominal_width(true, true, true, true), 738.0);
 
-        let with_fps = fg_input(Some(54.0), true);
-        let measured = fg_input(Some(54.0), false);
-        let warmup = fg_input(None, true);
+        for (real, shown) in [(2.0, 4.0), (28.0, 56.0), (30.0, 60.0), (120.0, 240.0)] {
+            let with_fps = fg_input(real, Some(shown), 2, true);
+            let measured = fg_input(real, Some(shown), 2, false);
+            let warmup = fg_input(real, None, 2, true);
+            let off_in = fg_input(real, None, 0, false);
 
-        let min_fps = paint_minimal(all_on, &with_fps, (1920, 1080));
-        let min_meas = paint_minimal(all_on, &measured, (1920, 1080));
-        let min_none = paint_minimal(all_on, &warmup, (1920, 1080));
-        assert_eq!((min_fps.w, min_fps.h), (min_none.w, min_none.h));
-        assert_ne!(min_fps.px, min_none.px, "Minimal must render shown_fps differently from warm-up FG ×2");
-        assert_ne!(min_fps.px, min_meas.px, "Minimal must distinguish proxy (~54) from measured (54)");
+            let min_fps = paint_minimal(all_on, &with_fps, (1920, 1080));
+            let min_meas = paint_minimal(all_on, &measured, (1920, 1080));
+            let min_none = paint_minimal(all_on, &warmup, (1920, 1080));
+            let min_off = paint_minimal(fg_off, &with_fps, (1920, 1080));
+            let min_no_fg = paint_minimal(all_on, &off_in, (1920, 1080));
+            assert_eq!((min_fps.w, min_fps.h), (260, 28));
+            assert_eq!((min_fps.w, min_fps.h), (min_none.w, min_none.h));
+            assert_eq!((min_off.w, min_off.h), (220, 28));
+            assert_eq!(min_off.px, min_no_fg.px);
+            assert_eq!(
+                min_fps.px, min_meas.px,
+                "Minimal hero pair must render exact integer without `~` tilde clutter"
+            );
+            assert_ne!(min_fps.px, min_none.px, "Minimal must render shown_fps differently from warm-up");
+            assert!(
+                has_fg_green_pixels(&min_fps, 15, 0, 123, 28),
+                "Minimal must draw O_FG pixels in hero FPS cell for {real} -> {shown}"
+            );
+            assert!(
+                !has_fg_green_pixels(&min_fps, 127, 0, min_fps.w, 28),
+                "Minimal must not leak O_FG pixels into ms/1% cells for {real} -> {shown}"
+            );
+            assert!(!has_fg_green_pixels(&min_none, 0, 0, min_none.w, 28));
+            assert!(!has_fg_green_pixels(&min_off, 0, 0, min_off.w, 28));
 
-        let bar_fps = paint_bar(all_on, &with_fps, (1920, 1080));
-        let bar_meas = paint_bar(all_on, &measured, (1920, 1080));
-        let bar_none = paint_bar(all_on, &warmup, (1920, 1080));
-        assert_eq!((bar_fps.w, bar_fps.h), (bar_none.w, bar_none.h));
-        assert_ne!(bar_fps.px, bar_none.px, "Bar must render shown_fps differently from warm-up FG ×2");
-        assert_ne!(bar_fps.px, bar_meas.px, "Bar must distinguish proxy (~54) from measured (54)");
+            let bar_fps = paint_bar(all_on, &with_fps, (1920, 1080));
+            let bar_meas = paint_bar(all_on, &measured, (1920, 1080));
+            let bar_none = paint_bar(all_on, &warmup, (1920, 1080));
+            let bar_off = paint_bar(fg_off, &with_fps, (1920, 1080));
+            assert_eq!((bar_fps.w, bar_fps.h), (738, 30));
+            assert_eq!((bar_fps.w, bar_fps.h), (bar_none.w, bar_none.h));
+            assert_eq!((bar_off.w, bar_off.h), (694, 30));
+            assert_eq!(
+                bar_fps.px, bar_meas.px,
+                "Bar hero pair must render exact integer without `~` tilde clutter"
+            );
+            assert_ne!(bar_fps.px, bar_none.px, "Bar must render shown_fps differently from warm-up");
+            assert!(
+                has_fg_green_pixels(&bar_fps, 18, 0, 122, 30),
+                "Bar must draw O_FG pixels in section 1 FPS cell for {real} -> {shown}"
+            );
+            assert!(
+                !has_fg_green_pixels(&bar_fps, 126, 0, 192, 30),
+                "Bar must not leak O_FG pixels into section 2 ms cell for {real} -> {shown}"
+            );
+            assert!(!has_fg_green_pixels(&bar_none, 18, 0, 122, 30));
+            assert!(!has_fg_green_pixels(&bar_off, 18, 0, 122, 30));
+        }
     }
 }

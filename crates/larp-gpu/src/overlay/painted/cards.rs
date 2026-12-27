@@ -11,12 +11,12 @@ use super::super::perf::{PanelInput, PanelOpts, VramInfo, format_commit_id, form
 use super::canvas::{Align, Canvas, Face};
 use super::paint::{
     EM_DASH, O_AMBER, O_CYAN, O_FG, O_HITCH, O_LABEL, O_MEMORY, O_MS, O_TEXT, O_WHITE,
-    compute_fit, draw_bound_chip, draw_card_top_rule, draw_chip, draw_h_rule, draw_kv_cell,
-    draw_section_heading, draw_text_mid, draw_v_rule, draw_vram_bar_with_budget_tick,
-    dxgi_ratio_label, fg_dev_output_text, fit_dev_fg_chip_label, fit_fg_chip_label, fit_text,
-    format_resolution_text,
-    format_scaler_chip, gib, glass_alpha, paint_glass_backdrop, size_label, stripe_alpha,
-    vram_pressure, vram_pressure_color,
+    compute_fit, draw_bound_chip, draw_card_top_rule, draw_chip, draw_fps_hero_cell, draw_h_rule,
+    draw_kv_cell, draw_section_heading, draw_text_mid, draw_v_rule,
+    draw_vram_bar_with_budget_tick, dxgi_ratio_label, fg_chip_text, fg_compact_badge_text,
+    fg_dev_output_text, fg_shown_fps_int, fit_text, format_resolution_text, format_scaler_chip,
+    gib, glass_alpha, paint_glass_backdrop, size_label, stripe_alpha, vram_pressure,
+    vram_pressure_color,
 };
 use super::small::paint_minimal;
 use crate::hostmem::Pool;
@@ -27,12 +27,19 @@ const POOL_UNNAMED: [u8; 3] = [84, 92, 110];
 const POOL_ROW_MIN_BYTES: u64 = 64 << 20;
 const MAX_DEV_STRIP_POOLS: usize = 6;
 
-const DEV_MS_X: f32 = 144.0;
-const DEV_MS_MAX_W: f32 = 76.0;
-const DEV_BOUND_X: f32 = 224.0;
-const DEV_BOUND_W: f32 = 78.0;
-const DEV_FG_X: f32 = 306.0;
-const DEV_FG_W: f32 = 112.0;
+const COMPACT_HERO_X: f32 = 21.0;
+const COMPACT_HERO_W: f32 = 111.0;
+const COMPACT_BOUND_W: f32 = 74.0;
+const COMPACT_FG_W: f32 = 44.0;
+
+const DEV_HERO_X: f32 = 14.0;
+const DEV_HERO_W: f32 = 134.0;
+const DEV_MS_X: f32 = 154.0;
+const DEV_MS_MAX_W: f32 = 80.0;
+const DEV_BOUND_X: f32 = 238.0;
+const DEV_BOUND_W: f32 = 84.0;
+const DEV_FG_X: f32 = 326.0;
+const DEV_FG_W: f32 = 92.0;
 
 pub(super) fn pool_hud_name(pool: Pool) -> &'static str {
     let (key, fallback) = match pool {
@@ -144,50 +151,28 @@ pub(super) fn paint_compact(opts: PanelOpts, input: &PanelInput, output: (u32, u
             .title_fps
             .filter(|v| v.is_finite() && *v > 0.0)
             .map_or_else(|| EM_DASH.to_owned(), |v| format!("{v:.0}"));
+        let fg_fps = fg_shown_fps_int(opts, input);
         let ms_s = input
             .title_ms
             .filter(|v| v.is_finite() && *v > 0.0)
             .map_or_else(|| format!("{EM_DASH} ms"), |v| format!("{v:.1} ms"));
 
-        // Hero FPS (24..28dp bold) + FPS unit on left (x=21..114)
-        let unit_w = Canvas::measure(Face::Ui, 11.0 * k, 600, "FPS").0;
-        let mut h_sz = 28.0 * k;
-        if Canvas::measure(Face::Mono, h_sz, 700, &fps_s).0 + 4.0 * k + unit_w > 93.0 * k {
-            h_sz = 24.0 * k;
-        }
-        if Canvas::measure(Face::Mono, h_sz, 700, &fps_s).0 + 4.0 * k + unit_w > 93.0 * k {
-            h_sz = 20.0 * k;
-        }
-        let adv = draw_text_mid(
+        // Hero FPS (28 -> 24 -> 20 -> 17dp) + optional `→ {fg}` + `FPS` on left (x=21..132)
+        draw_fps_hero_cell(
             &mut c,
-            Face::Mono,
-            21.0 * k,
+            COMPACT_HERO_X * k,
             y,
+            COMPACT_HERO_W * k,
             h,
-            h_sz,
-            700,
-            O_WHITE,
-            1.0,
-            Align::Left,
-            strong_shadow,
+            k,
             &fps_s,
-        );
-        draw_text_mid(
-            &mut c,
-            Face::Ui,
-            21.0 * k + adv + 4.0 * k,
-            y + 4.0 * k,
-            h - 4.0 * k,
-            11.0 * k,
-            600,
-            O_LABEL,
-            1.0,
-            Align::Left,
+            fg_fps.as_deref(),
+            &[28.0, 24.0, 20.0, 17.0, 14.5, 12.0],
+            4.0,
             strong_shadow,
-            "FPS",
         );
 
-        // Right side: XX.X ms + compact bound chip + optional FG ×N chip without overlap
+        // Right side: XX.X ms + compact bound chip + clean multiplier-only `FG ×N` chip without overlap
         let has_any_chip = show_bound || show_fg;
         let mut m_sz = 13.0 * k;
         if Canvas::measure(Face::Mono, m_sz, 600, &ms_s).0 > 96.0 * k {
@@ -214,7 +199,7 @@ pub(super) fn paint_compact(opts: PanelOpts, input: &PanelInput, output: (u32, u
             if let Some(bound) = input.extra.bound
                 && opts.vram
             {
-                let bw = 74.0;
+                let bw = COMPACT_BOUND_W;
                 right_edge -= bw;
                 draw_bound_chip(
                     &mut c,
@@ -230,10 +215,10 @@ pub(super) fn paint_compact(opts: PanelOpts, input: &PanelInput, output: (u32, u
                 right_edge -= 4.0;
             }
             if show_fg {
-                let fw = if show_bound { 68.0 } else { 72.0 };
+                let fw = COMPACT_FG_W;
                 right_edge -= fw;
                 let max_tw = (fw - 10.0) * k;
-                if let Some(fg_lbl) = fit_fg_chip_label(opts, input, 10.0 * k, max_tw) {
+                if let Some(fg_lbl) = fg_compact_badge_text(opts, input.fg_each, 10.0 * k, max_tw) {
                     draw_chip(
                         &mut c,
                         right_edge * k,
@@ -690,7 +675,7 @@ pub(super) fn paint_dev_with_dstorage(
         );
     }
 
-    // y=30, h=40: H FPS + L unit x14..140, V title ms 144..220, bound chip (224,40,78,20), FG chip (306,40,112,20)
+    // y=30, h=40: H FPS (+ optional `→ {fg}`) x14..148, V title ms 154..234, bound chip (238,40,84,20), FG chip (326,40,92,20)
     {
         let y = 30.0 * k;
         let h = 40.0 * k;
@@ -698,43 +683,24 @@ pub(super) fn paint_dev_with_dstorage(
             .title_fps
             .filter(|v| v.is_finite() && *v > 0.0)
             .map_or_else(|| EM_DASH.to_owned(), |v| format!("{v:.0}"));
+        let fg_fps = fg_shown_fps_int(opts, input);
         let ms_s = input
             .title_ms
             .filter(|v| v.is_finite() && *v > 0.0)
             .map_or_else(|| format!("{EM_DASH} ms"), |v| format!("{v:.1} ms"));
 
-        let unit_w = Canvas::measure(Face::Ui, 11.0 * k, 600, "FPS").0;
-        let mut h_sz = 32.0 * k;
-        if Canvas::measure(Face::Mono, h_sz, 700, &fps_s).0 + 4.0 * k + unit_w > 126.0 * k {
-            h_sz = 24.0 * k;
-        }
-        let adv = draw_text_mid(
+        draw_fps_hero_cell(
             &mut c,
-            Face::Mono,
-            14.0 * k,
+            DEV_HERO_X * k,
             y,
+            DEV_HERO_W * k,
             h,
-            h_sz,
-            700,
-            O_WHITE,
-            1.0,
-            Align::Left,
-            strong_shadow,
+            k,
             &fps_s,
-        );
-        draw_text_mid(
-            &mut c,
-            Face::Ui,
-            14.0 * k + adv + 4.0 * k,
-            y,
-            h,
-            11.0 * k,
-            600,
-            O_LABEL,
-            1.0,
-            Align::Left,
+            fg_fps.as_deref(),
+            &[32.0, 24.0, 20.0, 18.0, 15.0, 12.5],
+            0.0,
             strong_shadow,
-            "FPS",
         );
 
         let mut m_sz = 13.0 * k;
@@ -771,8 +737,7 @@ pub(super) fn paint_dev_with_dstorage(
                 opacity,
             );
         }
-        let fg_max_tw = (DEV_FG_W * k - 10.0 * k).max(4.0);
-        if let Some(fg_chip) = fit_dev_fg_chip_label(opts, input, 10.0 * k, fg_max_tw) {
+        if let Some(fg_chip) = fg_chip_text(opts, input.fg_each, input.fg_backend) {
             draw_chip(
                 &mut c,
                 DEV_FG_X * k,
@@ -1463,15 +1428,17 @@ mod tests {
     }
 
     #[test]
-    fn normal_and_dev_cards_render_generated_fps_and_degrade_when_none() {
+    fn normal_and_dev_cards_render_generated_fps_in_hero_slot_and_degrade_when_none() {
+        use crate::overlay::painted::paint::has_fg_green_pixels;
         use crate::overlay::perf::{Bound, HudExtra, SystemMetrics, compute_ring_stats};
 
         let all_on = PanelOpts { small_detail: true, graph: true, vram: true, fg: true };
-        let make_input = |shown_fps: Option<f64>, fg_proxy: bool, bound: Option<Bound>| PanelInput {
-            title_fps: Some(28.0),
-            title_ms: Some(35.7),
+        let fg_off = PanelOpts { fg: false, ..all_on };
+        let make_input = |title_fps: f64, shown_fps: Option<f64>, fg_proxy: bool, bound: Option<Bound>| PanelInput {
+            title_fps: Some(title_fps),
+            title_ms: Some(1000.0 / title_fps.max(1.0)),
             shown_fps,
-            fg_each: 3,
+            fg_each: 2,
             fg_backend: "XeSS",
             fg_proxy,
             times: vec![35.7; 32],
@@ -1489,86 +1456,100 @@ mod tests {
             },
         };
 
-        for bound in [Some(Bound::Gpu), None] {
-            let norm_proxy = paint_compact(all_on, &make_input(Some(84.0), true, bound), (1920, 1080));
-            let norm_meas = paint_compact(all_on, &make_input(Some(84.0), false, bound), (1920, 1080));
-            let norm_none = paint_compact(all_on, &make_input(None, true, bound), (1920, 1080));
-            assert_eq!((norm_proxy.w, norm_proxy.h), (norm_none.w, norm_none.h));
-            assert_ne!(norm_proxy.px, norm_none.px, "Normal must render shown_fps differently from warm-up");
-            assert_ne!(norm_proxy.px, norm_meas.px, "Normal must distinguish proxy (~84) from measured (84)");
+        for (real, shown) in [(2.0, 4.0), (28.0, 56.0), (30.0, 60.0), (120.0, 240.0)] {
+            for bound in [Some(Bound::Gpu), None] {
+                let norm_proxy = paint_compact(all_on, &make_input(real, Some(shown), true, bound), (1920, 1080));
+                let norm_meas = paint_compact(all_on, &make_input(real, Some(shown), false, bound), (1920, 1080));
+                let norm_none = paint_compact(all_on, &make_input(real, None, true, bound), (1920, 1080));
+                let norm_off = paint_compact(fg_off, &make_input(real, Some(shown), true, bound), (1920, 1080));
+                assert_eq!((norm_proxy.w, norm_proxy.h), (norm_none.w, norm_none.h));
+                assert_eq!(
+                    norm_proxy.px, norm_meas.px,
+                    "Normal hero pair must render exact integer without `~` tilde clutter"
+                );
+                assert_ne!(norm_proxy.px, norm_none.px, "Normal must render shown_fps differently from warm-up");
+                assert!(
+                    has_fg_green_pixels(&norm_proxy, 21, 8, 132, 46),
+                    "Normal must draw O_FG pixels in hero FPS cell for {real} -> {shown}"
+                );
+                assert!(
+                    !has_fg_green_pixels(&norm_proxy, 134, 8, 141, 46),
+                    "Normal hero FPS must not overlap right-side chip gap for {real} -> {shown}"
+                );
+                assert!(!has_fg_green_pixels(&norm_none, 21, 8, 132, 46));
+                assert!(!has_fg_green_pixels(&norm_off, 21, 8, 132, 46));
+            }
+
+            let dev_fps = paint_dev_with_dstorage(all_on, &make_input(real, Some(shown), false, Some(Bound::Gpu)), (1920, 1080), false);
+            let dev_proxy = paint_dev_with_dstorage(all_on, &make_input(real, Some(shown), true, Some(Bound::Gpu)), (1920, 1080), false);
+            let dev_none = paint_dev_with_dstorage(all_on, &make_input(real, None, false, Some(Bound::Gpu)), (1920, 1080), false);
+            let dev_off = paint_dev_with_dstorage(fg_off, &make_input(real, Some(shown), false, Some(Bound::Gpu)), (1920, 1080), false);
+            assert_eq!((dev_fps.w, dev_fps.h), (dev_none.w, dev_none.h));
+            assert_ne!(dev_fps.px, dev_none.px, "Dev must render shown_fps differently from warm-up");
+            // Bottom Runtime row retains `FG ~N` vs `FG N` distinction while header uses exact integer.
+            assert_ne!(dev_fps.px, dev_proxy.px, "Dev Runtime row keeps proxy vs measured detail");
+
+            let row_stride = dev_fps.w as usize * 4;
+            let hdr_start = 30usize * row_stride;
+            let hdr_end = 70usize.min(dev_fps.h as usize) * row_stride;
+            assert_eq!(
+                &dev_fps.px[hdr_start..hdr_end],
+                &dev_proxy.px[hdr_start..hdr_end],
+                "Dev header hero pair must render exact integer without `~` tilde clutter"
+            );
+            assert_ne!(
+                &dev_fps.px[hdr_start..hdr_end],
+                &dev_none.px[hdr_start..hdr_end],
+                "Dev header hero FPS must render generated FPS distinctly from warm-up"
+            );
+            assert!(
+                has_fg_green_pixels(&dev_fps, 14, 30, 148, 70),
+                "Dev must draw O_FG pixels in hero FPS cell for {real} -> {shown}"
+            );
+            assert!(
+                !has_fg_green_pixels(&dev_fps, 150, 30, 237, 70),
+                "Dev hero FPS must not leak O_FG pixels into ms slot for {real} -> {shown}"
+            );
+            assert!(!has_fg_green_pixels(&dev_none, 14, 30, 148, 70));
+            assert!(!has_fg_green_pixels(&dev_off, 14, 30, 148, 70));
         }
-
-        let dev_fps = paint_dev_with_dstorage(all_on, &make_input(Some(84.0), false, Some(Bound::Gpu)), (1920, 1080), false);
-        let dev_proxy = paint_dev_with_dstorage(all_on, &make_input(Some(84.0), true, Some(Bound::Gpu)), (1920, 1080), false);
-        let dev_none = paint_dev_with_dstorage(all_on, &make_input(None, false, Some(Bound::Gpu)), (1920, 1080), false);
-        assert_eq!((dev_fps.w, dev_fps.h), (dev_none.w, dev_none.h));
-        assert_ne!(dev_fps.px, dev_none.px, "Dev must render shown_fps differently from warm-up");
-        assert_ne!(dev_fps.px, dev_proxy.px, "Dev must distinguish proxy (~84) from measured (84)");
-
-        // Verify top header band (`y=30..70`) itself changes when shown_fps changes (Dev top FG chip).
-        let row_stride = dev_fps.w as usize * 4;
-        let hdr_start = 30usize * row_stride;
-        let hdr_end = 70usize.min(dev_fps.h as usize) * row_stride;
-        assert_ne!(
-            &dev_fps.px[hdr_start..hdr_end],
-            &dev_none.px[hdr_start..hdr_end],
-            "Dev top header FG pill must render generated FPS distinctly from warm-up"
-        );
-        assert_ne!(
-            &dev_fps.px[hdr_start..hdr_end],
-            &dev_proxy.px[hdr_start..hdr_end],
-            "Dev top header FG pill must distinguish measured vs proxy FPS"
-        );
     }
 
     #[test]
-    fn dev_header_chips_have_zero_overlap_and_fit_fg_fps_labels() {
-        use crate::overlay::perf::{Bound, HudExtra, SystemMetrics, compute_ring_stats};
+    fn normal_and_dev_header_chips_have_zero_overlap_and_fit_multiplier_badges() {
+        // Normal header: hero x=21..132, right chips FG (44dp) + 4dp + bound (74dp) = x=142..264.
+        let compact_fg_x = 264.0 - COMPACT_BOUND_W - 4.0 - COMPACT_FG_W;
+        assert!(COMPACT_HERO_X + COMPACT_HERO_W + 10.0 <= compact_fg_x);
 
-        // Strict horizontal separation across ms readout, bound chip, and FG chip inside 14..418dp.
+        // Dev header: strict horizontal separation across hero, ms, bound chip, and FG chip inside 14..418dp.
+        assert!(DEV_HERO_X + DEV_HERO_W <= DEV_MS_X - 6.0);
         assert!(DEV_MS_X + DEV_MS_MAX_W <= DEV_BOUND_X - 4.0);
         assert!(DEV_BOUND_X + DEV_BOUND_W <= DEV_FG_X - 4.0);
         assert!(DEV_FG_X + DEV_FG_W <= 418.0);
 
         let on = PanelOpts { small_detail: true, graph: true, vram: true, fg: true };
-        let fg_max_tw = DEV_FG_W - 10.0;
-        let make = |backend: &'static str, each: u32, shown: Option<f64>, proxy: bool| PanelInput {
-            title_fps: Some(60.0),
-            title_ms: Some(16.7),
-            shown_fps: shown,
-            fg_each: each,
-            fg_backend: backend,
-            fg_proxy: proxy,
-            times: Vec::new(),
-            stats: compute_ring_stats(std::iter::empty()),
-            dropped: 0,
-            gpu_busy: None,
-            copied_mb: None,
-            commit_bytes: 0,
-            vram: None,
-            pipelines: [0; 4],
-            sys: SystemMetrics::default(),
-            extra: HudExtra {
-                bound: Some(Bound::Gpu),
-                ..HudExtra::default()
-            },
-        };
-
-        assert_eq!(
-            fit_dev_fg_chip_label(on, &make("XeSS", 2, Some(60.0), true), 10.0, fg_max_tw).as_deref(),
-            Some("XeFG \u{00D7}2 ~60")
-        );
-        assert_eq!(
-            fit_dev_fg_chip_label(on, &make("XeSS", 3, Some(90.0), true), 10.0, fg_max_tw).as_deref(),
-            Some("XeFG \u{00D7}3 ~90")
-        );
-        assert_eq!(
-            fit_dev_fg_chip_label(on, &make("DLSS", 2, Some(118.0), false), 10.0, fg_max_tw).as_deref(),
-            Some("DLSS FG \u{00D7}2 118")
-        );
-        assert_eq!(
-            fit_dev_fg_chip_label(on, &make("XeSS", 2, None, true), 10.0, fg_max_tw).as_deref(),
-            Some("XeFG \u{00D7}2")
-        );
+        let compact_fg_max_tw = COMPACT_FG_W - 10.0;
+        let dev_fg_max_tw = DEV_FG_W - 10.0;
+        for each in [2, 3, 4] {
+            let compact_lbl = fg_compact_badge_text(on, each, 10.0, compact_fg_max_tw).unwrap();
+            assert_eq!(compact_lbl, format!("FG \u{00D7}{each}"));
+            assert!(Canvas::measure(Face::Ui, 10.0, 700, &compact_lbl).0 <= compact_fg_max_tw);
+        }
+        for (backend, each, expected) in [
+            ("XeSS", 2, "XeFG \u{00D7}2"),
+            ("XeSS", 3, "XeFG \u{00D7}3"),
+            ("DLSS", 2, "DLSS FG \u{00D7}2"),
+            ("FSR", 2, "FSR FG \u{00D7}2"),
+            ("MVFG", 3, "MVFG \u{00D7}3"),
+            ("DittoSR", 2, "DittoSR FG \u{00D7}2"),
+            ("", 2, "FG \u{00D7}2"),
+        ] {
+            let lbl = fg_chip_text(on, each, backend).unwrap();
+            assert_eq!(lbl, expected);
+            assert!(
+                Canvas::measure(Face::Ui, 10.0, 700, &lbl).0 <= dev_fg_max_tw,
+                "Dev FG badge `{lbl}` must fit cleanly inside {dev_fg_max_tw}dp"
+            );
+        }
     }
 }

@@ -326,6 +326,228 @@ pub(super) fn draw_bound_chip(
     draw_chip(c, x, y, w, h, k, theme.accent, O_MS, opacity, label);
 }
 
+/// Draws `{real_fps} FPS` (or `{real_fps} → {fg_fps} FPS` when `fg_fps` is `Some`) inside
+/// `(x, y, w, h)` with automatic font-size step-down so 2- and 3-digit pairs never clip or
+/// overlap neighboring cells. Returns the measured horizontal advance drawn.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_fps_hero_cell(
+    c: &mut Canvas,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    k: f32,
+    real_fps: &str,
+    fg_fps: Option<&str>,
+    step_sizes_dp: &[f32],
+    unit_y_offset_dp: f32,
+    strong_shadow: bool,
+) -> f32 {
+    let Some(&min_step_dp) = step_sizes_dp.last() else {
+        return 0.0;
+    };
+
+    let Some(fg_s) = fg_fps else {
+        let unit_sz = 11.0 * k;
+        let unit_gap = 4.0 * k;
+        let unit_w = Canvas::measure(Face::Ui, unit_sz, 600, "FPS").0;
+        let chosen_dp = step_sizes_dp
+            .iter()
+            .copied()
+            .find(|&sz_dp| {
+                Canvas::measure(Face::Mono, sz_dp * k, 700, real_fps).0 + unit_gap + unit_w
+                    <= w + 0.5
+            })
+            .unwrap_or(min_step_dp);
+        let adv = draw_text_mid(
+            c,
+            Face::Mono,
+            x,
+            y,
+            h,
+            chosen_dp * k,
+            700,
+            O_WHITE,
+            1.0,
+            Align::Left,
+            strong_shadow,
+            real_fps,
+        );
+        if adv + unit_gap + unit_w <= w + 2.0 {
+            let u_off = if chosen_dp >= 22.0 {
+                unit_y_offset_dp * k
+            } else {
+                0.0
+            };
+            let u_adv = draw_text_mid(
+                c,
+                Face::Ui,
+                x + adv + unit_gap,
+                y + u_off,
+                (h - u_off).max(1.0),
+                unit_sz,
+                600,
+                O_LABEL,
+                1.0,
+                Align::Left,
+                strong_shadow,
+                "FPS",
+            );
+            return adv + unit_gap + u_adv;
+        }
+        return adv;
+    };
+
+    struct PairMetrics {
+        num_sz: f32,
+        sep_sz: f32,
+        unit_sz: f32,
+        sep_gap: f32,
+        unit_gap: f32,
+        pair_w: f32,
+        total_w: f32,
+    }
+
+    let measure_pair = |sz_dp: f32, sep: &str| -> PairMetrics {
+        let num_sz = sz_dp * k;
+        let sep_sz = (sz_dp * 0.72).clamp(8.5, 16.0) * k;
+        let unit_sz = (if sz_dp >= 12.0 {
+            11.0
+        } else if sz_dp >= 10.0 {
+            9.5
+        } else {
+            8.5
+        }) * k;
+        let sep_gap = (if sz_dp >= 18.0 {
+            3.0
+        } else if sz_dp >= 13.0 {
+            2.0
+        } else {
+            1.5
+        }) * k;
+        let unit_gap = (if sz_dp >= 13.0 { 3.5 } else { 2.0 }) * k;
+        let real_w = Canvas::measure(Face::Mono, num_sz, 700, real_fps).0;
+        let sep_w = Canvas::measure(Face::Ui, sep_sz, 600, sep).0;
+        let fg_w = Canvas::measure(Face::Mono, num_sz, 700, fg_s).0;
+        let unit_w = Canvas::measure(Face::Ui, unit_sz, 600, "FPS").0;
+        let pair_w = real_w + sep_gap + sep_w + sep_gap + fg_w;
+        PairMetrics {
+            num_sz,
+            sep_sz,
+            unit_sz,
+            sep_gap,
+            unit_gap,
+            pair_w,
+            total_w: pair_w + unit_gap + unit_w,
+        }
+    };
+
+    let emergency_dp = [10.0f32, 9.0, 8.0];
+    let (chosen_dp, chosen_sep, draw_unit, m) = 'pick: {
+        // 1. Prefer `→` across caller step sizes with `FPS` unit.
+        for &sz_dp in step_sizes_dp {
+            let m = measure_pair(sz_dp, "\u{2192}");
+            if m.total_w <= w + 0.5 {
+                break 'pick (sz_dp, "\u{2192}", true, m);
+            }
+        }
+        // 2. Try extra small sizes with `→` before switching separator.
+        for &sz_dp in &emergency_dp {
+            if sz_dp < min_step_dp {
+                let m = measure_pair(sz_dp, "\u{2192}");
+                if m.total_w <= w + 0.5 {
+                    break 'pick (sz_dp, "\u{2192}", true, m);
+                }
+            }
+        }
+        // 3. Ultra-tight fallback: switch separator from `→` to `/`.
+        for &sz_dp in [min_step_dp, 10.0, 9.0, 8.0].iter() {
+            let m = measure_pair(sz_dp, "/");
+            if m.total_w <= w + 0.5 {
+                break 'pick (sz_dp, "/", true, m);
+            }
+        }
+        // 4. Last resort: drop `FPS` unit before ever overflowing neighboring cells.
+        let floor_dp = min_step_dp.min(8.0);
+        let m = measure_pair(floor_dp, "/");
+        (floor_dp, "/", m.total_w <= w + 0.5, m)
+    };
+
+    let mut cur_x = x;
+    let adv_real = draw_text_mid(
+        c,
+        Face::Mono,
+        cur_x,
+        y,
+        h,
+        m.num_sz,
+        700,
+        O_WHITE,
+        1.0,
+        Align::Left,
+        strong_shadow,
+        real_fps,
+    );
+    cur_x += adv_real + m.sep_gap;
+    let adv_sep = draw_text_mid(
+        c,
+        Face::Ui,
+        cur_x,
+        y,
+        h,
+        m.sep_sz,
+        600,
+        O_LABEL,
+        1.0,
+        Align::Left,
+        strong_shadow,
+        chosen_sep,
+    );
+    cur_x += adv_sep + m.sep_gap;
+    let adv_fg = draw_text_mid(
+        c,
+        Face::Mono,
+        cur_x,
+        y,
+        h,
+        m.num_sz,
+        700,
+        O_FG,
+        1.0,
+        Align::Left,
+        strong_shadow,
+        fg_s,
+    );
+    cur_x += adv_fg;
+
+    if draw_unit {
+        let u_off = if chosen_dp >= 22.0 {
+            unit_y_offset_dp * k
+        } else {
+            0.0
+        };
+        cur_x += m.unit_gap;
+        let adv_unit = draw_text_mid(
+            c,
+            Face::Ui,
+            cur_x,
+            y + u_off,
+            (h - u_off).max(1.0),
+            m.unit_sz,
+            600,
+            O_LABEL,
+            1.0,
+            Align::Left,
+            strong_shadow,
+            "FPS",
+        );
+        cur_x += adv_unit;
+    }
+
+    let _ = m.pair_w;
+    cur_x - x
+}
+
 /// Draws a left-aligned value + unit pair inside `(x, y, w, h)`, reserving the unit width first
 /// with a 4 dp gap and stepping down font size (`F->V` or `V->M`) or precision before ever overflowing.
 /// Never truncates digits.
@@ -659,6 +881,18 @@ pub(super) fn vram_bar_color(pressure: VramPressure) -> [u8; 3] {
     }
 }
 
+/// Returns the rounded integer generated FPS string when `panel_fg` is enabled, FG is active
+/// (`fg_each > 1`), and `shown_fps` is finite and positive.
+pub(super) fn fg_shown_fps_int(opts: PanelOpts, input: &PanelInput) -> Option<String> {
+    if !opts.fg || input.fg_each <= 1 {
+        return None;
+    }
+    input
+        .shown_fps
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map(|fps| format!("{fps:.0}"))
+}
+
 /// Formats an honest FG generator identity badge (`XeFG ×2`, `DLSS FG ×2`, `FSR FG ×2`,
 /// `MVFG ×2`, `DittoSR FG ×2`, or fallback `FG ×2`). Returns `None` when `panel_fg` is off or FG inactive.
 pub(super) fn fg_chip_text(opts: PanelOpts, fg_each: u32, fg_backend: &str) -> Option<String> {
@@ -676,75 +910,22 @@ pub(super) fn fg_chip_text(opts: PanelOpts, fg_each: u32, fg_backend: &str) -> O
     Some(format!("{prefix} \u{00D7}{fg_each}"))
 }
 
-/// Formats the compact FG chip text (`×2 ~54` proxy, `×2 54` measured, `FG ×2` warm-up
-/// when `shown_fps` is unavailable). Returns `None` when `panel_fg` is off or FG inactive.
-pub(super) fn fg_compact_chip_text(opts: PanelOpts, input: &PanelInput) -> Option<String> {
-    if !opts.fg || input.fg_each <= 1 {
+/// Formats a compact multiplier-only FG pill (`FG ×2`, or `×2` if narrower).
+/// Returns `None` when `panel_fg` is off or FG inactive.
+pub(super) fn fg_compact_badge_text(
+    opts: PanelOpts,
+    fg_each: u32,
+    font_sz: f32,
+    max_tw: f32,
+) -> Option<String> {
+    if !opts.fg || fg_each <= 1 {
         return None;
     }
-    let Some(fps) = input.shown_fps.filter(|v| v.is_finite() && *v > 0.0) else {
-        return Some(format!("FG \u{00D7}{}", input.fg_each));
-    };
-    if input.fg_proxy {
-        Some(format!("\u{00D7}{} ~{fps:.0}", input.fg_each))
-    } else {
-        Some(format!("\u{00D7}{} {fps:.0}", input.fg_each))
+    let full = format!("FG \u{00D7}{fg_each}");
+    if Canvas::measure(Face::Ui, font_sz, 700, &full).0 <= max_tw {
+        return Some(full);
     }
-}
-
-/// Picks the richest compact FG chip label that fits within `max_tw` pixels:
-/// `×N ~FPS` / `×N FPS` -> `FG ×N` -> `×N` -> `FG`.
-pub(super) fn fit_fg_chip_label(
-    opts: PanelOpts,
-    input: &PanelInput,
-    font_sz: f32,
-    max_tw: f32,
-) -> Option<String> {
-    let primary = fg_compact_chip_text(opts, input)?;
-    if Canvas::measure(Face::Ui, font_sz, 700, &primary).0 <= max_tw {
-        return Some(primary);
-    }
-    let fallback_fg_mul = format!("FG \u{00D7}{}", input.fg_each);
-    if Canvas::measure(Face::Ui, font_sz, 700, &fallback_fg_mul).0 <= max_tw {
-        return Some(fallback_fg_mul);
-    }
-    let fallback_mul = format!("\u{00D7}{}", input.fg_each);
-    if Canvas::measure(Face::Ui, font_sz, 700, &fallback_mul).0 <= max_tw {
-        return Some(fallback_mul);
-    }
-    Some("FG".to_owned())
-}
-
-/// Picks the richest Dev header FG pill label that fits within `max_tw` pixels:
-/// `{prefix} ×N ~FPS` / `{prefix} ×N FPS` -> `×N ~FPS` / `×N FPS` -> `{prefix} ×N` -> `FG ×N`.
-/// During warm-up (`shown_fps` unavailable), degrades directly to `{prefix} ×N` -> `FG ×N`.
-pub(super) fn fit_dev_fg_chip_label(
-    opts: PanelOpts,
-    input: &PanelInput,
-    font_sz: f32,
-    max_tw: f32,
-) -> Option<String> {
-    let badge = fg_chip_text(opts, input.fg_each, input.fg_backend)?;
-    let fallback_fg_mul = format!("FG \u{00D7}{}", input.fg_each);
-    if let Some(fps) = input.shown_fps.filter(|v| v.is_finite() && *v > 0.0) {
-        let fps_s = if input.fg_proxy {
-            format!("~{fps:.0}")
-        } else {
-            format!("{fps:.0}")
-        };
-        let full = format!("{badge} {fps_s}");
-        if Canvas::measure(Face::Ui, font_sz, 700, &full).0 <= max_tw {
-            return Some(full);
-        }
-        let compact = format!("\u{00D7}{} {fps_s}", input.fg_each);
-        if Canvas::measure(Face::Ui, font_sz, 700, &compact).0 <= max_tw {
-            return Some(compact);
-        }
-    }
-    if Canvas::measure(Face::Ui, font_sz, 700, &badge).0 <= max_tw {
-        return Some(badge);
-    }
-    Some(fallback_fg_mul)
+    Some(format!("\u{00D7}{fg_each}"))
 }
 
 /// Formats the Dev mode FG output readout (`FG 118`, or `FG 118 (~120)` when both measured
@@ -801,6 +982,29 @@ pub(super) fn fit_text(
 }
 
 #[cfg(test)]
+pub(super) fn has_fg_green_pixels(c: &Canvas, x0: u32, y0: u32, x1: u32, y1: u32) -> bool {
+    let x1 = x1.min(c.w);
+    let y1 = y1.min(c.h);
+    for y in y0.min(y1)..y1 {
+        for x in x0.min(x1)..x1 {
+            let idx = ((y * c.w + x) * 4) as usize;
+            let r = c.px[idx];
+            let g = c.px[idx + 1];
+            let b = c.px[idx + 2];
+            let a = c.px[idx + 3];
+            if a >= 120
+                && g >= 100
+                && i16::from(g) >= i16::from(r) + 55
+                && i16::from(g) >= i16::from(b) + 15
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::overlay::perf::HudExtra;
@@ -827,10 +1031,26 @@ mod tests {
         assert_eq!(fg_chip_text(on, 1, "XeSS"), None);
         assert_eq!(fg_chip_text(off, 2, "XeSS"), None);
 
+        // Multiplier-only compact pill (no FPS numbers inside pill).
+        assert_eq!(
+            fg_compact_badge_text(on, 2, 10.0, 34.0).as_deref(),
+            Some("FG \u{00D7}2")
+        );
+        assert_eq!(
+            fg_compact_badge_text(on, 3, 10.0, 34.0).as_deref(),
+            Some("FG \u{00D7}3")
+        );
+        assert_eq!(
+            fg_compact_badge_text(on, 2, 10.0, 12.0).as_deref(),
+            Some("\u{00D7}2")
+        );
+        assert_eq!(fg_compact_badge_text(on, 1, 10.0, 34.0), None);
+        assert_eq!(fg_compact_badge_text(off, 2, 10.0, 34.0), None);
+
         let mut input = PanelInput {
             title_fps: Some(60.0),
             title_ms: Some(16.7),
-            shown_fps: Some(120.0),
+            shown_fps: Some(120.4),
             fg_each: 2,
             fg_backend: "XeSS",
             fg_proxy: true,
@@ -845,88 +1065,91 @@ mod tests {
             sys: crate::overlay::perf::SystemMetrics::default(),
             extra: HudExtra::default(),
         };
-        assert_eq!(fg_compact_chip_text(on, &input).as_deref(), Some("\u{00D7}2 ~120"));
+        assert_eq!(fg_shown_fps_int(on, &input).as_deref(), Some("120"));
+        assert_eq!(fg_shown_fps_int(off, &input), None);
         assert_eq!(fg_dev_output_text(on, &input).as_deref(), Some("FG ~120"));
-        assert_eq!(fg_compact_chip_text(off, &input), None);
         assert_eq!(fg_dev_output_text(off, &input), None);
-        assert_eq!(
-            fit_fg_chip_label(on, &input, 10.0, 68.0).as_deref(),
-            Some("\u{00D7}2 ~120")
-        );
-        // Constrained width degrades cleanly: ×2 ~120 -> FG ×2 -> ×2 -> FG.
-        let fg_mul_w = Canvas::measure(Face::Ui, 10.0, 700, "FG \u{00D7}2").0;
-        let full_w = Canvas::measure(Face::Ui, 10.0, 700, "\u{00D7}2 ~120").0;
-        if fg_mul_w < full_w {
-            assert_eq!(
-                fit_fg_chip_label(on, &input, 10.0, fg_mul_w + 0.5).as_deref(),
-                Some("FG \u{00D7}2")
-            );
-        }
-        assert_eq!(fit_fg_chip_label(on, &input, 10.0, 4.0).as_deref(), Some("FG"));
 
         input.shown_fps = None;
-        assert_eq!(fg_compact_chip_text(on, &input).as_deref(), Some("FG \u{00D7}2"));
+        assert_eq!(fg_shown_fps_int(on, &input), None);
         input.fg_proxy = false;
-        assert_eq!(fg_compact_chip_text(on, &input).as_deref(), Some("FG \u{00D7}2"));
         assert_eq!(fg_dev_output_text(on, &input).as_deref(), Some("FG --"));
+
+        input.shown_fps = Some(0.0);
+        assert_eq!(fg_shown_fps_int(on, &input), None);
+        input.shown_fps = Some(f64::NAN);
+        assert_eq!(fg_shown_fps_int(on, &input), None);
+        input.shown_fps = Some(f64::INFINITY);
+        assert_eq!(fg_shown_fps_int(on, &input), None);
+
         input.shown_fps = Some(118.0);
-        assert_eq!(fg_compact_chip_text(on, &input).as_deref(), Some("\u{00D7}2 118"));
+        assert_eq!(fg_shown_fps_int(on, &input).as_deref(), Some("118"));
         assert_eq!(fg_dev_output_text(on, &input).as_deref(), Some("FG 118 (~120)"));
         input.shown_fps = Some(120.0);
         assert_eq!(fg_dev_output_text(on, &input).as_deref(), Some("FG 120"));
 
-        // Dev top header FG pill (`fit_dev_fg_chip_label`) at Dev header max_tw=102dp:
-        input.fg_backend = "XeSS";
-        input.fg_each = 2;
-        input.fg_proxy = true;
-        input.shown_fps = Some(60.0);
-        assert_eq!(
-            fit_dev_fg_chip_label(on, &input, 10.0, 102.0).as_deref(),
-            Some("XeFG \u{00D7}2 ~60")
-        );
-        assert_eq!(fit_dev_fg_chip_label(off, &input, 10.0, 102.0), None);
+        input.fg_each = 1;
+        assert_eq!(fg_shown_fps_int(on, &input), None);
+    }
 
-        input.fg_each = 3;
-        input.shown_fps = Some(90.0);
-        assert_eq!(
-            fit_dev_fg_chip_label(on, &input, 10.0, 102.0).as_deref(),
-            Some("XeFG \u{00D7}3 ~90")
-        );
+    #[test]
+    fn draw_fps_hero_cell_fits_pairs_without_overflow_and_renders_fg_emerald() {
+        let cases: &[(&str, f32, &[f32])] = &[
+            ("Minimal", 108.0, &[16.0, 14.0, 12.5, 11.0, 9.5]),
+            ("Bar", 104.0, &[16.0, 14.0, 12.5, 11.0, 9.5]),
+            ("Normal", 111.0, &[28.0, 24.0, 20.0, 17.0, 14.5, 12.0]),
+            ("Dev", 134.0, &[32.0, 24.0, 20.0, 18.0, 15.0, 12.5]),
+        ];
+        for &(label, w, steps) in cases {
+            for &(real_s, fg_s) in &[("2", "4"), ("28", "56"), ("120", "240"), ("1234", "2468")] {
+                let mut c = Canvas::new(220, 44);
+                let adv = draw_fps_hero_cell(
+                    &mut c,
+                    10.0,
+                    2.0,
+                    w,
+                    40.0,
+                    1.0,
+                    real_s,
+                    Some(fg_s),
+                    steps,
+                    0.0,
+                    false,
+                );
+                assert!(
+                    adv <= w + 2.0,
+                    "{label} pair `{real_s} -> {fg_s}` overflowed cell width {w}: adv={adv}"
+                );
+                assert!(
+                    has_fg_green_pixels(&c, 10, 2, 10 + w as u32, 42),
+                    "{label} pair `{real_s} -> {fg_s}` must render O_FG pixels inside hero cell"
+                );
+                assert!(
+                    !has_fg_green_pixels(&c, 10 + w as u32 + 2, 2, 220, 42),
+                    "{label} pair `{real_s} -> {fg_s}` leaked O_FG pixels past cell right edge"
+                );
+            }
 
-        input.fg_backend = "DLSS";
-        input.fg_each = 2;
-        input.fg_proxy = false;
-        input.shown_fps = Some(118.0);
-        assert_eq!(
-            fit_dev_fg_chip_label(on, &input, 10.0, 102.0).as_deref(),
-            Some("DLSS FG \u{00D7}2 118")
-        );
-
-        // Constrained widths degrade cleanly: `{prefix} ×N FPS` -> `×N FPS` -> `{prefix} ×N` -> `FG ×N`.
-        let compact_w = Canvas::measure(Face::Ui, 10.0, 700, "\u{00D7}2 118").0;
-        let full_w = Canvas::measure(Face::Ui, 10.0, 700, "DLSS FG \u{00D7}2 118").0;
-        if compact_w < full_w {
-            assert_eq!(
-                fit_dev_fg_chip_label(on, &input, 10.0, compact_w + 0.5).as_deref(),
-                Some("\u{00D7}2 118")
+            let mut c_none = Canvas::new(220, 44);
+            let adv_none = draw_fps_hero_cell(
+                &mut c_none,
+                10.0,
+                2.0,
+                w,
+                40.0,
+                1.0,
+                "60",
+                None,
+                steps,
+                0.0,
+                false,
+            );
+            assert!(adv_none <= w + 2.0);
+            assert!(
+                !has_fg_green_pixels(&c_none, 0, 0, 220, 44),
+                "{label} without fg_fps must not draw O_FG pixels"
             );
         }
-        assert_eq!(
-            fit_dev_fg_chip_label(on, &input, 10.0, 4.0).as_deref(),
-            Some("FG \u{00D7}2")
-        );
-
-        // Warm-up (`shown_fps == None`): renders honest generator badge (`XeFG ×2`).
-        input.fg_backend = "XeSS";
-        input.shown_fps = None;
-        assert_eq!(
-            fit_dev_fg_chip_label(on, &input, 10.0, 102.0).as_deref(),
-            Some("XeFG \u{00D7}2")
-        );
-        assert_eq!(
-            fit_dev_fg_chip_label(on, &input, 10.0, 4.0).as_deref(),
-            Some("FG \u{00D7}2")
-        );
     }
 
     #[test]

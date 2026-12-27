@@ -736,7 +736,7 @@ mod tests {
         let all_on = PanelOpts { small_detail: true, graph: true, vram: true, fg: true };
         let out = (1920, 1080);
 
-        // Minimal without FG: 220x28; with FG: 304x28; without SmallDetail: 154x28.
+        // Minimal without FG: 220x28; with FG: 260x28; without SmallDetail: 154x28.
         let min_no_fg = render_strip(&HudFrame {
             mode: Size::Minimal,
             opts: all_on,
@@ -753,7 +753,7 @@ mod tests {
             output: out,
         })
         .unwrap();
-        assert_eq!((min_fg.width, min_fg.height), (304, 28));
+        assert_eq!((min_fg.width, min_fg.height), (260, 28));
 
         let min_short = render_strip(&HudFrame {
             mode: Size::Minimal,
@@ -764,7 +764,7 @@ mod tests {
         .unwrap();
         assert_eq!((min_short.width, min_short.height), (154, 28));
 
-        // Bar without FG: 694x30; with FG: 778x30 (no static scaler chip in Bar).
+        // Bar without FG: 694x30; with FG: 738x30 (no static scaler chip in Bar).
         let bar = render_strip(&HudFrame {
             mode: Size::Bar,
             opts: all_on,
@@ -782,7 +782,7 @@ mod tests {
             output: out,
         })
         .unwrap();
-        assert_eq!((bar_fg.width, bar_fg.height), (778, 30));
+        assert_eq!((bar_fg.width, bar_fg.height), (738, 30));
 
         // Compact: 276x196; Graph off -> 276x138; Vram off -> 276x162.
         let compact = render_strip(&HudFrame {
@@ -1035,15 +1035,41 @@ mod tests {
         assert!(panels::set("panel_scale", "100"));
         assert!(panels::set("panel_opacity", "50"));
         let all_on = PanelOpts { small_detail: true, graph: true, vram: true, fg: true };
+        let fg_off = PanelOpts { fg: false, ..all_on };
 
-        let mut with_fps = sample_input(3, false);
-        with_fps.shown_fps = Some(84.0);
+        let strip_has_fg_green = |s: &PaintedStrip, x0: u32, y0: u32, x1: u32, y1: u32| -> bool {
+            let x1 = x1.min(s.width);
+            let y1 = y1.min(s.height);
+            for y in y0.min(y1)..y1 {
+                for x in x0.min(x1)..x1 {
+                    let [r, g, b, a] = s.pixels[(y * s.width + x) as usize];
+                    if a >= 120
+                        && g >= 100
+                        && i16::from(g) >= i16::from(r) + 55
+                        && i16::from(g) >= i16::from(b) + 15
+                    {
+                        return true;
+                    }
+                }
+            }
+            false
+        };
+
+        let mut with_fps = sample_input(2, false);
+        with_fps.title_fps = Some(30.0);
+        with_fps.title_ms = Some(33.3);
+        with_fps.shown_fps = Some(60.0);
         with_fps.fg_proxy = false;
 
         let mut without_fps = with_fps.clone();
         without_fps.shown_fps = None;
 
-        for mode in [Size::Minimal, Size::Bar, Size::Normal, Size::Dev] {
+        for (mode, hero_box) in [
+            (Size::Minimal, (15, 0, 123, 28)),
+            (Size::Bar, (18, 0, 122, 30)),
+            (Size::Normal, (21, 8, 132, 46)),
+            (Size::Dev, (14, 30, 148, 70)),
+        ] {
             let s_fps = render_strip(&HudFrame {
                 mode,
                 opts: all_on,
@@ -1058,10 +1084,29 @@ mod tests {
                 output: (1920, 1080),
             })
             .unwrap();
+            let s_off = render_strip(&HudFrame {
+                mode,
+                opts: fg_off,
+                input: with_fps.clone(),
+                output: (1920, 1080),
+            })
+            .unwrap();
             assert_eq!((s_fps.width, s_fps.height), (s_none.width, s_none.height));
             assert_ne!(
                 s_fps.pixels, s_none.pixels,
                 "{mode:?} must render shown_fps differently from warm-up fallback"
+            );
+            assert!(
+                strip_has_fg_green(&s_fps, hero_box.0, hero_box.1, hero_box.2, hero_box.3),
+                "{mode:?} must render O_FG pixels inside hero FPS box {hero_box:?}"
+            );
+            assert!(
+                !strip_has_fg_green(&s_none, hero_box.0, hero_box.1, hero_box.2, hero_box.3),
+                "{mode:?} must not render O_FG pixels inside hero FPS box during warm-up"
+            );
+            assert!(
+                !strip_has_fg_green(&s_off, hero_box.0, hero_box.1, hero_box.2, hero_box.3),
+                "{mode:?} must not render O_FG pixels inside hero FPS box when FG is off"
             );
         }
 
