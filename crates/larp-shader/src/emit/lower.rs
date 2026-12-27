@@ -783,6 +783,9 @@ struct Lower<'a> {
     /// Opt-in blind fallback (`LARP_LDS_WAVE_FENCE=blind|all`, [`INTEL_LDS_WAVE_FENCE`] without
     /// [`INTEL_LDS_WAVE_FENCE_COALESCED`]): fence before every non-swizzle/permute LDS access.
     blind_lds_fence: bool,
+    /// Native Windows Xe-HPG (`0x56xx`, `min_wave == 8`) proven 3-point `GroupSync` schedule
+    /// for `f41afb810c1e29c6` (`W8E-1`), replacing the 6 coalesced mode-8 fences when proven.
+    xe_hpg_f41a_sync: Option<XeHpgF41aSync>,
     /// Per-block LDS fence state for [`Self::intra_wave_lds`].
     lds_fence: LdsFenceState,
     /// Shared-memory fences emitted via [`Self::tgsm_fence`] ([`lds_wave_fence_on`]).
@@ -2404,6 +2407,166 @@ enum LdsFenceState {
     AfterWrite,
 }
 
+/// Exact program identity for `f41afb810c1e29c6` (`W8E-1` Xe-HPG 3-point `GroupSync` schedule).
+pub(super) const XE_HPG_F41A_HASH: u64 = 0xf41a_fb81_0c1e_29c6;
+const XE_HPG_F41A_CODE_FNV: u64 = 0x6aa7_6644_ef35_677e;
+
+#[cfg(test)]
+thread_local! {
+    /// For synthetic lowering tests on this thread: treat `code_fnv` equal to this value
+    /// as matching [`XE_HPG_F41A_CODE_FNV`] in [`Lower::new`].
+    pub(super) static TEST_XE_HPG_F41A_CODE_FNV: std::cell::Cell<Option<u64>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Proven 3-point `GroupSync` (`dx.op.barrier(9)`) schedule for `f41afb810c1e29c6` on native
+/// Windows Xe-HPG (`0x56xx`, `min_wave == 8`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct XeHpgF41aSync {
+    /// `(block, inst)` of the exact `ds_write_b32` at offset `0x0198` (sync emitted immediately after).
+    post_store: (usize, usize),
+    /// All-lane join block whose first instruction offset is `0x0828` (sync emitted at block entry).
+    pre_leader_block: usize,
+    /// All-lane join block whose first instruction offset is `0x08b4` (sync emitted at block entry).
+    post_overwrite_block: usize,
+}
+
+/// Fail-closed structural proof of the 4-phase LDS schedule in `f41afb810c1e29c6`:
+/// - Acyclic forward-only CFG (`cyclic_blocks` all false, no indirect exits, strictly increasing
+///   instruction offsets across blocks and edges) and zero `s_barrier` instructions.
+/// - Point 1: unique `ds_write_b32` at `0x0198` in an all-lane reachable block.
+/// - Point 2: unique all-lane reachable join block starting at `0x0828`.
+/// - Point 3: unique all-lane reachable join block starting at `0x08b4`.
+/// - Every `lds_mem_access` falls strictly into one of the 4 phases:
+///   1. write-only at `0x0198` (`ds_write_b32`);
+///   2. read-only strictly in `(0x0198, 0x0828)`;
+///   3. write-only at `0x08ac`;
+///   4. read-only at `>= 0x08b4`.
+fn prove_xe_hpg_f41a_sync(
+    p: &Program,
+    st: &Structured,
+    fixed: &Fixed,
+) -> Option<XeHpgF41aSync> {
+    let all = fixed.whole_blocks(st)?;
+    let n = p.blocks.len();
+    if n == 0 || st.exits.len() != n || all.len() != n {
+        return None;
+    }
+    if cyclic_blocks(st).into_iter().any(|c| c) {
+        return None;
+    }
+    let rpo = crate::ir::reverse_postorder(&p.blocks);
+    let mut reachable = vec![false; n];
+    for &b in &rpo {
+        reachable[b] = true;
+    }
+    // Verify strictly increasing instruction offsets along every reachable path in the DAG.
+    let mut max_end: Vec<Option<usize>> = vec![None; n];
+    for &b in &rpo {
+        let mut cur = max_end[b];
+        for inst in &p.blocks[b].insts {
+            let off = inst.machine.offset;
+            if cur.is_some_and(|prev| off <= prev) {
+                return None;
+            }
+            cur = Some(off);
+        }
+        if let Some(end_off) = cur {
+            match st.exits[b] {
+                LaneExit::Jump(t) => {
+                    max_end[t] = Some(max_end[t].map_or(end_off, |m| m.max(end_off)));
+                }
+                LaneExit::Branch { taken, not_taken, .. } => {
+                    max_end[taken] = Some(max_end[taken].map_or(end_off, |m| m.max(end_off)));
+                    max_end[not_taken] = Some(max_end[not_taken].map_or(end_off, |m| m.max(end_off)));
+                }
+                LaneExit::End => {}
+                LaneExit::Indirect => return None,
+            }
+        }
+    }
+
+    let mut post_store: Option<(usize, usize)> = None;
+    let mut pre_leader_block: Option<usize> = None;
+    let mut post_overwrite_block: Option<usize> = None;
+    let mut seen_phase2 = false;
+    let mut seen_phase3 = false;
+    let mut seen_phase4 = false;
+
+    for (b, block) in p.blocks.iter().enumerate() {
+        if let Some(first) = block.insts.first() {
+            let first_off = first.machine.offset;
+            if first_off == 0x0828 {
+                if !reachable[b] || !all[b] || pre_leader_block.is_some() {
+                    return None;
+                }
+                pre_leader_block = Some(b);
+            } else if first_off == 0x08b4 {
+                if !reachable[b] || !all[b] || post_overwrite_block.is_some() {
+                    return None;
+                }
+                post_overwrite_block = Some(b);
+            }
+        }
+        for (i, inst) in block.insts.iter().enumerate() {
+            if inst.name() == "s_barrier" {
+                return None;
+            }
+            match &inst.fields {
+                Fields::Buffer { lds: true, .. } | Fields::Flat { lds: true, .. } => return None,
+                Fields::Flat { .. } if !inst.name().starts_with("global_") => return None,
+                _ => {}
+            }
+            if let Some((reads, writes)) = lds_mem_access(inst) {
+                let off = inst.machine.offset;
+                if off == 0x0198 {
+                    if reads || !writes || inst.name() != "ds_write_b32" || !reachable[b] || !all[b]
+                        || post_store.is_some()
+                    {
+                        return None;
+                    }
+                    post_store = Some((b, i));
+                } else if off > 0x0198 && off < 0x0828 {
+                    if !reads || writes {
+                        return None;
+                    }
+                    seen_phase2 = true;
+                } else if off == 0x08ac {
+                    if reads || !writes {
+                        return None;
+                    }
+                    seen_phase3 = true;
+                } else if off >= 0x08b4 {
+                    if !reads || writes {
+                        return None;
+                    }
+                    seen_phase4 = true;
+                } else {
+                    return None;
+                }
+            }
+        }
+    }
+
+    let post_store = post_store?;
+    let pre_leader_block = pre_leader_block?;
+    let post_overwrite_block = post_overwrite_block?;
+    if !seen_phase2 || !seen_phase3 || !seen_phase4 {
+        return None;
+    }
+    if post_store.0 == pre_leader_block
+        || pre_leader_block == post_overwrite_block
+        || post_store.0 == post_overwrite_block
+    {
+        return None;
+    }
+    Some(XeHpgF41aSync {
+        post_store,
+        pre_leader_block,
+        post_overwrite_block,
+    })
+}
+
 /// Explicit whitelist of disposable private LDS writes that have no destination,
 /// no GDS/GWS/sync/atomic/subword-RMW side effect, and only write full dwords to
 /// thread-group shared memory (`ASTRA_BATCH_2_SHADERS.md` Item 6.5).
@@ -2915,6 +3078,43 @@ pub(super) fn intel_xe2_idiom_gate() -> bool {
         intel_forms(),
         super::shader_opt(),
     )
+}
+
+/// Strict native Windows Xe-HPG (`0x56xx`, `min_wave == 8`) outer gate for `f41afb810c1e29c6`
+/// 3-point `GroupSync` lowering (`W8E-1`): explicitly vetoes AMD, Wine, Battlemage (`!xe_hpg`),
+/// UMA (`min_wave != 8`), NVIDIA, non-CS, Wave32 guest, non-32 group, split/dead LDS, and any
+/// mismatching hash or stored GFX10 FNV-1a64 code key.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn xe_hpg_f41a_sync_gate_for(
+    amd: bool,
+    amd_windows: bool,
+    intel_windows: bool,
+    xe_hpg: bool,
+    min_wave: u32,
+    host_wave32: bool,
+    stage: HwStage,
+    wave64: bool,
+    lds_dwords: u32,
+    group: u32,
+    split_lds: bool,
+    dead_lds: bool,
+    h: u64,
+    code_fnv: u64,
+) -> bool {
+    !amd
+        && !amd_windows
+        && intel_windows
+        && xe_hpg
+        && min_wave == 8
+        && host_wave32
+        && stage == HwStage::Cs
+        && wave64
+        && group == 32
+        && lds_dwords > 0
+        && !split_lds
+        && !dead_lds
+        && h == XE_HPG_F41A_HASH
+        && code_fnv == XE_HPG_F41A_CODE_FNV
 }
 
 /// Hard outer gate for restricted Xe-HPG (`0x56xx` & `min_wave == 8`) compute unpinning
@@ -4590,6 +4790,46 @@ impl<'a> Lower<'a> {
             Some((_, false, all)) if !LOCAL_WAVES.get() && MADE.get() => super::made::find(p, x.st, all),
             _ => Default::default(),
         };
+        let cs_group_size = match &x.native.io {
+            StageIo::Cs(cs) => cs.threads[0]
+                .saturating_mul(cs.threads[1])
+                .saturating_mul(cs.threads[2]),
+            _ => 0,
+        };
+        let f41a_code_fnv = {
+            let actual = super::by_hash::code_key(&x.native.code);
+            #[cfg(test)]
+            let actual = if TEST_XE_HPG_F41A_CODE_FNV.get() == Some(actual) {
+                XE_HPG_F41A_CODE_FNV
+            } else {
+                actual
+            };
+            actual
+        };
+        let xe_hpg_f41a_sync = if xe_hpg_f41a_sync_gate_for(
+            host_is_amd(),
+            host_amd_windows(),
+            host_intel_windows(),
+            host_intel_xe_hpg(),
+            host_min_wave(),
+            host_uses_wave32(),
+            x.native.stage,
+            x.native.wave64,
+            s.lds_dwords,
+            cs_group_size,
+            split_lds,
+            dead_lds,
+            super::by_hash::current_hash(),
+            f41a_code_fnv,
+        ) && !LANE_PAIRS.get()
+            && !LOCAL_WAVES.get()
+            && !CONSOLE_BRANCHES.get()
+            && fixed.left.is_empty()
+        {
+            prove_xe_hpg_f41a_sync(p, x.st, fixed)
+        } else {
+            None
+        };
         let eligible_lds_fence = x.native.stage == HwStage::Cs
             && !split_lds
             && !dead_lds
@@ -4601,9 +4841,10 @@ impl<'a> Lower<'a> {
         } else {
             LdsWaveFenceMode::Off
         };
-        let intra_wave_lds = lds_mode == LdsWaveFenceMode::Coalesced
+        let intra_wave_lds = xe_hpg_f41a_sync.is_none()
+            && lds_mode == LdsWaveFenceMode::Coalesced
             && has_unbarriered_lds_rw(p, x.st, &no_barrier);
-        let blind_lds_fence = lds_mode == LdsWaveFenceMode::Blind;
+        let blind_lds_fence = xe_hpg_f41a_sync.is_none() && lds_mode == LdsWaveFenceMode::Blind;
         Lower {
             s,
             x,
@@ -4670,14 +4911,10 @@ impl<'a> Lower<'a> {
             },
             intra_wave_lds,
             blind_lds_fence,
+            xe_hpg_f41a_sync,
             lds_fence: LdsFenceState::Entry,
             lds_fences: 0,
-            cs_group_size: match &x.native.io {
-                StageIo::Cs(cs) => cs.threads[0]
-                    .saturating_mul(cs.threads[1])
-                    .saturating_mul(cs.threads[2]),
-                _ => 0,
-            },
+            cs_group_size,
             cyclic_blocks: if exchange.as_ref().is_some_and(|e| !e.1) && !LOCAL_WAVES.get() {
                 cyclic_blocks(x.st)
             } else {
@@ -6146,6 +6383,12 @@ impl<'a> Lower<'a> {
                 if !left {
                     self.lds_meeting();
                 }
+            }
+            if self.xe_hpg_f41a_sync.is_some_and(|s| {
+                s.pre_leader_block == b || s.post_overwrite_block == b
+            }) {
+                self.close_span();
+                self.group_sync(self.cur);
             }
             let mut i = 0;
             self.mode16 = self.round16[b];
@@ -10899,6 +11142,10 @@ impl<'a> Lower<'a> {
         match r {
             Ok(()) => {
                 self.after_lds_access(b, i, lds_access);
+                if self.xe_hpg_f41a_sync.is_some_and(|s| s.post_store == (b, i)) {
+                    self.close_span();
+                    self.group_sync(self.cur);
+                }
                 Ok(())
             }
             Err(why) if effect => Err(unsupported(offset, why)),
@@ -28368,5 +28615,471 @@ mod gate6_xe2_idiom_tests {
             lower_cs(&body)
         };
         assert_eq!(xe2_no_fold, veto_no_fold, "prefix_physical_clip FOLD=0 0-byte identity");
+    }
+
+    #[test]
+    fn xe_hpg_f41a_sync_gate_matrix() {
+        use super::{XE_HPG_F41A_CODE_FNV, XE_HPG_F41A_HASH, xe_hpg_f41a_sync_gate_for};
+        // Admitted: native Windows Intel Xe-HPG (min_wave == 8, wave32), Wave64 CS,
+        // group == 32, lds_dwords > 0, !split_lds, !dead_lds, exact hash + FNV.
+        assert!(xe_hpg_f41a_sync_gate_for(
+            false, false, true, true, 8, true,
+            HwStage::Cs, true, 128, 32, false, false,
+            XE_HPG_F41A_HASH, XE_HPG_F41A_CODE_FNV,
+        ));
+        // Battlemage (!xe_hpg)
+        assert!(!xe_hpg_f41a_sync_gate_for(
+            false, false, true, false, 16, true,
+            HwStage::Cs, true, 128, 32, false, false,
+            XE_HPG_F41A_HASH, XE_HPG_F41A_CODE_FNV,
+        ));
+        // Battlemage even if min_wave == 8
+        assert!(!xe_hpg_f41a_sync_gate_for(
+            false, false, true, false, 8, true,
+            HwStage::Cs, true, 128, 32, false, false,
+            XE_HPG_F41A_HASH, XE_HPG_F41A_CODE_FNV,
+        ));
+        // UMA / wrong min_wave (16, 32, 0)
+        for min_w in [0u32, 16, 32] {
+            assert!(!xe_hpg_f41a_sync_gate_for(
+                false, false, true, true, min_w, true,
+                HwStage::Cs, true, 128, 32, false, false,
+                XE_HPG_F41A_HASH, XE_HPG_F41A_CODE_FNV,
+            ));
+        }
+        // NVIDIA / Wine (!intel_windows)
+        assert!(!xe_hpg_f41a_sync_gate_for(
+            false, false, false, false, 32, true,
+            HwStage::Cs, true, 128, 32, false, false,
+            XE_HPG_F41A_HASH, XE_HPG_F41A_CODE_FNV,
+        ));
+        assert!(!xe_hpg_f41a_sync_gate_for(
+            false, false, false, true, 8, true,
+            HwStage::Cs, true, 128, 32, false, false,
+            XE_HPG_F41A_HASH, XE_HPG_F41A_CODE_FNV,
+        ));
+        // AMD / AMD Windows / contradictory AMD+Intel
+        assert!(!xe_hpg_f41a_sync_gate_for(
+            true, true, false, false, 32, false,
+            HwStage::Cs, true, 128, 32, false, false,
+            XE_HPG_F41A_HASH, XE_HPG_F41A_CODE_FNV,
+        ));
+        assert!(!xe_hpg_f41a_sync_gate_for(
+            true, false, true, true, 8, true,
+            HwStage::Cs, true, 128, 32, false, false,
+            XE_HPG_F41A_HASH, XE_HPG_F41A_CODE_FNV,
+        ));
+        assert!(!xe_hpg_f41a_sync_gate_for(
+            false, true, true, true, 8, true,
+            HwStage::Cs, true, 128, 32, false, false,
+            XE_HPG_F41A_HASH, XE_HPG_F41A_CODE_FNV,
+        ));
+        // Non-wave32 host
+        assert!(!xe_hpg_f41a_sync_gate_for(
+            false, false, true, true, 8, false,
+            HwStage::Cs, true, 128, 32, false, false,
+            XE_HPG_F41A_HASH, XE_HPG_F41A_CODE_FNV,
+        ));
+        // Wrong stage, wave32 guest, wrong group, zero LDS, split_lds, dead_lds
+        assert!(!xe_hpg_f41a_sync_gate_for(
+            false, false, true, true, 8, true,
+            HwStage::Ps, true, 128, 32, false, false,
+            XE_HPG_F41A_HASH, XE_HPG_F41A_CODE_FNV,
+        ));
+        assert!(!xe_hpg_f41a_sync_gate_for(
+            false, false, true, true, 8, true,
+            HwStage::Cs, false, 128, 32, false, false,
+            XE_HPG_F41A_HASH, XE_HPG_F41A_CODE_FNV,
+        ));
+        assert!(!xe_hpg_f41a_sync_gate_for(
+            false, false, true, true, 8, true,
+            HwStage::Cs, true, 128, 64, false, false,
+            XE_HPG_F41A_HASH, XE_HPG_F41A_CODE_FNV,
+        ));
+        assert!(!xe_hpg_f41a_sync_gate_for(
+            false, false, true, true, 8, true,
+            HwStage::Cs, true, 0, 32, false, false,
+            XE_HPG_F41A_HASH, XE_HPG_F41A_CODE_FNV,
+        ));
+        assert!(!xe_hpg_f41a_sync_gate_for(
+            false, false, true, true, 8, true,
+            HwStage::Cs, true, 128, 32, true, false,
+            XE_HPG_F41A_HASH, XE_HPG_F41A_CODE_FNV,
+        ));
+        assert!(!xe_hpg_f41a_sync_gate_for(
+            false, false, true, true, 8, true,
+            HwStage::Cs, true, 128, 32, false, true,
+            XE_HPG_F41A_HASH, XE_HPG_F41A_CODE_FNV,
+        ));
+        // Wrong hash or wrong stored code FNV
+        assert!(!xe_hpg_f41a_sync_gate_for(
+            false, false, true, true, 8, true,
+            HwStage::Cs, true, 128, 32, false, false,
+            XE_HPG_F41A_HASH ^ 1, XE_HPG_F41A_CODE_FNV,
+        ));
+        assert!(!xe_hpg_f41a_sync_gate_for(
+            false, false, true, true, 8, true,
+            HwStage::Cs, true, 128, 32, false, false,
+            XE_HPG_F41A_HASH, XE_HPG_F41A_CODE_FNV ^ 1,
+        ));
+    }
+
+    #[test]
+    fn xe_hpg_f41a_three_point_group_sync_schedule() {
+        use super::{
+            INTEL_LDS_WAVE_FENCE, INTEL_LDS_WAVE_FENCE_COALESCED, Lowered,
+            TEST_XE_HPG_F41A_CODE_FNV, XE_HPG_F41A_HASH,
+        };
+
+        /// Counts `dx.op.barrier` calls by barrier mode (`8` = TGSM fence, `9` = GroupSync).
+        fn count_barriers(dxil: &[u8]) -> (usize, usize) {
+            let mut void_ty: Option<u64> = None;
+            let mut type_idx: u64 = 0;
+            let mut func_ty_is_void: Vec<bool> = Vec::new();
+            let mut globals_and_funcs: usize = 0;
+            let mut consts: Vec<Option<u32>> = Vec::new();
+            let mut symtab: std::collections::HashMap<usize, String> =
+                std::collections::HashMap::new();
+            let mut fn_started = false;
+            let mut inst_id: usize = 0;
+            let mut mode8 = 0usize;
+            let mut mode9 = 0usize;
+            dxil_records(dxil, |blk, code, ops| match blk {
+                Some(17) => {
+                    if code == 1 || code == 19 {
+                        return;
+                    }
+                    let idx = type_idx;
+                    type_idx += 1;
+                    if code == 2 {
+                        void_ty = Some(idx);
+                    }
+                    let is_void = code == 21 && ops.get(1).copied() == void_ty && void_ty.is_some();
+                    func_ty_is_void.push(is_void);
+                }
+                Some(8) => {
+                    if code == 7 || code == 8 {
+                        globals_and_funcs += 1;
+                    }
+                }
+                Some(11) => match code {
+                    4 if !ops.is_empty() => consts.push(Some(decode_svbr(ops[0]) as u32)),
+                    3 | 6 | 7 => consts.push(None),
+                    _ => {}
+                },
+                Some(14) => {
+                    if code == 1 && ops.len() > 1 {
+                        let s: String = ops[1..].iter().map(|&c| c as u8 as char).collect();
+                        symtab.insert(ops[0] as usize, s);
+                    }
+                }
+                Some(12) => {
+                    if !fn_started {
+                        inst_id = globals_and_funcs + consts.len();
+                        fn_started = true;
+                    }
+                    if code == 1 || matches!(code, 10 | 11 | 12 | 15) {
+                        return;
+                    }
+                    let is_void = match code {
+                        44 => true,
+                        34 => ops
+                            .get(2)
+                            .and_then(|&ty| func_ty_is_void.get(ty as usize))
+                            .copied()
+                            .unwrap_or(false),
+                        _ => false,
+                    };
+                    if code == 34 && ops.len() >= 6 {
+                        let callee = inst_id - ops[3] as usize;
+                        let op_id = inst_id - ops[4] as usize;
+                        let mode_id = inst_id - ops[5] as usize;
+                        let opcode = op_id
+                            .checked_sub(globals_and_funcs)
+                            .and_then(|ci| consts.get(ci).copied().flatten());
+                        let mode = mode_id
+                            .checked_sub(globals_and_funcs)
+                            .and_then(|ci| consts.get(ci).copied().flatten());
+                        if symtab.get(&callee).map(String::as_str) == Some("dx.op.barrier")
+                            && opcode == Some(80)
+                        {
+                            match mode {
+                                Some(8) => mode8 += 1,
+                                Some(9) => mode9 += 1,
+                                _ => {}
+                            }
+                        }
+                    }
+                    if !is_void {
+                        inst_id += 1;
+                    }
+                }
+                _ => {}
+            });
+            (mode8, mode9)
+        }
+
+        const S_NOP: u32 = 0xBF80_0000;
+        const S_BARRIER: u32 = 0xBF8A_0000;
+        let pad_to = |words: &mut Vec<u32>, byte_off: usize| {
+            assert!(
+                words.len() * 4 <= byte_off,
+                "cursor {:#x} exceeded target {byte_off:#x}",
+                words.len() * 4
+            );
+            while words.len() * 4 < byte_off {
+                words.push(S_NOP);
+            }
+        };
+
+        // Builds a synthetic Wave64 8x4x1 compute shader matching `f41afb81`'s exact 4-phase
+        // offsets (`0x0198`, scan reads, `0x0828`, `0x08ac`, `0x08b4`, `0x08dc`).
+        let build_synthetic = |extra_phase2_write: bool, with_s_barrier: bool| -> NativeProgram {
+            let mut words: Vec<u32> = Vec::new();
+            // Load UAV descriptor into s[8:11] from table s[4:5]
+            words.push(0xBE80_0380u32 | (5 << 16)); // s_mov_b32 s5, 0
+            words.push((0x3Du32 << 26) | (0x02 << 18) | (8 << 6) | (4 >> 1));
+            words.push(125u32 << 25); // s_load_dwordx4 s[8:11], s[4:5], 0
+            // v1 = v0 << 2 (LDS byte offset 4*i), v2 = v0 (key), v4 = 0, v5 = 0
+            words.push((0x18u32 << 25) | (1 << 17) | (0 << 9) | (128 + 2)); // v_lshlrev_b32 v1, 2, v0
+            words.push(vop1(0x01, 2, 256 + 0)); // v_mov_b32 v2, v0
+            words.push(vop1(0x01, 4, 128)); // v_mov_b32 v4, 0
+            words.push(vop1(0x01, 5, 128)); // v_mov_b32 v5, 0
+            if with_s_barrier {
+                words.push(S_BARRIER);
+            }
+            // Phase 1: 0x0198 ds_write_b32 v1, v2 (all-lane block)
+            pad_to(&mut words, 0x0198);
+            words.extend_from_slice(&[0xD834_0000u32, (2u32 << 8) | 1]);
+            // Divergent branch skipping scan phase -> 0x0828
+            words.extend_from_slice(&vop3(0x0C5, 106, 256 + 0, 128, 0)); // v_cmp_ne_u32 vcc, v0, 0
+            words.push(0xBE80_0000u32 | (12 << 16) | (0x24 << 8) | 106); // s_and_saveexec_b64 s[12:13], vcc
+            let br1_idx = words.len();
+            words.push(0); // patched: s_cbranch_execz -> 0x0828
+            // Phase 2: scan reads strictly in (0x0198, 0x0828)
+            pad_to(&mut words, 0x01bc);
+            words.extend_from_slice(&[0xD8D8_0000u32, (4u32 << 24) | 1]); // ds_read_b32 v4, v1
+            if extra_phase2_write {
+                // Violates read-only Phase 2 invariant
+                words.extend_from_slice(&[0xD834_0000u32, (4u32 << 8) | 1]);
+            }
+            pad_to(&mut words, 0x021c);
+            words.extend_from_slice(&[0xD8D8_0004u32, (4u32 << 24) | 1]); // ds_read_b32 v4, v1 offset:4
+            // Point 2: all-lane join block starting at 0x0828
+            pad_to(&mut words, 0x0828);
+            let rel1 = ((0x0828 - (br1_idx * 4 + 4)) / 4) as u32;
+            words[br1_idx] = 0xBF88_0000u32 | (rel1 & 0xFFFF);
+            words.push(0xBE80_0400u32 | (126 << 16) | 12); // s_mov_b64 exec, s[12:13]
+            // Divergent leader branch -> 0x08b4
+            words.extend_from_slice(&vop3(0x0C2, 106, 256 + 4, 128, 0)); // v_cmp_eq_u32 vcc, v4, 0
+            words.push(0xBE80_0000u32 | (12 << 16) | (0x24 << 8) | 106); // s_and_saveexec_b64 s[12:13], vcc
+            let br2_idx = words.len();
+            words.push(0); // patched: s_cbranch_execz -> 0x08b4
+            // Phase 3: write-only at 0x08ac
+            pad_to(&mut words, 0x08ac);
+            words.extend_from_slice(&[0xD834_0000u32, (4u32 << 8) | 1]); // ds_write_b32 v1, v4
+            // Point 3: all-lane join block starting at 0x08b4
+            pad_to(&mut words, 0x08b4);
+            let rel2 = ((0x08b4 - (br2_idx * 4 + 4)) / 4) as u32;
+            words[br2_idx] = 0xBF88_0000u32 | (rel2 & 0xFFFF);
+            words.push(0xBE80_0400u32 | (126 << 16) | 12); // s_mov_b64 exec, s[12:13]
+            // Phase 4: read-only at 0x08dc
+            pad_to(&mut words, 0x08dc);
+            words.extend_from_slice(&[0xD8D8_0000u32, (5u32 << 24) | 1]); // ds_read_b32 v5, v1
+            // Store v5 to UAV so all 4 LDS phases stay live through optimization.
+            words.extend_from_slice(&[
+                (0x38u32 << 26) | (0x1Cu32 << 18),
+                (128u32 << 24) | ((8u32 >> 2) << 16) | (5u32 << 8),
+                S_ENDPGM,
+            ]);
+            NativeProgram {
+                stage: HwStage::Cs,
+                wave64: true,
+                vgprs: 16,
+                layout: vec![
+                    RootParam {
+                        root: RootType::Constants,
+                        table_offset_dwords: 0,
+                        sgprs: 4,
+                        base_register: 0,
+                        user_data: 0,
+                        slot: 0,
+                    },
+                    RootParam {
+                        root: RootType::Table,
+                        table_offset_dwords: 0,
+                        sgprs: 1,
+                        base_register: 0,
+                        user_data: 4,
+                        slot: 1,
+                    },
+                ],
+                used: vec![UsedResource {
+                    kind: ResourceType::Uav,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 4,
+                    slot: 1,
+                }],
+                io: StageIo::Cs(ComputeIo {
+                    rsrc2: (1 << 15) | (5 << 1), // 512 B LDS
+                    threads: [8, 4, 1],
+                }),
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            }
+        };
+
+        let lower_native = |native: &NativeProgram, hash: u64, allow_synth_fnv: bool| -> Lowered {
+            let p = ir::build_on(&native.code, native.wave64, native.vgprs, true).expect("ir");
+            let st = structure::structure(&p).expect("st");
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("res");
+            let io = io::raise(&p, native).expect("io");
+            let _h = super::super::by_hash::enter_hash(hash);
+            let prev_fnv = TEST_XE_HPG_F41A_CODE_FNV.replace(
+                allow_synth_fnv.then(|| super::super::by_hash::code_key(&native.code)),
+            );
+            let out = lower(&Parts {
+                native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            })
+            .expect("lower f41a");
+            TEST_XE_HPG_F41A_CODE_FNV.set(prev_fnv);
+            out
+        };
+
+        let intel_coal = INTEL_LDS_WAVE_FENCE | INTEL_LDS_WAVE_FENCE_COALESCED;
+        let synth = build_synthetic(false, false);
+
+        // 1. Admitted Xe-HPG: exactly 3x barrier(9), 0x barrier(8), WaveSize(32) kept.
+        let xe_hpg = {
+            let _g = HostGuard::set(false, false, true, true, 8, true, intel_coal, Some(opt::ALL));
+            lower_native(&synth, XE_HPG_F41A_HASH, true)
+        };
+        assert_eq!(xe_hpg.wave_size, Some(32), "Xe-HPG f41a must keep WaveSize(32)");
+        assert_eq!(xe_hpg.lds_fences, 0, "Xe-HPG f41a must suppress mode-8 LDS fences");
+        assert_eq!(
+            count_barriers(&xe_hpg.dxil),
+            (0, 3),
+            "Xe-HPG f41a must emit 0x barrier(8) and 3x barrier(9)"
+        );
+
+        // 2. Non-Xe-HPG hosts (B580, NVIDIA, AMD, Wine): 0-byte DXIL diff vs wrong-hash baseline.
+        for &(label, amd, amd_w, intel_w, is_hpg, min_w, w32, forms) in &[
+            ("B580 (!xe_hpg)", false, false, true, false, 16, true, intel_coal),
+            ("NVIDIA", false, false, false, false, 32, true, 0),
+            ("AMD", true, true, false, false, 32, false, 0),
+            ("Wine", false, false, false, false, 8, true, 0),
+        ] {
+            let with_hash = {
+                let _g = HostGuard::set(amd, amd_w, intel_w, is_hpg, min_w, w32, forms, Some(opt::ALL));
+                lower_native(&synth, XE_HPG_F41A_HASH, true)
+            };
+            let baseline = {
+                let _g = HostGuard::set(amd, amd_w, intel_w, is_hpg, min_w, w32, forms, Some(opt::ALL));
+                lower_native(&synth, XE_HPG_F41A_HASH ^ 1, true)
+            };
+            assert_eq!(
+                with_hash.dxil, baseline.dxil,
+                "{label} must have 0-byte DXIL diff vs baseline"
+            );
+            let (m8, m9) = count_barriers(&with_hash.dxil);
+            assert_eq!(m9, 0, "{label} must not emit f41a mode-9 GroupSync barriers");
+            if forms == intel_coal {
+                assert!(m8 > 0, "{label} with coalesced fence must retain mode-8 fences");
+            }
+        }
+
+        // 3. Shape mismatches (extra write in Phase 2, or s_barrier present) fail closed on Xe-HPG
+        //    with 0-byte DXIL diff vs baseline (even when hash + FNV match).
+        for (label, bad) in [
+            ("extra phase-2 write", build_synthetic(true, false)),
+            ("s_barrier present", build_synthetic(false, true)),
+        ] {
+            let on_hpg = {
+                let _g = HostGuard::set(false, false, true, true, 8, true, intel_coal, Some(opt::ALL));
+                lower_native(&bad, XE_HPG_F41A_HASH, true)
+            };
+            let baseline = {
+                let _g = HostGuard::set(false, false, true, true, 8, true, intel_coal, Some(opt::ALL));
+                lower_native(&bad, XE_HPG_F41A_HASH ^ 1, true)
+            };
+            assert_eq!(
+                on_hpg.dxil, baseline.dxil,
+                "shape mismatch ({label}) must fail closed with 0-byte DXIL diff"
+            );
+        }
+
+        // 4. Real `f41afb810c1e29c6` container from local corpus when present.
+        let corpus = std::path::Path::new(r"D:\Runners\test-v0.5\cache\pipelines\created-shaders.bin");
+        if corpus.is_file() {
+            use std::io::{Read, Seek, SeekFrom};
+            let mut f = std::fs::File::open(corpus).expect("open created-shaders.bin");
+            f.seek(SeekFrom::Start(23_817_984)).expect("seek f41a");
+            let mut len_buf = [0u8; 4];
+            f.read_exact(&mut len_buf).expect("read f41a len");
+            let len = u32::from_le_bytes(len_buf) as usize;
+            assert_eq!(len, 3000, "unexpected f41a container length");
+            let mut container_bytes = vec![0u8; len];
+            f.read_exact(&mut container_bytes).expect("read f41a container");
+
+            let c = crate::dxbc::Container::parse(&container_bytes).expect("parse f41a DXBC");
+            assert_eq!(super::super::by_hash::hash(&c), XE_HPG_F41A_HASH);
+            let native = super::super::translated_program(&c).expect("decode f41a native");
+            assert_eq!(
+                super::super::by_hash::code_key(&native.code),
+                super::XE_HPG_F41A_CODE_FNV
+            );
+
+            // Real container on Xe-HPG (no synthetic FNV override!): 3x barrier(9), 0x barrier(8), WaveSize(32).
+            let hpg_lowered = {
+                let _g = HostGuard::set(false, false, true, true, 8, true, intel_coal, Some(opt::ALL));
+                lower_native(&native, XE_HPG_F41A_HASH, false)
+            };
+            assert_eq!(hpg_lowered.wave_size, Some(32), "real f41a on Xe-HPG must keep WaveSize(32)");
+            assert_eq!(hpg_lowered.lds_fences, 0, "real f41a on Xe-HPG must emit 0 mode-8 LDS fences");
+            assert_eq!(
+                count_barriers(&hpg_lowered.dxil),
+                (0, 3),
+                "real f41a on Xe-HPG must emit 0x barrier(8) and 3x barrier(9)"
+            );
+            let hpg_out = {
+                let _g = HostGuard::set(false, false, true, true, 8, true, intel_coal, Some(opt::ALL));
+                super::super::translate(&container_bytes).expect("translate f41a on Xe-HPG")
+            };
+            assert_eq!(
+                count_barriers(&hpg_out.dxil),
+                (0, 3),
+                "real translated f41a on Xe-HPG must emit 0x barrier(8) and 3x barrier(9)"
+            );
+            // B580, NVIDIA, AMD: 0-byte diff vs wrong-hash lowering of the same real program.
+            for &(label, amd, amd_w, intel_w, is_hpg, min_w, w32, forms) in &[
+                ("real B580", false, false, true, false, 16, true, intel_coal),
+                ("real NVIDIA", false, false, false, false, 32, true, 0),
+                ("real AMD", true, true, false, false, 32, false, 0),
+            ] {
+                let with_hash = {
+                    let _g = HostGuard::set(amd, amd_w, intel_w, is_hpg, min_w, w32, forms, Some(opt::ALL));
+                    lower_native(&native, XE_HPG_F41A_HASH, false)
+                };
+                let baseline = {
+                    let _g = HostGuard::set(amd, amd_w, intel_w, is_hpg, min_w, w32, forms, Some(opt::ALL));
+                    lower_native(&native, XE_HPG_F41A_HASH ^ 1, false)
+                };
+                assert_eq!(
+                    with_hash.dxil, baseline.dxil,
+                    "{label}: real f41a must have 0-byte DXIL diff vs baseline"
+                );
+            }
+        }
     }
 }

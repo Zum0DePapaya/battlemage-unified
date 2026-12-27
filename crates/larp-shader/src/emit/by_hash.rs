@@ -1040,6 +1040,17 @@ fn rules_digest_with_scoped_and_digest(
         f.bytes(scoped_counted);
         any = true;
     }
+    if h == super::lower::XE_HPG_F41A_HASH
+        && !super::lower::host_is_amd()
+        && !super::lower::host_amd_windows()
+        && super::lower::host_intel_windows()
+        && super::lower::host_intel_xe_hpg()
+        && super::lower::host_min_wave() == 8
+        && host_wave32
+    {
+        push_tag!(19);
+        any = true;
+    }
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
 }
 
@@ -1946,5 +1957,101 @@ mod w3a_tests {
         assert_eq!(water_ray_view(color, 4, &[id]), Some((1, 48)));
         assert_eq!(water_ray_view(color, 4, &[]), None);
         assert_eq!(water_ray_view(Some((2, 104)), 4, &[id]), None);
+    }
+
+    #[test]
+    fn xe_hpg_f41a_digest_tag_is_strictly_scoped() {
+        const F41A: u64 = super::super::lower::XE_HPG_F41A_HASH;
+        const OTHER: u64 = F41A ^ 1;
+        struct Reset {
+            amd: Option<bool>,
+            amd_win: Option<bool>,
+            intel_win: Option<bool>,
+            xe_hpg: Option<bool>,
+            min_wave: Option<u32>,
+            wave32: Option<bool>,
+            forms: Option<u32>,
+        }
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                super::super::lower::TEST_HOST_AMD.set(self.amd);
+                super::super::lower::TEST_HOST_AMD_WINDOWS.set(self.amd_win);
+                super::super::lower::TEST_HOST_INTEL_WINDOWS.set(self.intel_win);
+                super::super::lower::TEST_HOST_INTEL_XE_HPG.set(self.xe_hpg);
+                super::super::lower::TEST_HOST_MIN_WAVE.set(self.min_wave);
+                super::super::lower::TEST_HOST_WAVE32.set(self.wave32);
+                super::super::lower::TEST_INTEL_FORMS.set(self.forms);
+            }
+        }
+        let _r = Reset {
+            amd: super::super::lower::TEST_HOST_AMD.replace(Some(false)),
+            amd_win: super::super::lower::TEST_HOST_AMD_WINDOWS.replace(Some(false)),
+            intel_win: super::super::lower::TEST_HOST_INTEL_WINDOWS.replace(Some(true)),
+            xe_hpg: super::super::lower::TEST_HOST_INTEL_XE_HPG.replace(Some(true)),
+            min_wave: super::super::lower::TEST_HOST_MIN_WAVE.replace(Some(8)),
+            wave32: super::super::lower::TEST_HOST_WAVE32.replace(Some(true)),
+            forms: super::super::lower::TEST_INTEL_FORMS.replace(Some(0)),
+        };
+
+        let mut cs = cs_program(true, [8, 4, 1]);
+        cs.code = 0xBF81_0000u32.to_le_bytes().to_vec();
+        let k = [0x55u8; 32];
+
+        // Native Windows Xe-HPG (min_wave == 8, wave32 == true): emits tag 19 for F41A only.
+        let mut tags = Vec::new();
+        let d_hpg = rules_digest_with_scoped_and_digest(
+            F41A, [0; 16], Some(&cs), Rules::default(), true,
+            &k, &k, &k, &k, &k, &k, &k, &k, Some(&mut tags),
+        );
+        assert_eq!(tags, vec![19], "Xe-HPG F41A must emit only tag 19: {tags:?}");
+        assert_ne!(d_hpg, NO_RULES);
+        let d_host = host_rules_digest_with_digest(F41A, [0; 16], Some(&cs), Rules::default(), false);
+        assert_eq!(d_host, d_hpg);
+
+        // Other hashes on Xe-HPG: zero digest drift (NO_RULES).
+        tags.clear();
+        let d_other = rules_digest_with_scoped_and_digest(
+            OTHER, [0; 16], Some(&cs), Rules::default(), true,
+            &k, &k, &k, &k, &k, &k, &k, &k, Some(&mut tags),
+        );
+        assert!(tags.is_empty(), "other hashes on Xe-HPG must not emit tag 19: {tags:?}");
+        assert_eq!(d_other, NO_RULES);
+        assert_eq!(
+            host_rules_digest_with_digest(OTHER, [0; 16], Some(&cs), Rules::default(), false),
+            NO_RULES
+        );
+
+        // Non-Xe-HPG hosts (B580, UMA, NVIDIA, AMD, Wine, wave64): zero digest drift for F41A.
+        for &(label, amd, amd_w, intel_w, is_hpg, min_w, w32, retry_w32) in &[
+            ("B580 (!xe_hpg)", false, false, true, false, 16, true, false),
+            ("UMA (min_wave=16)", false, false, true, true, 16, true, false),
+            ("NVIDIA", false, false, false, false, 32, true, false),
+            ("AMD", true, true, false, false, 32, false, true),
+            ("Wine", false, false, false, true, 8, true, false),
+            ("Xe-HPG wave64", false, false, true, true, 8, false, false),
+            ("Contradictory AMD+Intel", true, false, true, true, 8, true, false),
+        ] {
+            super::super::lower::TEST_HOST_AMD.set(Some(amd));
+            super::super::lower::TEST_HOST_AMD_WINDOWS.set(Some(amd_w));
+            super::super::lower::TEST_HOST_INTEL_WINDOWS.set(Some(intel_w));
+            super::super::lower::TEST_HOST_INTEL_XE_HPG.set(Some(is_hpg));
+            super::super::lower::TEST_HOST_MIN_WAVE.set(Some(min_w));
+            super::super::lower::TEST_HOST_WAVE32.set(Some(w32));
+            tags.clear();
+            let d = rules_digest_with_scoped_and_digest(
+                F41A, [0; 16], Some(&cs), Rules::default(), w32,
+                &k, &k, &k, &k, &k, &k, &k, &k, Some(&mut tags),
+            );
+            assert!(
+                !tags.contains(&19),
+                "{label} must not emit tag 19 for F41A: {tags:?}"
+            );
+            assert_eq!(d, NO_RULES, "{label} must have NO_RULES for F41A");
+            assert_eq!(
+                host_rules_digest_with_digest(F41A, [0; 16], Some(&cs), Rules::default(), retry_w32),
+                NO_RULES,
+                "{label} host_rules_digest_with_digest must have zero drift"
+            );
+        }
     }
 }
