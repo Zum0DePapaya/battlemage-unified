@@ -14027,14 +14027,13 @@ impl Host {
         let _zone = larp_tracy::zone!("mips: uploads sent ahead");
         let started = std::time::Instant::now();
         self.early_retire();
-        enum Seen {
-            Upload(
-                std::sync::Arc<crate::texevents::Hosted>,
-                ID3D12Resource,
-                Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
-                bool,
-            ),
-            Touches(usize, Option<usize>),
+        struct EarlyCandidate {
+            idx: usize,
+            key: (usize, usize, u64),
+            into: std::sync::Arc<crate::texevents::Hosted>,
+            buffer: ID3D12Resource,
+            copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
+            marked: bool,
         }
         let key = |into: &std::sync::Arc<crate::texevents::Hosted>,
                    buffer: &ID3D12Resource,
@@ -14045,56 +14044,62 @@ impl Host {
                 copies.first().map_or(0, |c| c.1.Offset),
             )
         };
-        let mut queued: Vec<Seen> = Vec::new();
-        crate::mips::peek_ops(|op| {
-            queued.push(match op {
-                Op::Upload { into, buffer, copies, early } => Seen::Upload(
-                    into.clone(),
-                    buffer.clone(),
-                    copies.clone(),
-                    early.load(Ordering::Acquire) != 0,
-                ),
-                Op::Copy { from, into, .. } => Seen::Touches(
-                    std::sync::Arc::as_ptr(from) as usize,
-                    Some(std::sync::Arc::as_ptr(into) as usize),
-                ),
-                Op::Shows { hosted, .. } => {
-                    Seen::Touches(std::sync::Arc::as_ptr(hosted) as usize, None)
-                }
-            });
-        });
-        let mut graphics_first: std::collections::HashSet<usize> = Default::default();
-        let mut picked = Vec::new();
-        for seen in queued {
-            match seen {
-                Seen::Upload(_, _, _, true) => {}
-                Seen::Upload(into, buffer, copies, false) => {
-                    let at = std::sync::Arc::as_ptr(&into) as usize;
-                    let goes = !copies.is_empty()
-                        && !graphics_first.contains(&at)
-                        && !into.ready()
-                        && into.initial_common()
-                        && into.desc().SampleDesc.Count == 1
-                        && !crate::copyback::is_depth_format(into.desc().Format.0)
-                        && crate::copyback::copy_queue_flags(into.flags())
-                        && into
-                            .texture(crate::texevents::Maker::Drain)
-                            .is_some_and(|texture| !crate::poolheap::pooled(texture));
-                    if goes {
-                        // Prevent a second upload to the same texture in this copy list
-                        // from risking an unordered same-subresource write.
-                        graphics_first.insert(at);
-                        picked.push((into, buffer, copies));
-                    } else {
-                        graphics_first.insert(at);
+        let mut picked: Vec<EarlyCandidate> = crate::mips::peek_ops_slice(|ops| {
+            if ops.is_empty() {
+                return Vec::new();
+            }
+            let mut graphics_first: std::collections::HashSet<usize> = Default::default();
+            let mut picked = Vec::new();
+            for (idx, op) in ops.iter().enumerate() {
+                let action = match op {
+                    Op::Upload { into, copies, early, .. } => {
+                        if early.load(Ordering::Acquire) != 0 {
+                            MipsEarlyAction::SkipEarly
+                        } else {
+                            let at = std::sync::Arc::as_ptr(into) as usize;
+                            let meta_ok = !copies.is_empty()
+                                && !into.ready()
+                                && into.initial_common()
+                                && into.desc().SampleDesc.Count == 1
+                                && !crate::copyback::is_depth_format(into.desc().Format.0)
+                                && crate::copyback::copy_queue_flags(into.flags());
+                            if meta_ok {
+                                MipsEarlyAction::UploadEligible(at)
+                            } else {
+                                MipsEarlyAction::UploadIneligible(at)
+                            }
+                        }
                     }
-                }
-                Seen::Touches(a, b) => {
-                    graphics_first.insert(a);
-                    graphics_first.extend(b);
+                    Op::Copy { from, into, .. } => MipsEarlyAction::Touches(
+                        std::sync::Arc::as_ptr(from) as usize,
+                        Some(std::sync::Arc::as_ptr(into) as usize),
+                    ),
+                    Op::Shows { hosted, .. } => {
+                        MipsEarlyAction::Touches(std::sync::Arc::as_ptr(hosted) as usize, None)
+                    }
+                };
+                if mips_early_pick(&mut graphics_first, action)
+                    && let Op::Upload { into, buffer, copies, .. } = op
+                {
+                    picked.push(EarlyCandidate {
+                        idx,
+                        key: key(into, buffer, copies),
+                        into: into.clone(),
+                        buffer: buffer.clone(),
+                        copies: copies.clone(),
+                        marked: false,
+                    });
                 }
             }
-        }
+            picked
+        });
+        // Realize textures and check pool placement outside `OPS`'s lock so no
+        // D3D12 resource creation or COM query runs while holding the queue mutex.
+        picked.retain(|c| {
+            c.into
+                .texture(crate::texevents::Maker::Drain)
+                .is_some_and(|texture| !crate::poolheap::pooled(texture))
+        });
         if picked.is_empty() {
             return;
         }
@@ -14103,18 +14108,21 @@ impl Host {
             return;
         };
         let value = self.early_sent.load(Ordering::Acquire) + 1;
-        let keys: std::collections::HashSet<(usize, usize, u64)> =
-            picked.iter().map(|(i, b, c)| key(i, b, c)).collect();
-        let mut marked: std::collections::HashSet<(usize, usize, u64)> = Default::default();
-        crate::mips::peek_ops(|op| {
-            if let Op::Upload { into, buffer, copies, early } = op {
-                let k = key(into, buffer, copies);
-                if early.load(Ordering::Relaxed) == 0 && keys.contains(&k) && marked.insert(k) {
-                    early.store(value, Ordering::Release);
+        crate::mips::peek_ops_slice(|ops| {
+            for cand in &mut picked {
+                let Some(Op::Upload { into, buffer, copies, early }) = ops.get(cand.idx) else {
+                    continue;
+                };
+                if key(into, buffer, copies) == cand.key
+                    && early
+                        .compare_exchange(0, value, Ordering::Release, Ordering::Relaxed)
+                        .is_ok()
+                {
+                    cand.marked = true;
                 }
             }
         });
-        picked.retain(|(i, b, c)| marked.contains(&key(i, b, c)));
+        picked.retain(|c| c.marked);
         if picked.is_empty() {
             // SAFETY: open empty copy list, never executed.
             if let Err(e) = unsafe { list.Close() } {
@@ -14130,9 +14138,9 @@ impl Host {
         // to `COMMON` on completion with zero barriers on the copy list.
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
-                for (into, buffer, copies) in &picked {
-                    let Some(texture) = into.made() else { continue };
-                    for &(subresource, footprint) in copies {
+                for cand in &picked {
+                    let Some(texture) = cand.into.made() else { continue };
+                    for &(subresource, footprint) in &cand.copies {
                         let to = D3D12_TEXTURE_COPY_LOCATION {
                             pResource: std::mem::transmute_copy(texture),
                             Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
@@ -14141,7 +14149,7 @@ impl Host {
                             },
                         };
                         let from = D3D12_TEXTURE_COPY_LOCATION {
-                            pResource: std::mem::transmute_copy(buffer),
+                            pResource: std::mem::transmute_copy(&cand.buffer),
                             Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
                                 PlacedFootprint: footprint,
@@ -14169,9 +14177,9 @@ impl Host {
         let textures_n = picked.len();
         let mut textures = Vec::with_capacity(textures_n);
         let mut buffers = Vec::with_capacity(textures_n);
-        for (into, buffer, _) in picked {
-            textures.push(into);
-            buffers.push(buffer);
+        for cand in picked {
+            textures.push(cand.into);
+            buffers.push(cand.buffer);
         }
         crate::copyengine::early_sent(textures_n, copies_n, started.elapsed());
         EARLY_FLIGHT
@@ -31241,5 +31249,79 @@ mod mips_send_batch_and_copy_tests {
         assert!(list.may_write_range(0x701c, 0x7024));
         assert!(!list.may_write_range(0x6ff8, 0x7000));
         assert!(!list.may_write_range(0x7020, 0x7028));
+    }
+
+    #[test]
+    fn mips_early_pick_preserves_ordering_and_graphics_first_exclusions() {
+        let mut graphics_first = std::collections::HashSet::new();
+        let ops = [
+            // 0: Already marked early -> skipped without blocking texture 1.
+            MipsEarlyAction::SkipEarly,
+            // 1: Eligible upload to texture 1 -> picked, blocks subsequent uploads to 1.
+            MipsEarlyAction::UploadEligible(1),
+            // 2: Second eligible upload to texture 1 -> rejected (already in graphics_first).
+            MipsEarlyAction::UploadEligible(1),
+            // 3: Ineligible upload to texture 2 -> rejected and blocks later uploads to 2.
+            MipsEarlyAction::UploadIneligible(2),
+            // 4: Later eligible upload to texture 2 -> rejected because op 3 blocked 2.
+            MipsEarlyAction::UploadEligible(2),
+            // 5: Copy touching textures 3 and 4 -> blocks both.
+            MipsEarlyAction::Touches(3, Some(4)),
+            // 6: Eligible upload to texture 3 -> rejected.
+            MipsEarlyAction::UploadEligible(3),
+            // 7: Eligible upload to texture 4 -> rejected.
+            MipsEarlyAction::UploadEligible(4),
+            // 8: Eligible upload to texture 5 BEFORE Shows(5) -> picked in order.
+            MipsEarlyAction::UploadEligible(5),
+            // 9: Shows touching texture 5 and 6 -> blocks later uploads.
+            MipsEarlyAction::Touches(5, None),
+            MipsEarlyAction::Touches(6, None),
+            // 11: Upload to 6 after Shows(6) -> rejected.
+            MipsEarlyAction::UploadEligible(6),
+            // 12: Eligible upload to texture 7 -> picked after 5.
+            MipsEarlyAction::UploadEligible(7),
+        ];
+        let picked: Vec<usize> = ops
+            .into_iter()
+            .enumerate()
+            .filter_map(|(idx, action)| mips_early_pick(&mut graphics_first, action).then_some(idx))
+            .collect();
+        assert_eq!(picked, vec![1, 8, 12]);
+        for tex in [1, 2, 3, 4, 5, 6, 7] {
+            assert!(graphics_first.contains(&tex), "texture {tex} must be recorded in graphics_first");
+        }
+    }
+}
+
+/// Lock-free classification of one queued `mips::Op` during [`Host::mips_early_send`].
+enum MipsEarlyAction {
+    /// Already marked early (`early != 0`): ignore without inserting into `graphics_first`.
+    SkipEarly,
+    /// Metadata-eligible `early == 0` upload to texture address `at`.
+    UploadEligible(usize),
+    /// Metadata-ineligible `early == 0` upload to texture address `at`.
+    UploadIneligible(usize),
+    /// `Op::Copy` or `Op::Shows` touching one or two textures.
+    Touches(usize, Option<usize>),
+}
+
+/// Updates `graphics_first` for `action` and returns `true` iff an upload should be
+/// cloned as a candidate (preserving exact pre-W8H-2 eligibility and ordering).
+fn mips_early_pick(
+    graphics_first: &mut std::collections::HashSet<usize>,
+    action: MipsEarlyAction,
+) -> bool {
+    match action {
+        MipsEarlyAction::SkipEarly => false,
+        MipsEarlyAction::UploadEligible(at) => graphics_first.insert(at),
+        MipsEarlyAction::UploadIneligible(at) => {
+            graphics_first.insert(at);
+            false
+        }
+        MipsEarlyAction::Touches(a, b) => {
+            graphics_first.insert(a);
+            graphics_first.extend(b);
+            false
+        }
     }
 }

@@ -29,7 +29,7 @@
 //! logs the group's state once and the levels and frame counts every few
 //! seconds.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 #[cfg(windows)]
 use std::sync::Condvar;
 use std::sync::Mutex;
@@ -171,6 +171,11 @@ impl Ring {
         }
     }
 
+    #[cfg(any(windows, test))]
+    fn take_dropped(&mut self) -> u64 {
+        std::mem::take(&mut self.dropped) + CONTENDED_DROPS.swap(0, Ordering::Relaxed)
+    }
+
     fn clear(&mut self) {
         self.start = 0;
         self.len = 0;
@@ -178,9 +183,26 @@ impl Ring {
 }
 
 static RING_STATE: Mutex<Option<Ring>> = Mutex::new(None);
+// Stereo frames lost by the mixer while the player holds the ring lock.
+static CONTENDED_DROPS: AtomicU64 = AtomicU64::new(0);
 
 fn lock() -> std::sync::MutexGuard<'static, Option<Ring>> {
     RING_STATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn push_capture(left: &[f32], right: &[f32]) {
+    // Losing a haptic frame is preferable to stalling the audio mixer.
+    let mut state = match RING_STATE.try_lock() {
+        Ok(state) => state,
+        Err(std::sync::TryLockError::Poisoned(err)) => err.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            CONTENDED_DROPS.fetch_add(left.len().min(right.len()) as u64, Ordering::Relaxed);
+            return;
+        }
+    };
+    if let Some(ring) = state.as_mut() {
+        ring.push(left, right);
+    }
 }
 
 /// Writes `frames` (stereo, before gain) into `out`, an interleaved buffer of
@@ -288,9 +310,7 @@ unsafe fn take(group: usize) {
         }
         let left = std::slice::from_raw_parts(left, FRAME);
         let right = std::slice::from_raw_parts(right, FRAME);
-        if let Some(ring) = lock().as_mut() {
-            ring.push(left, right);
-        }
+        push_capture(left, right);
     }
 }
 
@@ -759,6 +779,8 @@ mod player {
                     continue;
                 }
                 let want = (target - padding) as usize;
+                let report =
+                    LOG.load(Ordering::Relaxed) && logged.elapsed() >= Duration::from_secs(5);
                 let (got, stats) = {
                     let mut guard = lock();
                     let Some(ring) = guard.as_mut() else {
@@ -766,12 +788,13 @@ mod player {
                     };
                     ring.trim(BACKLOG);
                     let got = ring.pop_into(&mut frames[..want]);
-                    let stats = (ring.frames, ring.dropped, ring.peak);
-                    if LOG.load(Ordering::Relaxed) && logged.elapsed() >= Duration::from_secs(5) {
-                        ring.frames = 0;
-                        ring.dropped = 0;
-                        ring.peak = 0.0;
-                    }
+                    let stats = report.then(|| {
+                        (
+                            std::mem::take(&mut ring.frames),
+                            ring.take_dropped(),
+                            std::mem::take(&mut ring.peak),
+                        )
+                    });
                     (got, stats)
                 };
                 // Nothing to play: let the endpoint run dry (it plays silence)
@@ -794,12 +817,12 @@ mod player {
                 } else if padding == 0 {
                     starved += 1;
                 }
-                if LOG.load(Ordering::Relaxed) && logged.elapsed() >= Duration::from_secs(5) {
+                if let Some((mixer_frames, dropped, peak)) = stats {
                     let secs = logged.elapsed().as_secs_f32();
                     tracing::info!(
-                        mixer_frames_per_s = stats.0 as f32 / secs,
-                        dropped = stats.1,
-                        peak_db = 20.0 * stats.2.max(1e-9).log10(),
+                        mixer_frames_per_s = mixer_frames as f32 / secs,
+                        dropped,
+                        peak_db = 20.0 * peak.max(1e-9).log10(),
                         played_per_s = played as f32 / secs,
                         starved,
                         "haptics: levels"
@@ -969,5 +992,31 @@ mod tests {
         for junk in [None, Some(""), Some("x"), Some("NaN"), Some("inf")] {
             assert!(close(gain_from_text(junk), db(DEFAULT_GAIN_DB)), "{junk:?}");
         }
+    }
+
+    #[test]
+    fn capture_try_lock_counts_contended_drops_without_blocking() {
+        CONTENDED_DROPS.store(0, Ordering::Relaxed);
+        {
+            let mut busy = lock();
+            *busy = Some(Ring::new(8));
+            // Ring lock is held by the player thread: capture returns immediately
+            // and records min(left.len(), right.len()) dropped stereo frames.
+            push_capture(&[5.0; 3], &[6.0; 2]);
+            assert_eq!(CONTENDED_DROPS.load(Ordering::Relaxed), 2);
+            let ring = busy.as_mut().expect("ring installed");
+            ring.dropped = 3;
+            assert_eq!(ring.take_dropped(), 5);
+            assert_eq!(ring.take_dropped(), 0);
+        }
+        // Once released, capture pushes frames normally.
+        push_capture(&[0.25, -0.5], &[0.75, -1.0]);
+        let mut guard = lock();
+        let ring = guard.as_mut().expect("ring installed");
+        let mut out = [[0.0f32; 2]; 4];
+        assert_eq!(ring.pop_into(&mut out), 2);
+        assert_eq!(out[..2], [[0.25, 0.75], [-0.5, -1.0]]);
+        *guard = None;
+        CONTENDED_DROPS.store(0, Ordering::Relaxed);
     }
 }

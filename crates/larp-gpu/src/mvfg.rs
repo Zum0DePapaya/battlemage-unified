@@ -44,6 +44,28 @@ const SRVS: u32 = 6;
 /// Tables in our heap, used as a ring: each lasts until its list has run.
 const TABLES: u32 = 96;
 
+/// Reserve consecutive slots while keeping the cursor in the ring's own
+/// modulus. Wrapping a u32 counter instead would skip 32 of 96 slots.
+fn reserve_tables(next: &AtomicU32, count: u32) -> u32 {
+    debug_assert!(count <= TABLES);
+    next.fetch_update(Relaxed, Relaxed, |first| Some((first % TABLES + count) % TABLES))
+        .expect("the cursor update always supplies a value")
+        % TABLES
+}
+
+#[inline]
+fn table_slot(first: u32, k: usize) -> u32 {
+    debug_assert!(k <= TABLES as usize);
+    (first % TABLES + k as u32) % TABLES * TABLE
+}
+
+fn check_interface_outputs(count: usize) -> Result<(), String> {
+    if count > MOST as usize {
+        return Err(format!("{count} interface outputs exceed the MVFG maximum of {MOST}"));
+    }
+    Ok(())
+}
+
 /// The constants' 32-bit values (`Constants` in the shader).
 const CONSTANTS: u32 = 28;
 
@@ -533,7 +555,7 @@ impl Context {
         };
 
         // The tables: one per generated frame, alike but for the output.
-        let first = shared.next.fetch_add(count as u32, Relaxed);
+        let first = reserve_tables(&shared.next, count as u32);
         let srv = |resource: &ID3D12Resource, format: DXGI_FORMAT, at: D3D12_CPU_DESCRIPTOR_HANDLE| {
             let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: read_format(format),
@@ -559,9 +581,11 @@ impl Context {
             // SAFETY: a live resource.
             unsafe { r.GetDesc() }.Format
         };
-        let mut tables = Vec::with_capacity(count);
+        // At most MOST outputs per frame; keep descriptor handles on the stack.
+        let mut tables: [D3D12_GPU_DESCRIPTOR_HANDLE; MOST as usize] =
+            std::array::from_fn(|_| D3D12_GPU_DESCRIPTOR_HANDLE { ptr: 0 });
         for k in 0..count {
-            let slot = (first + k as u32) % TABLES * TABLE;
+            let slot = table_slot(first, k);
             let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: shared.cpu + ((slot + at) * shared.step) as usize };
             srv(&history.picture, f.format, cpu(0));
             srv(f.picture, f.format, cpu(1));
@@ -587,7 +611,7 @@ impl Context {
                 uav_tex(level, DXGI_FORMAT_R16G16B16A16_FLOAT, cpu(8 + l as u32));
             }
             uav_tex(&f.outputs[k], write_format(f.format), cpu(15));
-            tables.push(D3D12_GPU_DESCRIPTOR_HANDLE { ptr: shared.gpu + u64::from(slot * shared.step) });
+            tables[k] = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: shared.gpu + u64::from(slot * shared.step) };
         }
 
         let groups = |s: [u32; 2]| (s[0].div_ceil(8), s[1].div_ceil(8));
@@ -615,7 +639,7 @@ impl Context {
             if !show_b {
                 dispatch(PREP, tables[0], &base, f.motion.render);
             }
-            for (k, &table) in tables.iter().enumerate() {
+            for (k, table) in tables.into_iter().take(count).enumerate() {
                 let mut c = base;
                 c.t = (k + 1) as f32 / (count + 1) as f32;
                 if !show_b {
@@ -685,6 +709,7 @@ pub(crate) fn interface(
             a.Width, a.Height, a.Format.0, b.Width, b.Height, b.Format.0
         ));
     }
+    check_interface_outputs(outputs.len())?;
     if outputs.is_empty() {
         return Ok(());
     }
@@ -696,7 +721,7 @@ pub(crate) fn interface(
     }
     let constants = Constants { osz: size, flags, ..Default::default() };
     // One table a frame: t0 the picture, t1 the one without the interface, u9 the frame; the pass reads no other.
-    let first = shared.next.fetch_add(outputs.len() as u32, Relaxed);
+    let first = reserve_tables(&shared.next, outputs.len() as u32);
     let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: read_format(format),
         ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
@@ -710,9 +735,11 @@ pub(crate) fn interface(
         ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
         Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 } },
     };
-    let mut tables = Vec::with_capacity(outputs.len());
+    // The interface pass has the same output bound; avoid a heap allocation per frame.
+    let mut tables: [D3D12_GPU_DESCRIPTOR_HANDLE; MOST as usize] =
+        std::array::from_fn(|_| D3D12_GPU_DESCRIPTOR_HANDLE { ptr: 0 });
     for (k, output) in outputs.iter().enumerate() {
-        let slot = (first + k as u32) % TABLES * TABLE;
+        let slot = table_slot(first, k);
         let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: shared.cpu + ((slot + at) * shared.step) as usize };
         // SAFETY: live resources and slots of our heap.
         unsafe {
@@ -720,7 +747,7 @@ pub(crate) fn interface(
             device.CreateShaderResourceView(hudless, Some(&srv), cpu(1));
             device.CreateUnorderedAccessView(output, None::<&ID3D12Resource>, Some(&uav), cpu(15));
         }
-        tables.push(D3D12_GPU_DESCRIPTOR_HANDLE { ptr: shared.gpu + u64::from(slot * shared.step) });
+        tables[k] = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: shared.gpu + u64::from(slot * shared.step) };
     }
     let all_uav = D3D12_RESOURCE_BARRIER {
         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
@@ -738,7 +765,7 @@ pub(crate) fn interface(
         list.SetComputeRootSignature(&shared.root);
         list.SetPipelineState(&shared.pipelines[INTERFACE]);
         list.SetComputeRoot32BitConstants(0, CONSTANTS, (&constants as *const Constants).cast(), 0);
-        for table in tables {
+        for table in tables.into_iter().take(outputs.len()) {
             list.SetComputeRootDescriptorTable(1, table);
             list.Dispatch(size[0].div_ceil(8), size[1].div_ceil(8), 1);
         }
@@ -846,5 +873,30 @@ mod tests {
         // Non-finite jitter is safely ignored.
         let bad = MotionGrid::new(render, render, scale, [f32::NAN, 0.25], true, false);
         assert_eq!(jitter_bias(&before, &bad), [0.0, 0.0]);
+    }
+
+    #[test]
+    fn descriptor_table_slots_wrap_at_ring_and_u32_boundaries() {
+        assert_eq!(table_slot(TABLES - 1, 1), 0);
+        assert_eq!(table_slot(u32::MAX, 1), 64 * TABLE);
+        assert_eq!(table_slot(0, TABLES as usize), 0);
+        assert_eq!(table_slot(7, 0), 7 * TABLE);
+
+        // At the old counter's u32 wrap boundary, reserving 64 then 32 must stay
+        // disjoint across all 96 ring slots and land cleanly back at cursor 0.
+        let next = AtomicU32::new(u32::MAX - 63);
+        let occupied = reserve_tables(&next, 64);
+        let remaining = reserve_tables(&next, 32);
+        for k in 0..32 {
+            let slot = table_slot(remaining, k);
+            assert!((0..64).all(|j| table_slot(occupied, j) != slot));
+        }
+        assert_eq!(next.load(Relaxed), 0);
+        assert_eq!(reserve_tables(&next, MOST), 0);
+        assert_eq!(next.load(Relaxed), MOST);
+
+        assert!(check_interface_outputs(0).is_ok());
+        assert!(check_interface_outputs(MOST as usize).is_ok());
+        assert!(check_interface_outputs(MOST as usize + 1).is_err());
     }
 }

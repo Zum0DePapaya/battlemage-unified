@@ -656,13 +656,11 @@ pub(crate) fn take() -> Vec<Op> {
     std::mem::take(&mut *g)
 }
 
-/// Inspects queued ops under `OPS`'s lock without removing them
+/// Inspects the queued ops slice under `OPS`'s lock without removing them
 /// (`Host::mips_early_send`).
-pub(crate) fn peek_ops(mut f: impl FnMut(&Op)) {
+pub(crate) fn peek_ops_slice<R>(f: impl FnOnce(&[Op]) -> R) -> R {
     let g = OPS.lock().unwrap_or_else(|e| e.into_inner());
-    for op in g.iter() {
-        f(op);
-    }
+    f(&g)
 }
 
 /// The record of `handle`, or the premise its use breaks: not of a

@@ -1042,7 +1042,10 @@ impl Lanes {
         let clock = self.clock;
         let staged = self.staged;
         let staging = self.staging;
-        let key = |l: &Lane, seq: u64| (clock[l.class], l.class, l.clock, seq);
+        let key = |l: &Lane, seq: u64| {
+            let lane_clock = if l.class == 3 { 0 } else { l.clock };
+            (clock[l.class], l.class, lane_clock, seq)
+        };
         let fits = |bytes: u64| staged == 0 || staged.saturating_add(bytes) <= staging;
 
         let (winner_id, winner_seq, winner_staging, winner_class, winner_urgent, debt_active) =
@@ -2640,6 +2643,46 @@ mod queue_tests {
         let realtime = lanes.start().expect("real-time request starts next");
         assert_eq!(realtime.lane, 3);
         lanes.finish(&realtime, Ok(()));
+    }
+
+    #[test]
+    fn realtime_lanes_drain_fifo_by_submission_sequence() {
+        let mut lanes = test_lanes(32 << 20);
+        lanes.lanes.insert(1, Lane::new(2, 8));
+        lanes.lanes.insert(2, Lane::new(2, 8));
+        // Submit two reads on lane 1 (seq 0, 1) before one read on lane 2 (seq 2).
+        // Under WRR lane clocks, finishing seq 0 raised lane 1's lane clock and let
+        // newer lane 2 cut ahead of older lane 1; realtime (class 3) must drain FIFO.
+        push_read(&mut lanes, 1, 2 << 20);
+        push_read(&mut lanes, 1, 2 << 20);
+        push_read(&mut lanes, 2, 2 << 20);
+
+        let first = lanes.start().expect("seq 0 starts");
+        assert_eq!((first.lane, first.seq), (1, 0));
+        lanes.finish(&first, Ok(()));
+
+        let second = lanes.start().expect("seq 1 starts before newer lane 2");
+        assert_eq!((second.lane, second.seq), (1, 1));
+        lanes.finish(&second, Ok(()));
+
+        let third = lanes.start().expect("seq 2 starts last");
+        assert_eq!((third.lane, third.seq), (2, 2));
+        lanes.finish(&third, Ok(()));
+
+        // Non-realtime classes (e.g., high = class 2) retain per-lane WRR fairness.
+        let mut high = test_lanes(32 << 20);
+        high.lanes.insert(1, Lane::new(1, 8));
+        high.lanes.insert(2, Lane::new(1, 8));
+        push_read(&mut high, 1, 2 << 20);
+        push_read(&mut high, 1, 2 << 20);
+        push_read(&mut high, 2, 2 << 20);
+
+        let a = high.start().expect("high lane 1 first");
+        assert_eq!(a.lane, 1);
+        high.finish(&a, Ok(()));
+        let b = high.start().expect("high lane 2 gets WRR turn");
+        assert_eq!(b.lane, 2);
+        high.finish(&b, Ok(()));
     }
 
     #[test]
