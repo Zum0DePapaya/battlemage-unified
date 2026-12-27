@@ -1443,6 +1443,18 @@ fn early_out_continuation(p: &Program, b: usize) -> Option<usize> {
 /// That leaves out most of the skips of the title's large lighting programs, whose bodies
 /// are then code every lane runs.
 pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
+    without_skips_keeping(p, deep, &[], false)
+}
+
+/// [`without_skips`], keeping any branch whose closing machine PC is listed in `keep_pcs`
+/// (and optionally preserving early-out branches when `keep_early_outs` is true).
+/// Never relaxes the stall guard.
+pub(crate) fn without_skips_keeping(
+    p: &Program,
+    deep: bool,
+    keep_pcs: &[usize],
+    keep_early_outs: bool,
+) -> Option<Program> {
     let n = p.blocks.len();
     // Scalars moved from register to register (a scalar the compiler parked in a VGPR lane
     // comes back by such a move, `unspill`) are the value they copy.
@@ -1736,8 +1748,17 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
             let Exit::Branch { taken, not_taken } = p.blocks[b].exit else {
                 return None;
             };
+            if !keep_pcs.is_empty()
+                && p.blocks[b]
+                    .insts
+                    .last()
+                    .is_some_and(|i| keep_pcs.contains(&i.machine.offset))
+            {
+                return None;
+            }
+            let early = if keep_early_outs { None } else { early_out_continuation(p, b) };
             let skip = || is_mark(p, b) && skipped(b, taken, not_taken).is_some();
-            let next = early_out_continuation(p, b).or_else(|| skip().then_some(not_taken))?;
+            let next = early.or_else(|| skip().then_some(not_taken))?;
             Some((b, next))
         })
         .collect();

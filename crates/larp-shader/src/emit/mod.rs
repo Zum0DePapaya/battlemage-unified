@@ -882,6 +882,8 @@ fn emit_forms(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
+    #[cfg(test)]
+    ROUTING_TRACE.with(|t| *t.borrow_mut() = RoutingTrace::default());
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
     lower::take_live_quads();
@@ -904,21 +906,35 @@ fn emit_forms(
             return local.map(|(shader, _)| shader);
         }
     }
-    // Native Windows Intel (`f0c91b4d2578f5bf` only): try pinned Wave32 lane-pairs first;
-    // on refusal or non-Wave32 width, fall back cleanly to the normal lowering path.
+    // Native Windows Intel (`f0c91b4d2578f5bf` only) or native Windows Xe-HPG
+    // (`b7953a05b189dfc1` only, exact hash + FNV + Wave64 CS 8x8x1): try pinned Wave32
+    // lane-pairs first; on refusal or non-Wave32 width, fall back cleanly to the normal
+    // lowering path (`Rule::WaveWideMade` for `b7953a05b189dfc1`).
     if by_hash::intel_pairs_first(
         &c.digest,
         native.stage,
         native.wave64,
         host_uses_wave32(),
         lower::host_intel_windows(),
-    ) {
+    ) || by_hash::xe_hpg_b795_pairs_match(by_hash::hash(c), native, host_uses_wave32())
+    {
         let paired = lane_pairs(c, native, p);
         if matches!(&paired, Ok((_, Some(32)))) {
+            #[cfg(test)]
+            record_win(
+                if by_hash::hash(c) == by_hash::XE_HPG_B795_HASH {
+                    "xe_hpg_b795_lane_pairs"
+                } else {
+                    "intel_pairs_first"
+                },
+                p,
+            );
             return paired.map(|(shader, _)| shader);
         }
     }
     let original = emit_program(c, native, p, st, io, res);
+    #[cfg(test)]
+    record_original(&original, by_hash::rule(c));
     // A console wave64 compute program on a host that runs the console's waves (64 lanes,
     // AMD) refused where not every lane runs: once more without its early-outs, then
     // without its skips, as the 32-lane forms below do. Only for programs that do not
@@ -959,6 +975,8 @@ fn emit_forms(
         if by_hash::rule(c) == Some(by_hash::Rule::LanePairs) {
             let paired = lane_pairs(c, native, p);
             if done(&paired) {
+                #[cfg(test)]
+                record_win("rule_lane_pairs", p);
                 return paired.map(|(shader, _)| shader);
             }
         }
@@ -989,6 +1007,8 @@ fn emit_forms(
         if by_hash::rule(c) == Some(by_hash::Rule::WaveWide) {
             let again = widen(c, native, p, false, Some((st, io, res)));
             if done(&again) {
+                #[cfg(test)]
+                record_win("rule_wave_wide", p);
                 return again.map(|(shader, _)| shader);
             }
         }
@@ -1000,14 +1020,30 @@ fn emit_forms(
         if by_hash::rule(c) == Some(by_hash::Rule::WaveWideMade) {
             let again = lower::with_made(|| widen(c, native, p, false, Some((st, io, res))));
             if done(&again) {
+                #[cfg(test)]
+                record_win("rule_wave_wide_made", p);
                 return again.map(|(shader, _)| shader);
             }
         }
+        // Native Windows Xe-HPG `6f225b641c5b0708` guarded deep control-flow path (`W8G-1`):
+        // preserve the empty-mask guards (`2ea4`, `4d24`, `512c`/`51b4`, `55ac`/`5650` and
+        // enclosing skips `0494`, `2bec`, `4e4c`), widen surviving lane-dependent guards +
+        // `48c4` closed over divergent parents, and prove converged `2f58`/`3018`/`4d94`/`4d98`
+        // exchanges with pinned WaveSize(32) and zero divergent group sync. Fail closed to
+        // HEAD fallback on any PC/key/proof mismatch. Never relax `ir::stall_guard_off`.
+        if !ir::stall_guard_off()
+            && by_hash::xe_hpg_6f22_guard_match(by_hash::hash(c), native, host_uses_wave32())
+            && let Some(shader) = xe_hpg_6f22_guarded_deep(c, native, p)
+        {
+            return Ok(shader);
+        }
         let forms = [form(ir::without_early_outs(p)), form(ir::without_skips(p, false))];
-        for f in &forms {
+        for (_idx, f) in forms.iter().enumerate() {
             if let Some((p, st, io, res)) = f {
                 let again = emit_program(c, native, p, st, io, res);
                 if done(&again) {
+                    #[cfg(test)]
+                    record_win(if _idx == 0 { "without_early_outs" } else { "without_skips_shallow" }, p);
                     return again.map(|(shader, _)| shader);
                 }
             }
@@ -1027,6 +1063,8 @@ fn emit_forms(
                 if let Some((p, st, io, res)) = &*deep {
                     let again = emit_program(c, native, p, st, io, res);
                     if done(&again) {
+                        #[cfg(test)]
+                        record_win("without_skips_deep", p);
                         return again.map(|(shader, _)| shader);
                     }
                 }
@@ -1038,6 +1076,8 @@ fn emit_forms(
                 if by_hash::rule(c) == Some(by_hash::Rule::ConsoleBranches) {
                     let again = lower::with_console_branches(|| widen(c, native, p, true, None));
                     if done(&again) {
+                        #[cfg(test)]
+                        record_win("rule_console_branches", p);
                         return again.map(|(shader, _)| shader);
                     }
                 }
@@ -1055,15 +1095,27 @@ fn emit_forms(
             if idiom(p, st) == exact {
                 let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
                 if done(&local) {
+                    #[cfg(test)]
+                    record_win(if exact { "local_idiom_original" } else { "local_non_idiom_original" }, p);
                     return local.map(|(shader, _)| shader);
                 }
             }
-            for f in &forms {
+            for (_idx, f) in forms.iter().enumerate() {
                 if let Some((p, st, io, res)) = f
                     && idiom(p, st) == exact
                 {
                     let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
                     if done(&local) {
+                        #[cfg(test)]
+                        record_win(
+                            match (exact, _idx) {
+                                (true, 0) => "local_idiom_early",
+                                (true, _) => "local_idiom_shallow",
+                                (false, 0) => "local_non_idiom_early",
+                                (false, _) => "local_non_idiom_shallow",
+                            },
+                            p,
+                        );
                         return local.map(|(shader, _)| shader);
                     }
                 }
@@ -1071,16 +1123,20 @@ fn emit_forms(
         }
         if !exact_only {
             // Last: every mask and lane read per host wave.
-            for f in &forms {
+            for (_idx, f) in forms.iter().enumerate() {
                 if let Some((p, st, io, res)) = f {
                     let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
                     if done(&local) {
+                        #[cfg(test)]
+                        record_win(if _idx == 0 { "local_any_early" } else { "local_any_shallow" }, p);
                         return local.map(|(shader, _)| shader);
                     }
                 }
             }
             let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
             if done(&local) {
+                #[cfg(test)]
+                record_win("local_any_original", p);
                 return local.map(|(shader, _)| shader);
             }
         }
@@ -1096,15 +1152,17 @@ fn emit_forms(
         // 32 lanes.
         let deep = deep.get_or_insert_with(|| form(ir::without_skips(p, true)));
         let bases = [
-            deep.as_ref().map(|f| &f.0),
-            forms[1].as_ref().map(|f| &f.0),
-            forms[0].as_ref().map(|f| &f.0),
-            Some(p),
+            deep.as_ref().map(|f| ("final_widen_deep", &f.0)),
+            forms[1].as_ref().map(|f| ("final_widen_shallow", &f.0)),
+            forms[0].as_ref().map(|f| ("final_widen_early", &f.0)),
+            Some(("final_widen_original", p)),
         ];
-        if let Some(base) = bases.into_iter().flatten().next() {
+        if let Some((_label, base)) = bases.into_iter().flatten().next() {
             let first = std::ptr::eq(base, p).then_some((st, io, res));
             let again = widen(c, native, base, false, first);
             if done(&again) {
+                #[cfg(test)]
+                record_win(_label, base);
                 return again.map(|(shader, _)| shader);
             }
         }
@@ -1178,9 +1236,63 @@ fn emit_forms(
 }
 
 #[cfg(test)]
+#[derive(Debug, Default, Clone)]
+struct RoutingTrace {
+    rule: Option<by_hash::Rule>,
+    original: String,
+    winning_form: &'static str,
+    stripped_pcs: Vec<usize>,
+    widened_pcs: Vec<usize>,
+}
+
+#[cfg(test)]
 thread_local! {
     /// How many branches the last [`widen`] on this thread took wave-wide, for tests.
     pub(super) static WIDENED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static ROUTING_TRACE: std::cell::RefCell<RoutingTrace> =
+        std::cell::RefCell::new(RoutingTrace::default());
+}
+
+#[cfg(test)]
+fn record_original(r: &Result<(HostShader, Option<u32>), ShaderError>, rule: Option<by_hash::Rule>) {
+    let original = match r {
+        Ok((_, w)) => format!("Ok(wave={w:?})"),
+        Err(e) => format!("Err({e})"),
+    };
+    ROUTING_TRACE.with(|t| {
+        let mut t = t.borrow_mut();
+        t.rule = rule;
+        t.original = original;
+        t.winning_form = "original";
+        t.stripped_pcs.clear();
+        t.widened_pcs.clear();
+    });
+}
+
+#[cfg(test)]
+fn record_win(form: &'static str, p: &ir::Program) {
+    let mut pcs: Vec<usize> = ir::left(p)
+        .into_iter()
+        .filter_map(|l| p.blocks.get(l.block)?.insts.last().map(|i| i.machine.offset))
+        .collect();
+    pcs.sort_unstable();
+    ROUTING_TRACE.with(|t| {
+        let mut t = t.borrow_mut();
+        t.winning_form = form;
+        t.stripped_pcs = pcs;
+    });
+}
+
+#[cfg(test)]
+fn record_widened_pcs(p: &ir::Program, wide: &std::collections::HashSet<usize>) {
+    let mut pcs: Vec<usize> = wide
+        .iter()
+        .filter_map(|&b| p.blocks.get(b)?.insts.last().map(|i| i.machine.offset))
+        .collect();
+    pcs.sort_unstable();
+    ROUTING_TRACE.with(|t| {
+        t.borrow_mut().widened_pcs = pcs;
+    });
 }
 
 /// `p` (a console wave64 compute program on a host of 32-lane waves) with the per-lane
@@ -1220,6 +1332,20 @@ fn widen_with(
     initial_wide: Vec<usize>,
     first: Option<(&structure::Structured, &io::Io, &resource::Resources)>,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
+    widen_with_structured(c, native, p, per_lane_resources, initial_wide, first)
+        .map(|(shader, wave, _)| (shader, wave))
+}
+
+/// [`widen_with`], also returning the final widened [`structure::Structured`] when emission
+/// succeeds so guarded callers can verify convergence and zero divergent group sync.
+fn widen_with_structured(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    per_lane_resources: bool,
+    initial_wide: Vec<usize>,
+    first: Option<(&structure::Structured, &io::Io, &resource::Resources)>,
+) -> Result<(HostShader, Option<u32>, Option<structure::Structured>), ShaderError> {
     const NOT: ShaderError = ShaderError::Unsupported {
         offset: 0,
         what: "wave-wide branches in a thread group of several console waves",
@@ -1240,20 +1366,22 @@ fn widen_with(
     // (a first round with no branch wide is `structure(p)`: the caller's, when it has it)
     let mut first = first.filter(|_| !per_lane_resources && wide.is_empty());
     loop {
-        let (made_st, made_io, tracked);
+        let mut owned_st: Option<structure::Structured> = None;
+        let (made_io, tracked);
         let (st, io, res) = match first.take() {
             Some(f) => f,
             None => {
-                made_st = structure::structure_wide(p, &wide)?;
+                owned_st = Some(structure::structure_wide(p, &wide)?);
                 made_io = io::raise(p, native)?;
+                let st_ref = owned_st.as_ref().expect("set above");
                 let res = match &per_lane {
                     Some(res) => res,
                     None => {
-                        tracked = resource::track(p, &native.layout, native.stage, Some(&made_st))?;
+                        tracked = resource::track(p, &native.layout, native.stage, Some(st_ref))?;
                         &tracked
                     }
                 };
-                (&made_st, &made_io, res)
+                (st_ref, &made_io, res)
             }
         };
         lower::take_needs();
@@ -1279,8 +1407,11 @@ fn widen_with(
                 }
             }
             #[cfg(test)]
-            WIDENED.set(wide.len());
-            return r;
+            {
+                WIDENED.set(wide.len());
+                record_widened_pcs(p, &wide);
+            }
+            return r.map(|(shader, wave)| (shader, wave, owned_st));
         }
         let more: Vec<usize> = lower::branches_around_of(p, st, res, &needs)
             .unwrap_or_default()
@@ -1289,11 +1420,146 @@ fn widen_with(
             .collect();
         if more.is_empty() {
             #[cfg(test)]
-            WIDENED.set(wide.len());
-            return r;
+            {
+                WIDENED.set(wide.len());
+                record_widened_pcs(p, &wide);
+            }
+            return r.map(|(shader, wave)| (shader, wave, owned_st));
         }
         wide.extend(more);
     }
+}
+
+/// Kept guard branches and enclosing skips for `6f225b641c5b0708` on native Windows Xe-HPG.
+const XE_HPG_6F22_KEEP_PCS: &[usize] = &[
+    0x0494, 0x2bec, 0x2ea4, 0x4d24, 0x4e4c, 0x512c, 0x51b4, 0x55ac, 0x5650,
+];
+/// Required loop-exit predicate PC to widen alongside surviving lane-dependent entry guards.
+const XE_HPG_6F22_EXIT_PC: usize = 0x48c4;
+/// Required `v_readfirstlane_b32` exchange sites that must be converged (`all_lanes == true`).
+const XE_HPG_6F22_EXCHANGE_PCS: &[usize] = &[0x2f58, 0x3018, 0x4d94, 0x4d98];
+
+/// Resolves a unique `Exit::Branch` block whose closing instruction sits at machine `pc`.
+fn find_unique_branch_block(p: &ir::Program, pc: usize) -> Option<usize> {
+    let mut found = None;
+    for (b, blk) in p.blocks.iter().enumerate() {
+        if matches!(blk.exit, ir::Exit::Branch { .. })
+            && blk.insts.last().is_some_and(|i| i.machine.offset == pc)
+        {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(b);
+        }
+    }
+    found
+}
+
+/// Resolves a unique block containing an instruction `op_name` at machine `pc`.
+fn find_unique_inst_block(p: &ir::Program, pc: usize, op_name: &str) -> Option<usize> {
+    let mut found = None;
+    for (b, blk) in p.blocks.iter().enumerate() {
+        for inst in &blk.insts {
+            if inst.machine.offset == pc {
+                if inst.name() != op_name || found.is_some() {
+                    return None;
+                }
+                found = Some(b);
+            }
+        }
+    }
+    found
+}
+
+/// Guarded deep control-flow lowering for `6f225b641c5b0708` on native Windows Xe-HPG:
+/// preserves `2ea4`/`4d24`/`512c`/`51b4`/`55ac`/`5650` and enclosing skips `0494`/`2bec`/`4e4c`
+/// plus early exits (with `ir::with_gone(true)` tracking any remaining stripped marks), widens
+/// surviving lane-dependent guards + `48c4` closed over divergent parents, and verifies:
+/// - unique machine PC resolution on the rebuilt CFG;
+/// - converged (`all_lanes == true`) `2f58`/`3018`/`4d94`/`4d98` exchanges (no half-local shortcut);
+/// - zero divergent group sync (every widened branch and barrier lies in an `all_lanes` block);
+/// - pinned `WaveSize(32)`.
+/// Fails closed (`None`) on any proof, PC, structure, resource, or emission mismatch.
+fn xe_hpg_6f22_guarded_deep(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+) -> Option<HostShader> {
+    ir::with_gone(true, || {
+        let dp = ir::without_skips_keeping(p, true, XE_HPG_6F22_KEEP_PCS, true)?;
+        let mut keep_blocks = Vec::with_capacity(XE_HPG_6F22_KEEP_PCS.len());
+        for &pc in XE_HPG_6F22_KEEP_PCS {
+            keep_blocks.push((pc, find_unique_branch_block(&dp, pc)?));
+        }
+        let exit_48c4 = find_unique_branch_block(&dp, XE_HPG_6F22_EXIT_PC)?;
+        let mut exchange_blocks = Vec::with_capacity(XE_HPG_6F22_EXCHANGE_PCS.len());
+        for &pc in XE_HPG_6F22_EXCHANGE_PCS {
+            exchange_blocks.push(find_unique_inst_block(&dp, pc, "v_readfirstlane_b32")?);
+        }
+
+        let per_lane_st = structure::structure(&dp).ok()?;
+        let per_lane_res = resource::track(&dp, &native.layout, native.stage, Some(&per_lane_st)).ok()?;
+        let is_lane_dep = |b: usize| per_lane_st.wave_any.get(b).copied().flatten().is_some();
+
+        // Critical guards `2ea4`, `4d24`, and loop exit `48c4` must remain lane-dependent.
+        for &(pc, b) in &keep_blocks {
+            if matches!(pc, 0x2ea4 | 0x4d24) && !is_lane_dep(b) {
+                return None;
+            }
+        }
+        if !is_lane_dep(exit_48c4) {
+            return None;
+        }
+
+        let mut seed: std::collections::HashSet<usize> = keep_blocks
+            .iter()
+            .filter_map(|&(_, b)| is_lane_dep(b).then_some(b))
+            .collect();
+        seed.insert(exit_48c4);
+        seed.extend(lower::branches_around_of(&dp, &per_lane_st, &per_lane_res, &exchange_blocks)?);
+
+        // Close over all enclosing divergent parents so no widened branch sits under a
+        // non-wide divergent branch (zero divergent group sync).
+        loop {
+            let cur: Vec<usize> = seed.iter().copied().collect();
+            let parents = lower::branches_around_of(&dp, &per_lane_st, &per_lane_res, &cur)?;
+            let before = seed.len();
+            seed.extend(parents);
+            if seed.len() == before {
+                break;
+            }
+        }
+        let mut initial_wide: Vec<usize> = seed.into_iter().collect();
+        initial_wide.sort_unstable();
+
+        let (shader, wave, final_st) =
+            widen_with_structured(c, native, &dp, false, initial_wide, None).ok()?;
+        if wave != Some(32) {
+            return None;
+        }
+        let final_st = final_st?;
+        let all = lower::all_lane_blocks(&final_st)?;
+
+        // Every required exchange site must run with all lanes converged (no half-local shortcut).
+        if !exchange_blocks.iter().all(|&b| all.get(b).copied().unwrap_or(false)) {
+            return None;
+        }
+        // Zero divergent group sync: every widened branch and any native `s_barrier` must lie
+        // in an all-lane block.
+        if !final_st.wide.iter().all(|&b| all.get(b).copied().unwrap_or(false)) {
+            return None;
+        }
+        if dp.blocks.iter().enumerate().any(|(b, blk)| {
+            !all.get(b).copied().unwrap_or(false)
+                && blk.insts.iter().any(|i| i.name() == "s_barrier")
+        }) {
+            return None;
+        }
+
+        #[cfg(test)]
+        record_win("xe_hpg_6f22_guarded_deep", &dp);
+        Some(shader)
+    })
 }
 
 /// The bits of a corner's vertex index in a mesh primitive export. The hardware's export
@@ -2006,5 +2272,258 @@ mod no_live_quads_tests {
         let fallback = emit_forms(&container, &lds_refused, &p2, &st2, &io2, &res2)
             .expect("lane_pairs refusal must fall back cleanly to normal path");
         assert!(!fallback.dxil.is_empty());
+    }
+
+    #[test]
+    fn w8g_step1_alchemist_routing_trace() {
+        use super::{ROUTING_TRACE, by_hash, lower, translate};
+        use crate::ir;
+        const H_6F22: u64 = 0x6f22_5b64_1c5b_0708;
+        const FNV_6F22: u64 = 0x8ea4_3934_218a_8a8f;
+        const H_B795: u64 = 0xb795_3a05_b189_dfc1;
+        const FNV_B795: u64 = 0x1ab7_edd3_93fe_aa76;
+
+        let corpus = std::path::Path::new(r"D:\Runners\test-v0.5\cache\pipelines\created-shaders.bin");
+        if !corpus.is_file() {
+            eprintln!("w8g_step1: skipping (corpus not present at {})", corpus.display());
+            return;
+        }
+        let data = std::fs::read(corpus).expect("read created-shaders.bin");
+        assert!(data.starts_with(b"VICPSHD1"), "unexpected corpus magic");
+        let mut found_6f22: Option<Vec<u8>> = None;
+        let mut found_b795: Option<Vec<u8>> = None;
+        let mut off = 8usize;
+        while off + 4 <= data.len() {
+            let len = u32::from_le_bytes(data[off..off + 4].try_into().unwrap()) as usize;
+            off += 4;
+            if off + len > data.len() {
+                break;
+            }
+            let payload = &data[off..off + len];
+            off += len;
+            let h = blake3::hash(payload);
+            let id = u64::from_be_bytes(h.as_bytes()[..8].try_into().unwrap());
+            if id == H_6F22 && found_6f22.is_none() {
+                found_6f22 = Some(payload.to_vec());
+            } else if id == H_B795 && found_b795.is_none() {
+                found_b795 = Some(payload.to_vec());
+            }
+            if found_6f22.is_some() && found_b795.is_some() {
+                break;
+            }
+        }
+        let bytes_6f22 = found_6f22.expect("6f225b641c5b0708 not in corpus");
+        let bytes_b795 = found_b795.expect("b7953a05b189dfc1 not in corpus");
+
+        struct Reset {
+            amd: Option<bool>,
+            amd_win: Option<bool>,
+            intel_win: Option<bool>,
+            xe_hpg: Option<bool>,
+            min_wave: Option<u32>,
+            wave32: Option<bool>,
+            forms: Option<u32>,
+        }
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                lower::TEST_HOST_AMD.set(self.amd);
+                lower::TEST_HOST_AMD_WINDOWS.set(self.amd_win);
+                lower::TEST_HOST_INTEL_WINDOWS.set(self.intel_win);
+                lower::TEST_HOST_INTEL_XE_HPG.set(self.xe_hpg);
+                lower::TEST_HOST_MIN_WAVE.set(self.min_wave);
+                lower::TEST_HOST_WAVE32.set(self.wave32);
+                lower::TEST_INTEL_FORMS.set(self.forms);
+            }
+        }
+        let intel_hpg_forms = lower::INTEL_COMMITTED_GUARD
+            | lower::INTEL_TABLE_ATOMICS
+            | lower::INTEL_RAY_ORDERED
+            | lower::INTEL_LDS_WAVE_FENCE
+            | lower::INTEL_LDS_WAVE_FENCE_COALESCED
+            | lower::INTEL_EXACT_F16
+            | lower::INTEL_PERM_UBFE
+            | lower::INTEL_WAVE64_BALLOT_CACHE
+            | lower::INTEL_KEEP_OLD
+            | lower::INTEL_SCALAR_LOAD_FUSE
+            | lower::INTEL_RAW_LOAD_FUSE
+            | lower::INTEL_BOUNDED_BIAS;
+        let _r = Reset {
+            amd: lower::TEST_HOST_AMD.replace(Some(false)),
+            amd_win: lower::TEST_HOST_AMD_WINDOWS.replace(Some(false)),
+            intel_win: lower::TEST_HOST_INTEL_WINDOWS.replace(Some(true)),
+            xe_hpg: lower::TEST_HOST_INTEL_XE_HPG.replace(Some(true)),
+            min_wave: lower::TEST_HOST_MIN_WAVE.replace(Some(8)),
+            wave32: lower::TEST_HOST_WAVE32.replace(Some(true)),
+            forms: lower::TEST_INTEL_FORMS.replace(Some(intel_hpg_forms)),
+        };
+
+        for (label, bytes, exp_hash, exp_fnv) in [
+            ("6f225b641c5b0708", &bytes_6f22, H_6F22, FNV_6F22),
+            ("b7953a05b189dfc1", &bytes_b795, H_B795, FNV_B795),
+        ] {
+            let c = Container::parse(bytes).expect("parse container");
+            assert_eq!(by_hash::hash(&c), exp_hash);
+            let native = super::translated_program(&c).expect("native");
+            assert_eq!(by_hash::code_key(&native.code), exp_fnv);
+            let p_orig = crate::spill::build(&native).expect("ir");
+            let orig_branches: std::collections::BTreeMap<usize, &'static str> = p_orig
+                .blocks
+                .iter()
+                .filter(|b| matches!(b.exit, ir::Exit::Branch { .. }))
+                .filter_map(|b| b.insts.last().map(|i| (i.machine.offset, i.name())))
+                .collect();
+            let deep_removed: Vec<String> = if let Some(dp) = ir::without_skips(&p_orig, true) {
+                let kept: std::collections::HashSet<usize> = dp
+                    .blocks
+                    .iter()
+                    .filter(|b| matches!(b.exit, ir::Exit::Branch { .. }))
+                    .filter_map(|b| b.insts.last().map(|i| i.machine.offset))
+                    .collect();
+                orig_branches
+                    .iter()
+                    .filter(|(pc, _)| !kept.contains(pc))
+                    .map(|(pc, name)| format!("{pc:#x}({name})"))
+                    .collect()
+            } else {
+                vec!["<none>".to_owned()]
+            };
+
+            let out = translate(bytes).expect("translate");
+            let trace = ROUTING_TRACE.with(|t| t.borrow().clone());
+            let wave = lower::dxil_wave_tag(&out.dxil);
+            let bars = lower::dxil_call_tail(&out.dxil, b"dx.op.barrier", 6);
+            let b8 = bars.iter().filter(|&&(op, m)| op == 80 && m == 8).count();
+            let b9 = bars.iter().filter(|&&(op, m)| op == 80 && m == 9).count();
+            let stripped_hex: Vec<String> = trace.stripped_pcs.iter().map(|pc| format!("{pc:#x}")).collect();
+            let widened_hex: Vec<String> = trace.widened_pcs.iter().map(|pc| format!("{pc:#x}")).collect();
+            eprintln!(
+                "TRACE {label}: code_len={} fnv={:#x} rule={:?} original={} win={} wave={wave:?} b8={b8} b9={b9} dxil_len={} stripped_marks={stripped_hex:?} widened={widened_hex:?}\n  deep_removed={deep_removed:?}",
+                native.code.len(),
+                by_hash::code_key(&native.code),
+                trace.rule,
+                trace.original,
+                trace.winning_form,
+                out.dxil.len(),
+            );
+            if exp_hash == H_6F22 {
+                assert_eq!(
+                    trace.winning_form, "xe_hpg_6f22_guarded_deep",
+                    "6f22 on Xe-HPG must win guarded deep control-flow path"
+                );
+                assert_eq!(wave, Some(32), "6f22 on Xe-HPG must pin WaveSize(32)");
+                for &req_pc in &[0x0494usize, 0x2bec, 0x2ea4, 0x48c4, 0x4d24, 0x4e4c, 0x512c, 0x51b4, 0x55ac, 0x5650] {
+                    assert!(
+                        trace.widened_pcs.contains(&req_pc),
+                        "6f22 on Xe-HPG must preserve and widen {req_pc:#x}: {:?}",
+                        trace.widened_pcs
+                    );
+                }
+            }
+            if exp_hash == H_B795 {
+                assert_eq!(
+                    trace.winning_form, "xe_hpg_b795_lane_pairs",
+                    "b795 on Xe-HPG must win pinned Wave32 lane_pairs"
+                );
+                assert_eq!(wave, Some(32), "b795 on Xe-HPG must pin WaveSize(32)");
+                assert_eq!((b8, b9), (0, 0), "b795 lane_pairs must eliminate all exchange barriers");
+            }
+
+            // Non-Xe-HPG hosts (B580, UMA, NVIDIA, AMD, Wine): must NOT trigger either Xe-HPG path.
+            for &(host_label, amd, amd_w, intel_w, is_hpg, min_w, w32, forms) in &[
+                ("B580", false, false, true, false, 16, true, intel_hpg_forms),
+                ("UMA", false, false, true, true, 16, true, intel_hpg_forms),
+                ("NVIDIA", false, false, false, false, 32, true, 0),
+                ("AMD", true, true, false, false, 32, false, 0),
+                ("Wine", false, false, false, true, 8, true, 0),
+            ] {
+                lower::TEST_HOST_AMD.set(Some(amd));
+                lower::TEST_HOST_AMD_WINDOWS.set(Some(amd_w));
+                lower::TEST_HOST_INTEL_WINDOWS.set(Some(intel_w));
+                lower::TEST_HOST_INTEL_XE_HPG.set(Some(is_hpg));
+                lower::TEST_HOST_MIN_WAVE.set(Some(min_w));
+                lower::TEST_HOST_WAVE32.set(Some(w32));
+                lower::TEST_INTEL_FORMS.set(Some(forms));
+                let other = translate(bytes).expect("translate on non-Xe-HPG host");
+                let other_trace = ROUTING_TRACE.with(|t| t.borrow().clone());
+                assert_ne!(
+                    other_trace.winning_form, "xe_hpg_6f22_guarded_deep",
+                    "{host_label} must never enter xe_hpg_6f22_guarded_deep for {label}"
+                );
+                assert_ne!(
+                    other_trace.winning_form, "xe_hpg_b795_lane_pairs",
+                    "{host_label} must never enter xe_hpg_b795_lane_pairs for {label}"
+                );
+                assert!(!other.dxil.is_empty(), "{host_label} produced empty DXIL for {label}");
+            }
+            // Restore Xe-HPG for next loop iteration.
+            lower::TEST_HOST_AMD.set(Some(false));
+            lower::TEST_HOST_AMD_WINDOWS.set(Some(false));
+            lower::TEST_HOST_INTEL_WINDOWS.set(Some(true));
+            lower::TEST_HOST_INTEL_XE_HPG.set(Some(true));
+            lower::TEST_HOST_MIN_WAVE.set(Some(8));
+            lower::TEST_HOST_WAVE32.set(Some(true));
+            lower::TEST_INTEL_FORMS.set(Some(intel_hpg_forms));
+        }
+    }
+
+    #[test]
+    fn w8g_xe_hpg_6f22_pc_mismatch_fails_closed() {
+        use crate::native::{ComputeIo, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource};
+        use crate::{HwStage, ir};
+
+        let words: &[u32] = &[
+            0xBE80_0380u32 | (5 << 16),
+            (0x3Du32 << 26) | (0x02 << 18) | (8 << 6) | (4 >> 1),
+            125u32 << 25,
+            (0x38u32 << 26) | (0x1Cu32 << 18),
+            (128u32 << 24) | ((8u32 >> 2) << 16),
+            0xBF81_0000,
+        ];
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            vgprs: 4,
+            layout: vec![RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 4,
+                slot: 0,
+            }],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 0,
+            }],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 5 << 1,
+                threads: [8, 8, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let raw = [0u8; 32];
+        let container = Container {
+            digest: [0u8; 16],
+            version: (1, 0),
+            size: raw.len(),
+            parts: Vec::new(),
+            raw: &raw,
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir");
+        assert!(
+            super::xe_hpg_6f22_guarded_deep(&container, &native, &p).is_none(),
+            "synthetic program missing 6f22 guard/exchange PCs must fail closed to None"
+        );
+        // `without_skips_keeping` with empty keep_pcs matches `without_skips`.
+        assert_eq!(
+            ir::without_skips_keeping(&p, true, &[], false).is_some(),
+            ir::without_skips(&p, true).is_some()
+        );
     }
 }
