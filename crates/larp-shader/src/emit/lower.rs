@@ -2530,17 +2530,23 @@ fn prove_xe_hpg_f41a_sync(
                     if !reads || writes {
                         return None;
                     }
-                    seen_phase2 = true;
+                    if reachable[b] {
+                        seen_phase2 = true;
+                    }
                 } else if off == 0x08ac {
                     if reads || !writes {
                         return None;
                     }
-                    seen_phase3 = true;
+                    if reachable[b] {
+                        seen_phase3 = true;
+                    }
                 } else if off >= 0x08b4 {
                     if !reads || writes {
                         return None;
                     }
-                    seen_phase4 = true;
+                    if reachable[b] {
+                        seen_phase4 = true;
+                    }
                 } else {
                     return None;
                 }
@@ -2560,6 +2566,102 @@ fn prove_xe_hpg_f41a_sync(
     {
         return None;
     }
+
+    // Must-pass DAG proof: every path from entry (`0`) to any `LaneExit::End`
+    // must pass through `post_store.0 -> pre_leader_block -> post_overwrite_block`
+    // in strict order, rejecting any uniform/wave-wide bypass around a barrier site.
+    let mut in_states = vec![0u8; n];
+    in_states[0] = 1 << 0;
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for b in 0..n {
+            let mask = in_states[b];
+            if mask == 0 {
+                continue;
+            }
+            let out_mask = if b == post_store.0 {
+                if mask != (1 << 0) {
+                    return None;
+                }
+                1 << 1
+            } else if b == pre_leader_block {
+                if mask != (1 << 1) {
+                    return None;
+                }
+                1 << 2
+            } else if b == post_overwrite_block {
+                if mask != (1 << 2) {
+                    return None;
+                }
+                1 << 3
+            } else {
+                mask
+            };
+            match st.exits[b] {
+                LaneExit::Jump(t) => {
+                    if t >= n {
+                        return None;
+                    }
+                    let prev = in_states[t];
+                    in_states[t] |= out_mask;
+                    changed |= in_states[t] != prev;
+                }
+                LaneExit::Branch { taken, not_taken, .. } => {
+                    if taken >= n || not_taken >= n {
+                        return None;
+                    }
+                    let prev_t = in_states[taken];
+                    in_states[taken] |= out_mask;
+                    changed |= in_states[taken] != prev_t;
+                    let prev_n = in_states[not_taken];
+                    in_states[not_taken] |= out_mask;
+                    changed |= in_states[not_taken] != prev_n;
+                }
+                LaneExit::End => {}
+                LaneExit::Indirect => return None,
+            }
+        }
+    }
+    let mut saw_end = false;
+    for b in 0..n {
+        let mask = in_states[b];
+        if mask == 0 {
+            continue;
+        }
+        let out_mask = if b == post_store.0 {
+            if mask != (1 << 0) {
+                return None;
+            }
+            1 << 1
+        } else if b == pre_leader_block {
+            if mask != (1 << 1) {
+                return None;
+            }
+            1 << 2
+        } else if b == post_overwrite_block {
+            if mask != (1 << 2) {
+                return None;
+            }
+            1 << 3
+        } else {
+            mask
+        };
+        if matches!(st.exits[b], LaneExit::End) {
+            saw_end = true;
+            if out_mask != (1 << 3) {
+                return None;
+            }
+        }
+    }
+    if !saw_end
+        || in_states[post_store.0] != (1 << 0)
+        || in_states[pre_leader_block] != (1 << 1)
+        || in_states[post_overwrite_block] != (1 << 2)
+    {
+        return None;
+    }
+
     Some(XeHpgF41aSync {
         post_store,
         pre_leader_block,
@@ -28834,7 +28936,10 @@ mod gate6_xe2_idiom_tests {
 
         // Builds a synthetic Wave64 8x4x1 compute shader matching `f41afb81`'s exact 4-phase
         // offsets (`0x0198`, scan reads, `0x0828`, `0x08ac`, `0x08b4`, `0x08dc`).
-        let build_synthetic = |extra_phase2_write: bool, with_s_barrier: bool| -> NativeProgram {
+        let build_synthetic = |extra_phase2_write: bool,
+                               with_s_barrier: bool,
+                               uniform_bypass_0828: bool|
+         -> NativeProgram {
             let mut words: Vec<u32> = Vec::new();
             // Load UAV descriptor into s[8:11] from table s[4:5]
             words.push(0xBE80_0380u32 | (5 << 16)); // s_mov_b32 s5, 0
@@ -28865,6 +28970,13 @@ mod gate6_xe2_idiom_tests {
             }
             pad_to(&mut words, 0x021c);
             words.extend_from_slice(&[0xD8D8_0004u32, (4u32 << 24) | 1]); // ds_read_b32 v4, v1 offset:4
+            let mut bypass_idx = None;
+            if uniform_bypass_0828 {
+                // Uniform branch bypassing barrier site 0x0828 directly to 0x08ac.
+                words.push(0xBF06_8000u32); // s_cmp_eq_u32 s0, 0
+                bypass_idx = Some(words.len());
+                words.push(0); // patched: s_cbranch_scc1 -> 0x08ac
+            }
             // Point 2: all-lane join block starting at 0x0828
             pad_to(&mut words, 0x0828);
             let rel1 = ((0x0828 - (br1_idx * 4 + 4)) / 4) as u32;
@@ -28877,6 +28989,10 @@ mod gate6_xe2_idiom_tests {
             words.push(0); // patched: s_cbranch_execz -> 0x08b4
             // Phase 3: write-only at 0x08ac
             pad_to(&mut words, 0x08ac);
+            if let Some(idx) = bypass_idx {
+                let rel_bypass = ((0x08ac - (idx * 4 + 4)) / 4) as u32;
+                words[idx] = 0xBF85_0000u32 | (rel_bypass & 0xFFFF);
+            }
             words.extend_from_slice(&[0xD834_0000u32, (4u32 << 8) | 1]); // ds_write_b32 v1, v4
             // Point 3: all-lane join block starting at 0x08b4
             pad_to(&mut words, 0x08b4);
@@ -28958,7 +29074,7 @@ mod gate6_xe2_idiom_tests {
         };
 
         let intel_coal = INTEL_LDS_WAVE_FENCE | INTEL_LDS_WAVE_FENCE_COALESCED;
-        let synth = build_synthetic(false, false);
+        let synth = build_synthetic(false, false, false);
 
         // 1. Admitted Xe-HPG: exactly 3x barrier(9), 0x barrier(8), WaveSize(32) kept.
         let xe_hpg = {
@@ -28999,11 +29115,12 @@ mod gate6_xe2_idiom_tests {
             }
         }
 
-        // 3. Shape mismatches (extra write in Phase 2, or s_barrier present) fail closed on Xe-HPG
-        //    with 0-byte DXIL diff vs baseline (even when hash + FNV match).
+        // 3. Shape mismatches (extra write in Phase 2, s_barrier present, or uniform bypass of 0x0828)
+        //    fail closed on Xe-HPG with 0-byte DXIL diff vs baseline (even when hash + FNV match).
         for (label, bad) in [
-            ("extra phase-2 write", build_synthetic(true, false)),
-            ("s_barrier present", build_synthetic(false, true)),
+            ("extra phase-2 write", build_synthetic(true, false, false)),
+            ("s_barrier present", build_synthetic(false, true, false)),
+            ("uniform bypass of 0x0828 to 0x08ac", build_synthetic(false, false, true)),
         ] {
             let on_hpg = {
                 let _g = HostGuard::set(false, false, true, true, 8, true, intel_coal, Some(opt::ALL));
@@ -29017,6 +29134,9 @@ mod gate6_xe2_idiom_tests {
                 on_hpg.dxil, baseline.dxil,
                 "shape mismatch ({label}) must fail closed with 0-byte DXIL diff"
             );
+            let (m8, m9) = count_barriers(&on_hpg.dxil);
+            assert_eq!(m9, 0, "shape mismatch ({label}) must not emit mode-9 barriers");
+            assert!(m8 > 0, "shape mismatch ({label}) must fall back to unchanged mode-8 fences");
         }
 
         // 4. Real `f41afb810c1e29c6` container from local corpus when present.

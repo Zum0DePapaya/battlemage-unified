@@ -42,7 +42,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -756,6 +756,21 @@ const IGC_MIN_FREE_BYTES: u64 = 2560 << 20;
 /// pipeline compilations. Never nested with `QUEUE_GATE`, `store.pending`, or `WRITER`.
 static IGC_GATE: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
 
+/// Number of threads currently waiting to acquire an Intel IGC permit on [`IGC_GATE`].
+static IGC_WAITERS: AtomicUsize = AtomicUsize::new(0);
+
+/// Returns how many threads are currently blocked waiting on [`IGC_GATE`].
+pub(crate) fn igc_waiters() -> usize {
+    IGC_WAITERS.load(Acquire)
+}
+
+/// Wakes threads waiting on [`IGC_GATE`] so cancelled offline warm workers can exit cleanly.
+pub(crate) fn wake_igc_waiters() {
+    let (lock, cvar) = &IGC_GATE;
+    let _active = lock.lock().unwrap_or_else(|e| e.into_inner());
+    cvar.notify_all();
+}
+
 /// Concurrent Intel IGC compile cap scaled by installed physical RAM (GiB).
 fn intel_igc_limit_for(ram_gib: Option<u64>) -> usize {
     match ram_gib {
@@ -819,29 +834,69 @@ fn offline_workers_only_back_off_under_pressure() {
 ///
 /// Forward-progress invariant: background compiles only wait on memory pressure
 /// while `active > 0`, so an in-flight `Drop` always decrements and wakes waiters.
-struct IgcPermit(bool);
+/// Offline warm waiters also observe worker cancellation and wake via [`wake_igc_waiters`].
+pub(super) struct IgcPermit(bool);
+
+struct IgcWaiterGuard(bool);
+
+impl Drop for IgcWaiterGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            IGC_WAITERS.fetch_sub(1, Release);
+        }
+    }
+}
 
 impl IgcPermit {
-    fn acquire() -> Self {
+    fn acquire() -> Option<Self> {
         // Only offline warm uses unless_on_disk_any (WarmScope::All).
         let offline = matches!(WARMING.get().0, WarmScope::All);
         let (limit, minimum) = igc_policy(intel_igc_limit(), offline);
-        Self::acquire_with(limit, !offline && in_play_now(), || {
-            crate::host::available_physical_ram().is_some_and(|avail| avail < minimum)
-        })
+        Self::acquire_with(
+            limit,
+            !offline && in_play_now(),
+            || crate::host::available_physical_ram().is_some_and(|avail| avail < minimum),
+            || offline && super::warm::offline_cancelled(),
+        )
     }
 
-    fn acquire_with(limit: usize, foreground: bool, memory_short: impl Fn() -> bool) -> Self {
+    fn acquire_with(
+        limit: usize,
+        foreground: bool,
+        memory_short: impl Fn() -> bool,
+        cancelled: impl Fn() -> bool,
+    ) -> Option<Self> {
         if limit == 0 {
-            return Self(false);
+            return Some(Self(false));
         }
         let (lock, cvar) = &IGC_GATE;
         let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut waiting = IgcWaiterGuard(false);
         while *active >= limit || (!foreground && *active > 0 && memory_short()) {
+            if cancelled() {
+                return None;
+            }
+            if !waiting.0 {
+                IGC_WAITERS.fetch_add(1, Release);
+                waiting.0 = true;
+            }
             active = cvar.wait(active).unwrap_or_else(|e| e.into_inner());
         }
+        drop(waiting);
+        if cancelled() {
+            return None;
+        }
         *active += 1;
-        Self(true)
+        Some(Self(true))
+    }
+
+    #[cfg(test)]
+    pub(super) fn acquire_for_test(
+        limit: usize,
+        foreground: bool,
+        memory_short: impl Fn() -> bool,
+    ) -> Option<Self> {
+        Self::acquire_with(limit, foreground, memory_short, super::warm::offline_cancelled)
     }
 }
 
@@ -994,7 +1049,9 @@ pub(crate) fn pipeline_outcome(
         kind,
         reclaimed,
         |cached| {
-            let _igc = IgcPermit::acquire();
+            let Some(_igc) = IgcPermit::acquire() else {
+                return Err(windows::Win32::Foundation::E_ABORT.into());
+            };
             super::warm::driver_call(|| create(cached))
         },
         cached_blob,

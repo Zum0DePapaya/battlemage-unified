@@ -311,6 +311,13 @@ fn intel_hardware_variant(hash: &str) -> bool {
     hash == "2561af9577c47289"
 }
 
+/// Replacements reserved exclusively for native Windows Intel Xe-HPG (`0x56xx`)
+/// with `table_atomics` enabled, regardless of directory placement so a
+/// flattened/misplaced root or `intel/` copy cannot bypass the HPG gate.
+fn intel_hpg_reserved(hash: &str, stage: &str) -> bool {
+    hash == "2cc4c197ee29e291" && stage == "compute"
+}
+
 fn raw_entry(hash: &str, stage: &str) -> Option<&'static File> {
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
     let key = ReplacementHash::parse(hash)?;
@@ -341,14 +348,15 @@ fn native_intel_xe_hpg() -> bool {
 /// - all other replacements select `file.intel` when `guard` (`committed_guard()`).
 fn host_build_for<'a>(
     hash: &str,
+    stage: &str,
     file: &'a File,
     guard: bool,
     native_intel: bool,
     native_intel_xe_hpg: bool,
     table_atomics: bool,
 ) -> Option<&'a File> {
-    if file.intel_hpg_only {
-        return (native_intel_xe_hpg && table_atomics).then_some(file);
+    if file.intel_hpg_only || intel_hpg_reserved(hash, stage) {
+        return (file.intel_hpg_only && native_intel_xe_hpg && table_atomics).then_some(file);
     }
     if file.intel_only {
         return guard.then_some(file);
@@ -366,7 +374,7 @@ fn host_build_for<'a>(
 
 #[cfg(test)]
 fn host_build(file: &File, guard: bool) -> Option<&File> {
-    host_build_for("", file, guard, guard, false, false)
+    host_build_for("", "", file, guard, guard, false, false)
 }
 
 /// The build of a replacement for the host's view heap. Every 1M-slot build
@@ -401,6 +409,7 @@ fn select_variant<'a>(
 ) -> Option<&'a File> {
     let chosen = host_build_for(
         hash,
+        stage,
         file,
         guard,
         native_intel,
@@ -598,7 +607,15 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
     for path in paths {
         match load(&path) {
             Ok((key, file)) => {
-                files.insert(key, file);
+                if intel_hpg_reserved(&key.0, key.1) {
+                    refused += 1;
+                    tracing::warn!(
+                        file = %path.display(),
+                        "shader replacement refused: Intel Xe-HPG-only replacement must live under intel-hpg/; the translation is used"
+                    );
+                } else {
+                    files.insert(key, file);
+                }
             }
             Err(why) => {
                 refused += 1;
@@ -753,6 +770,14 @@ fn attach_variants(
             let Some((hash, stage, _)) = key(name, ".dxil") else {
                 continue;
             };
+            if intel_hpg_reserved(&hash, stage) {
+                *refused += 1;
+                tracing::warn!(
+                    file = %path.display(),
+                    "Intel-only shader replacement refused: Intel Xe-HPG-only replacement must live under intel-hpg/; the translation is used"
+                );
+                continue;
+            }
             if files.contains_key(&(hash.clone(), stage)) {
                 continue;
             }
@@ -1734,7 +1759,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     let native_hpg = native_intel_xe_hpg();
     let table_atomics = larp_shader::emit::table_atomics();
     let wide = larp_shader::emit::view_heap_limit() == (1 << 21) - 1;
-    let base = host_build_for(hash, raw, guard, native_intel, native_hpg, table_atomics)?;
+    let base = host_build_for(hash, stage, raw, guard, native_intel, native_hpg, table_atomics)?;
     let o3_variant = select_variant(hash, stage, raw, guard, native_intel, native_hpg, table_atomics, wide);
     let od_variant = base.od.as_deref().and_then(|f| pick_heap_variant(hash, stage, f));
     let env = std::env::var("LARP_NVIDIA_SHADOW_REPLACE").ok();
@@ -3051,6 +3076,64 @@ mod shadow_ray_tile_sync_tests {
         // `host_build` test helper remains false for `intel_hpg_only`.
         assert!(super::host_build(&hpg_file, false).is_none());
         assert!(super::host_build(&hpg_file, true).is_none());
+
+        // Misplaced / flattened root copy (`intel_hpg_only == false`) of reserved `2cc4c197ee29e291`
+        // MUST be refused on B580, atomics-off, and even Xe-HPG at selection time.
+        let mut misplaced_root = stub("2cc4c197ee29e291.compute.dxil", false);
+        misplaced_root.wide = Some(Box::new(stub(
+            "heap-2097152/2cc4c197ee29e291.compute.dxil",
+            false,
+        )));
+        for &(label, guard, native_intel, native_hpg, table_atomics) in &[
+            ("B580 misplaced root", true, true, false, true),
+            ("Xe-HPG atomics-off misplaced root", true, true, true, false),
+            ("Xe-HPG atomics-on misplaced root", true, true, true, true),
+            ("NVIDIA misplaced root", false, false, false, false),
+        ] {
+            for wide_heap in [false, true] {
+                assert!(
+                    super::select_variant(
+                        H,
+                        "compute",
+                        &misplaced_root,
+                        guard,
+                        native_intel,
+                        native_hpg,
+                        table_atomics,
+                        wide_heap,
+                    )
+                    .is_none(),
+                    "{label} (wide_heap={wide_heap}) must refuse misplaced root copy"
+                );
+            }
+        }
+
+        // `read()` on a folder with a misplaced root copy must refuse it and never load it as non-HPG.
+        let dir = std::env::temp_dir().join(format!(
+            "larp_shader_replace_misplaced_hpg_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let dummy = synth_compute_dxil((6, 6), 5, (32, 32), (8, 4, 1));
+        std::fs::write(dir.join("2cc4c197ee29e291.compute.dxil"), &dummy).unwrap();
+        let loaded = super::read(&dir).expect("read folder with misplaced root copy");
+        assert!(
+            !loaded.contains_key(&(H.to_owned(), "compute")),
+            "read() must refuse misplaced root copy of 2cc4c197ee29e291.compute.dxil"
+        );
+        // When a valid `intel-hpg/` copy also exists beside a misplaced root copy, only `intel-hpg/` loads.
+        std::fs::create_dir_all(dir.join("intel-hpg")).unwrap();
+        std::fs::write(dir.join("intel-hpg/2cc4c197ee29e291.compute.dxil"), &dummy).unwrap();
+        let loaded = super::read(&dir).expect("read folder with root + intel-hpg copy");
+        let entry = loaded
+            .get(&(H.to_owned(), "compute"))
+            .expect("valid intel-hpg copy must still load");
+        assert!(entry.intel_hpg_only, "loaded entry must retain intel_hpg_only=true");
+        assert!(super::select_variant(H, "compute", entry, true, true, false, true, false).is_none());
+        assert!(super::select_variant(H, "compute", entry, true, true, true, false, false).is_none());
+        assert!(super::select_variant(H, "compute", entry, true, true, true, true, false).is_some());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

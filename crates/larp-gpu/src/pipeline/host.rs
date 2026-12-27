@@ -1060,6 +1060,23 @@ fn accept_triangle_variant(
     Some(made)
 }
 
+/// Resolves triangle pairing when `!host_barycentrics()` and the pixel stage
+/// requests triangle inputs: accepts a compatible producer (`tri_ms` / `tri_gs`),
+/// else a compatible mode-2 stand-in (`tri_ps`), and returns `Err(())` so the
+/// caller refuses the pipeline cleanly instead of creating an unpaired PSO.
+fn resolve_triangle_pairing<P, S>(
+    producer: Option<P>,
+    standin: impl FnOnce() -> Option<S>,
+) -> Result<(Option<P>, Option<S>), ()> {
+    if producer.is_some() {
+        return Ok((producer, None));
+    }
+    match standin() {
+        Some(ps) => Ok((None, Some(ps))),
+        None => Err(()),
+    }
+}
+
 fn with_tri_gs_standin_fallback_outcome<T, S>(
     made: Fallback<T>,
     has_tri_gs: bool,
@@ -1581,7 +1598,7 @@ impl HostPipeline {
                 && stages.len() > 1
                 && larp_shader::emit::wants_triangle(dxil(1))
             {
-                tri_ms = accept_triangle_variant(
+                let candidate_ms = accept_triangle_variant(
                     translation(stages[0].0, stages[0].2),
                     || {
                         super::translated_with_triangles(stages[0].0, stages[0].2, 1)
@@ -1595,9 +1612,9 @@ impl HostPipeline {
                         );
                     },
                 );
-                if tri_ms.is_none() {
+                let Ok((ms, ps)) = resolve_triangle_pairing(candidate_ms, || {
                     tracing::info!(?shaders, "mesh program without room for the triangle: pixel program uses stand-in barycentrics");
-                    tri_ps = accept_triangle_variant(
+                    accept_triangle_variant(
                         translation(stages[1].0, stages[1].2),
                         || super::translated_with_triangles(stages[1].0, stages[1].2, 2),
                         || {
@@ -1607,8 +1624,16 @@ impl HostPipeline {
                                 "barycentrics stand-in variant changed pixel bindings; discarding"
                             );
                         },
+                    )
+                }) else {
+                    tracing::warn!(
+                        ?shaders,
+                        "host mesh pipeline: refused unpaired triangle pixel shader (no compatible mesh producer or stand-in)"
                     );
-                }
+                    return HostCreateOutcome::OtherError;
+                };
+                tri_ms = ms;
+                tri_ps = ps;
             }
             let empty_ps = stages.len() == 1 && depth_only_pixel_stage(g.depth_format);
             let mesh_code = tri_ms.as_ref().map_or_else(|| code(0), |t| bc(&t.dxil));
@@ -1703,14 +1728,15 @@ impl HostPipeline {
             && stages.len() > 1
             && larp_shader::emit::wants_triangle(dxil(1))
         {
+            let mut candidate_gs: Option<Vec<u8>> = None;
             if rect_gs.is_none() && g.topology == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE {
                 match larp_shader::emit::bary_gs(dxil(0), dxil(1)) {
-                    Ok(gs) => tri_gs = gs,
+                    Ok(gs) => candidate_gs = gs,
                     Err(e) => tracing::warn!(error = %e, ?shaders, "no barycentrics geometry stage"),
                 }
             }
-            if tri_gs.is_none() {
-                tri_ps = accept_triangle_variant(
+            let Ok((gs, ps)) = resolve_triangle_pairing(candidate_gs, || {
+                accept_triangle_variant(
                     translation(stages[1].0, stages[1].2),
                     || super::translated_with_triangles(stages[1].0, stages[1].2, 2),
                     || {
@@ -1720,8 +1746,16 @@ impl HostPipeline {
                             "barycentrics stand-in variant changed pixel bindings; discarding"
                         );
                     },
+                )
+            }) else {
+                tracing::warn!(
+                    ?shaders,
+                    "host graphics pipeline: refused unpaired triangle pixel shader (no compatible geometry producer or stand-in)"
                 );
-            }
+                return HostCreateOutcome::OtherError;
+            };
+            tri_gs = gs;
+            tri_ps = ps;
         }
         let code1 = match &tri_ps {
             Some(p) => D3D12_SHADER_BYTECODE {
@@ -3331,5 +3365,42 @@ mod host_blend_tests {
         let out = accept_triangle_variant(Some(&own), || None, || warned = true);
         assert!(out.is_none());
         assert!(!warned);
+    }
+
+    #[test]
+    fn resolve_triangle_pairing_refuses_unpaired_when_producer_and_standin_missing() {
+        let base = sample_host_shader();
+        let own = sample_translated(base.clone(), false);
+
+        // Compatible producer accepted without consulting stand-in.
+        let ok = resolve_triangle_pairing(Some(vec![1u8, 2]), || -> Option<larp_shader::emit::HostShader> {
+            panic!("stand-in must not run when a compatible producer exists")
+        });
+        assert_eq!(ok, Ok((Some(vec![1u8, 2]), None)));
+
+        // No producer + compatible stand-in -> accepted with stand-in.
+        let mut standin_ok = base.clone();
+        standin_ok.dxil = vec![0xDE, 0xAD];
+        let ok = resolve_triangle_pairing::<Vec<u8>, _>(None, || {
+            accept_triangle_variant(Some(&own), || Some(standin_ok.clone()), || {})
+        });
+        assert_eq!(ok, Ok((None, Some(standin_ok))));
+
+        // No producer + rejected stand-in (binding mismatch) -> refused cleanly (`Err(())`).
+        let mut mismatched = base.clone();
+        mismatched.root_cbvs.push(42);
+        let mut warned = false;
+        let refused = resolve_triangle_pairing::<Vec<u8>, _>(None, || {
+            accept_triangle_variant(Some(&own), || Some(mismatched), || warned = true)
+        });
+        assert!(refused.is_err());
+        assert!(warned);
+
+        // No producer + replaced PS (cannot synthesize stand-in) -> refused cleanly (`Err(())`).
+        let replaced = sample_translated(base, true);
+        let refused = resolve_triangle_pairing::<Vec<u8>, _>(None, || {
+            accept_triangle_variant(Some(&replaced), || panic!("must not retranslate"), || {})
+        });
+        assert!(refused.is_err());
     }
 }

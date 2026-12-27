@@ -59,10 +59,17 @@ pub(crate) fn format_done(
     pipelines_done: usize,
     pipelines_total: usize,
     elapsed_ms: u64,
+    incomplete: bool,
 ) -> String {
-    format!(
-        "WARM_DONE shaders={shaders_done}/{shaders_total} pipelines={pipelines_done}/{pipelines_total} elapsed_ms={elapsed_ms}"
-    )
+    if incomplete {
+        format!(
+            "WARM_DONE shaders={shaders_done}/{shaders_total} pipelines={pipelines_done}/{pipelines_total} elapsed_ms={elapsed_ms} incomplete=1"
+        )
+    } else {
+        format!(
+            "WARM_DONE shaders={shaders_done}/{shaders_total} pipelines={pipelines_done}/{pipelines_total} elapsed_ms={elapsed_ms}"
+        )
+    }
 }
 
 fn emit_stdout(line: &str) {
@@ -172,6 +179,29 @@ fn install_ctrl_handler() {
 #[cfg(not(windows))]
 fn install_ctrl_handler() {}
 
+fn finish_warm_summary(
+    summary: WarmSummary,
+    emit: &(impl Fn(&str) + Sync),
+) -> Result<WarmSummary> {
+    emit(&format_done(
+        summary.shaders_done,
+        summary.shaders_total,
+        summary.pipelines_done,
+        summary.pipelines_total,
+        summary.elapsed_ms,
+        summary.pipelines_escaped,
+    ));
+    if summary.pipelines_escaped {
+        anyhow::bail!(
+            "pipeline warmup exited incomplete after quarantining driver-hung pipelines ({}/{}, {} timed out/failed); re-run warm to compile remaining pipelines",
+            summary.pipelines_done,
+            summary.pipelines_total,
+            summary.pipelines_failed,
+        );
+    }
+    Ok(summary)
+}
+
 /// Runs offline warming against `pipelines_dir` (assuming caches and
 /// replacements are configured whenever a catalog is present) and emits
 /// progress lines via `emit`.
@@ -183,7 +213,7 @@ fn run_in_dir(
 ) -> Result<WarmSummary> {
     if !larp_gpu::pipeline::has_catalog(pipelines_dir) {
         emit(NO_CATALOG_MESSAGE);
-        emit(&format_done(0, 0, 0, 0, 0));
+        emit(&format_done(0, 0, 0, 0, 0, false));
         return Ok(WarmSummary {
             catalog_found: false,
             ..WarmSummary::default()
@@ -195,14 +225,7 @@ fn run_in_dir(
     })
     .map_err(anyhow::Error::msg)?;
 
-    emit(&format_done(
-        summary.shaders_done,
-        summary.shaders_total,
-        summary.pipelines_done,
-        summary.pipelines_total,
-        summary.elapsed_ms,
-    ));
-    Ok(summary)
+    finish_warm_summary(summary, emit)
 }
 
 pub fn run(jobs: Option<usize>, shaders_only: bool, drawn_only: bool) -> Result<()> {
@@ -288,8 +311,68 @@ mod tests {
             "WARM_STAGE pipelines 30/40 (cached=12 compiled=17 failed=1)"
         );
         assert_eq!(
-            format_done(450, 450, 1200, 1200, 9876),
+            format_done(450, 450, 1200, 1200, 9876, false),
             "WARM_DONE shaders=450/450 pipelines=1200/1200 elapsed_ms=9876"
+        );
+        assert_eq!(
+            format_done(450, 450, 1, 2, 9876, true),
+            "WARM_DONE shaders=450/450 pipelines=1/2 elapsed_ms=9876 incomplete=1"
+        );
+    }
+
+    #[test]
+    fn escaped_warm_summary_emits_incomplete_and_returns_error() {
+        for (done, total) in [(1usize, 2usize), (1usize, 1usize)] {
+            let lines = Mutex::new(Vec::<String>::new());
+            let summary = WarmSummary {
+                catalog_found: true,
+                shaders_done: 10,
+                shaders_total: 10,
+                pipelines_done: done,
+                pipelines_total: total,
+                pipelines_failed: 1,
+                pipelines_escaped: true,
+                elapsed_ms: 1234,
+                ..WarmSummary::default()
+            };
+            let res = finish_warm_summary(summary, &|line| {
+                lines.lock().unwrap().push(line.to_owned());
+            });
+            assert!(
+                res.is_err(),
+                "escaped {done}/{total} run must return non-zero error"
+            );
+            let emitted = lines.into_inner().unwrap();
+            assert_eq!(
+                emitted,
+                vec![format!(
+                    "WARM_DONE shaders=10/10 pipelines={done}/{total} elapsed_ms=1234 incomplete=1"
+                )]
+            );
+        }
+
+        // Non-escaped run succeeds cleanly without incomplete=1.
+        let lines = Mutex::new(Vec::<String>::new());
+        let complete = WarmSummary {
+            catalog_found: true,
+            shaders_done: 10,
+            shaders_total: 10,
+            pipelines_done: 2,
+            pipelines_total: 2,
+            pipelines_compiled: 2,
+            pipelines_escaped: false,
+            elapsed_ms: 500,
+            ..WarmSummary::default()
+        };
+        assert!(
+            finish_warm_summary(complete, &|line| {
+                lines.lock().unwrap().push(line.to_owned());
+            })
+            .is_ok()
+        );
+        assert_eq!(
+            lines.into_inner().unwrap(),
+            vec!["WARM_DONE shaders=10/10 pipelines=2/2 elapsed_ms=500".to_owned()]
         );
     }
 
