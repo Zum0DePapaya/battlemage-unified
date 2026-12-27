@@ -78,6 +78,8 @@ pub struct DoctorReport {
     pub power_plan_guid: Option<String>,
     pub proxy_dlls_found: Vec<String>,
     pub checks: Vec<DoctorCheck>,
+    #[serde(default)]
+    pub legacy_settings_issues: Vec<crate::settings_io::LegacySettingIssue>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1536,6 +1538,34 @@ pub fn run_doctor(resolved: &ResolvedPaths) -> DoctorReport {
         });
     }
 
+    // 9. Legacy / polluted settings hygiene check for non-preset upgraders
+    let legacy_settings_issues = crate::settings_io::load_all_settings(
+        resolved.settings_ini.as_deref().map(Path::new),
+        resolved.menu_style_ini.as_deref().map(Path::new),
+        None,
+    )
+    .ok()
+    .map(|snap| crate::settings_io::detect_legacy_settings_issues(&snap.settings, &snap.menu, &hw))
+    .unwrap_or_default();
+
+    if !legacy_settings_issues.is_empty() {
+        let keys: Vec<String> = legacy_settings_issues
+            .iter()
+            .map(|i| format!("{}={}", i.key, i.current))
+            .collect();
+        checks.push(DoctorCheck {
+            id: "settings_hygiene".to_owned(),
+            title: "Legacy / Polluted Settings".to_owned(),
+            severity: DoctorSeverity::Warn,
+            detail: format!(
+                "Found {} hazardous legacy setting(s): {}. Clean them to restore safe defaults without changing resolution, language, HDR, controls, or upscaler/FG choices.",
+                legacy_settings_issues.len(),
+                keys.join(", ")
+            ),
+            action: Some("clean_legacy_settings".to_owned()),
+        });
+    }
+
     DoctorReport {
         hardware: hw,
         dev_mode_enabled: dev_mode,
@@ -1543,6 +1573,7 @@ pub fn run_doctor(resolved: &ResolvedPaths) -> DoctorReport {
         power_plan_guid,
         proxy_dlls_found: proxy_dlls,
         checks,
+        legacy_settings_issues,
     }
 }
 
@@ -1625,6 +1656,32 @@ fn normalize_pipeline_override(raw: &str) -> Option<PathBuf> {
     Some(PathBuf::from(cleaned))
 }
 
+/// Resolves the single effective pipelines directory:
+/// `LARP_PIPELINE_CACHE_DIR` env (when provided) -> configured `pipeline_cache_dir`
+/// from `settings.ini` -> `<cache_dir>\pipelines`.
+pub fn resolve_effective_pipelines_dir_with_env(
+    cache_dir: Option<&Path>,
+    pipeline_cache_dir: Option<&Path>,
+    env_pipeline_cache_dir: Option<&str>,
+) -> Option<PathBuf> {
+    env_pipeline_cache_dir
+        .and_then(normalize_pipeline_override)
+        .or_else(|| {
+            pipeline_cache_dir
+                .and_then(|p| p.to_str())
+                .and_then(normalize_pipeline_override)
+        })
+        .or_else(|| cache_dir.map(|c| c.join("pipelines")))
+}
+
+pub fn resolve_effective_pipelines_dir(
+    cache_dir: Option<&Path>,
+    pipeline_cache_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    let env_val = std::env::var("LARP_PIPELINE_CACHE_DIR").ok();
+    resolve_effective_pipelines_dir_with_env(cache_dir, pipeline_cache_dir, env_val.as_deref())
+}
+
 pub fn collect_cache_info_with_env(
     cache_dir: Option<&Path>,
     pipeline_cache_dir: Option<&Path>,
@@ -1665,7 +1722,7 @@ pub fn collect_cache_info_with_env(
         cache_bytes.saturating_add(pipe_bytes)
     };
 
-    let stale = scan_stale_cache(cache_dir);
+    let stale = scan_stale_cache_in(effective_pipe.as_deref());
 
     CacheInfo {
         cache,
@@ -2067,20 +2124,24 @@ fn warm_bad_files(pipelines_dir: &Path) -> Vec<(PathBuf, u64)> {
 }
 
 /// Safely deletes regular non-reparse `warm-bad.txt` files at both legacy
-/// `cache_dir/pipelines/warm-bad.txt` and scoped `cache_dir/pipelines/blobs*/warm-bad.txt`.
+/// `<pipelines_dir>/warm-bad.txt` and scoped `<pipelines_dir>/blobs*/warm-bad.txt`,
+/// where `<pipelines_dir>` is `pipeline_cache_dir` when configured or `<cache_dir>/pipelines`.
 /// Returns `true` if at least one file was removed; silently ignores `NotFound`, directories,
 /// and reparse points.
-pub fn clear_warm_bad(cache_dir: Option<&Path>) -> bool {
-    let Some(root) = cache_dir else {
+pub fn clear_warm_bad(cache_dir: Option<&Path>, pipeline_cache_dir: Option<&Path>) -> bool {
+    let Some(pipelines_dir) = resolve_effective_pipelines_dir(cache_dir, pipeline_cache_dir) else {
         return false;
     };
-    let Ok(root_meta) = fs::symlink_metadata(root) else {
-        return false;
-    };
-    if is_reparse_point(&root_meta) || !root_meta.is_dir() {
-        return false;
+    if pipeline_cache_dir.is_none()
+        && let Some(root) = cache_dir
+    {
+        let Ok(root_meta) = fs::symlink_metadata(root) else {
+            return false;
+        };
+        if is_reparse_point(&root_meta) || !root_meta.is_dir() {
+            return false;
+        }
     }
-    let pipelines_dir = root.join("pipelines");
     let Ok(pipe_meta) = fs::symlink_metadata(&pipelines_dir) else {
         return false;
     };
@@ -2102,23 +2163,27 @@ pub fn clear_warm_bad(cache_dir: Option<&Path>) -> bool {
 /// cannot be confirmed from `warm-manifest-v1.bin`, while still reporting every
 /// regular non-reparse `warm-bad.txt`.
 pub fn scan_stale_cache(cache_dir: Option<&Path>) -> StaleCacheStats {
-    let Some(root) = cache_dir else {
+    let pipes = cache_dir.map(|root| root.join("pipelines"));
+    scan_stale_cache_in(pipes.as_deref())
+}
+
+fn scan_stale_cache_in(pipelines_dir: Option<&Path>) -> StaleCacheStats {
+    let Some(pipelines_dir) = pipelines_dir else {
         return StaleCacheStats::default();
     };
-    let pipelines_dir = root.join("pipelines");
-    if !fs::symlink_metadata(&pipelines_dir).is_ok_and(|m| m.is_dir() && !is_reparse_point(&m)) {
+    if !fs::symlink_metadata(pipelines_dir).is_ok_and(|m| m.is_dir() && !is_reparse_point(&m)) {
         return StaleCacheStats::default();
     }
 
     let mut out = StaleCacheStats::default();
-    let resolved = resolve_active_blobs(&pipelines_dir, false);
+    let resolved = resolve_active_blobs(pipelines_dir, false);
     let other_dirs = resolved
         .as_ref()
         .map(|r| r.other_dirs.as_slice())
         .unwrap_or(&[]);
 
     // Count warm-bad.txt files that won't already be counted inside `other_dirs`.
-    for (wb_path, len) in warm_bad_files(&pipelines_dir) {
+    for (wb_path, len) in warm_bad_files(pipelines_dir) {
         if other_dirs
             .iter()
             .any(|d| wb_path.parent() == Some(d.as_path()))
@@ -2200,46 +2265,54 @@ pub fn scan_stale_cache(cache_dir: Option<&Path>) -> StaleCacheStats {
 /// active `blobs*` dir matches at least 1 manifest entry, prunes NO blobs.
 /// Strictly preserves active blobs, `warm-manifest-v1.bin`, `created-shaders.bin`,
 /// `created-pipelines.bin`, `drawn-pipelines.txt`, `shaders/`, and `data/`.
-pub fn prune_old_cache(cache_dir: Option<&Path>) -> Result<CleanCacheResult, String> {
-    prune_old_cache_inner(cache_dir, true)
+pub fn prune_old_cache(
+    cache_dir: Option<&Path>,
+    pipeline_cache_dir: Option<&Path>,
+) -> Result<CleanCacheResult, String> {
+    prune_old_cache_inner(cache_dir, pipeline_cache_dir, true)
 }
 
 /// Post-warm variant of `prune_old_cache` that preserves a freshly-written `warm-bad.txt`
 /// from the `larp warm` run that just finished (stale entries were already cleared beforehand).
 pub(crate) fn prune_old_cache_keep_quarantine(
     cache_dir: Option<&Path>,
+    pipeline_cache_dir: Option<&Path>,
 ) -> Result<CleanCacheResult, String> {
-    prune_old_cache_inner(cache_dir, false)
+    prune_old_cache_inner(cache_dir, pipeline_cache_dir, false)
 }
 
 fn prune_old_cache_inner(
     cache_dir: Option<&Path>,
+    pipeline_cache_dir: Option<&Path>,
     clear_quarantine: bool,
 ) -> Result<CleanCacheResult, String> {
-    let Some(root) = cache_dir else {
+    let Some(pipelines_dir) = resolve_effective_pipelines_dir(cache_dir, pipeline_cache_dir) else {
         return Ok(CleanCacheResult {
             removed_files: 0,
             freed_bytes: 0,
         });
     };
-    let root_meta = match fs::symlink_metadata(root) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(CleanCacheResult {
-                removed_files: 0,
-                freed_bytes: 0,
-            });
+    if pipeline_cache_dir.is_none()
+        && let Some(root) = cache_dir
+    {
+        let root_meta = match fs::symlink_metadata(root) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(CleanCacheResult {
+                    removed_files: 0,
+                    freed_bytes: 0,
+                });
+            }
+            Err(e) => return Err(format!("Failed to inspect cache folder {}: {e}", root.display())),
+        };
+        if is_reparse_point(&root_meta) || !root_meta.is_dir() {
+            return Err(format!(
+                "Cache folder is not a regular directory: {}",
+                root.display()
+            ));
         }
-        Err(e) => return Err(format!("Failed to inspect cache folder {}: {e}", root.display())),
-    };
-    if is_reparse_point(&root_meta) || !root_meta.is_dir() {
-        return Err(format!(
-            "Cache folder is not a regular directory: {}",
-            root.display()
-        ));
     }
 
-    let pipelines_dir = root.join("pipelines");
     let pipe_meta = match fs::symlink_metadata(&pipelines_dir) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -2348,47 +2421,44 @@ fn prune_old_cache_inner(
     })
 }
 
-/// Removes ONLY compiled shader/pipeline cache artifacts inside `cache_dir`:
+/// Removes ONLY compiled shader/pipeline cache artifacts inside `cache_dir`
+/// and the effective pipelines directory (`pipeline_cache_dir` if configured,
+/// else `cache_dir/pipelines`):
 /// - `cache_dir/shaders/`
-/// - `cache_dir/pipelines/blobs*/`
-/// - `cache_dir/pipelines/warm-manifest*.bin`
-/// - `cache_dir/pipelines/warm-bad.txt`
+/// - `<pipelines_dir>/blobs*/`
+/// - `<pipelines_dir>/warm-manifest*.bin`
+/// - `<pipelines_dir>/warm-bad.txt`
 ///
 /// Strictly preserves discovery lists (`created-shaders.bin`, `created-pipelines.bin`,
 /// `drawn-pipelines.txt`), unrelated files, and never touches `data_dir` or saves.
-pub fn clean_compiled_cache(cache_dir: Option<&Path>) -> Result<CleanCacheResult, String> {
-    let Some(root) = cache_dir else {
-        return Ok(CleanCacheResult {
-            removed_files: 0,
-            freed_bytes: 0,
-        });
-    };
-    let root_meta = match fs::symlink_metadata(root) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(CleanCacheResult {
-                removed_files: 0,
-                freed_bytes: 0,
-            });
-        }
-        Err(e) => return Err(format!("Failed to inspect cache folder {}: {e}", root.display())),
-    };
-    if is_reparse_point(&root_meta) || !root_meta.is_dir() {
-        return Err(format!(
-            "Cache folder is not a regular directory: {}",
-            root.display()
-        ));
-    }
-
+pub fn clean_compiled_cache(
+    cache_dir: Option<&Path>,
+    pipeline_cache_dir: Option<&Path>,
+) -> Result<CleanCacheResult, String> {
     let mut removed_files = 0u64;
     let mut freed_bytes = 0u64;
 
-    let (rf, fb) = remove_dir_tree_safe(&root.join("shaders"))?;
-    removed_files = removed_files.saturating_add(rf);
-    freed_bytes = freed_bytes.saturating_add(fb);
+    if let Some(root) = cache_dir {
+        match fs::symlink_metadata(root) {
+            Ok(root_meta) => {
+                if is_reparse_point(&root_meta) || !root_meta.is_dir() {
+                    return Err(format!(
+                        "Cache folder is not a regular directory: {}",
+                        root.display()
+                    ));
+                }
+                let (rf, fb) = remove_dir_tree_safe(&root.join("shaders"))?;
+                removed_files = removed_files.saturating_add(rf);
+                freed_bytes = freed_bytes.saturating_add(fb);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("Failed to inspect cache folder {}: {e}", root.display())),
+        }
+    }
 
-    let pipelines_dir = root.join("pipelines");
-    if let Ok(pipe_meta) = fs::symlink_metadata(&pipelines_dir) {
+    if let Some(pipelines_dir) = resolve_effective_pipelines_dir(cache_dir, pipeline_cache_dir)
+        && let Ok(pipe_meta) = fs::symlink_metadata(&pipelines_dir)
+    {
         if pipe_meta.is_dir() && !is_reparse_point(&pipe_meta) {
             let entries = fs::read_dir(&pipelines_dir)
                 .map_err(|e| format!("Failed to read {}: {e}", pipelines_dir.display()))?;
@@ -4284,7 +4354,7 @@ mod tests {
         fs::write(cache_dir.join("unrelated.bin"), b"keep-root").unwrap();
         fs::write(data_dir.join("save.dat"), b"precious-save").unwrap();
 
-        let res = clean_compiled_cache(Some(&cache_dir)).expect("clean should succeed");
+        let res = clean_compiled_cache(Some(&cache_dir), None).expect("clean should succeed");
         assert_eq!(res.removed_files, 7);
         assert_eq!(res.freed_bytes, 100 + 200 + 300 + 400 + 50 + 25 + 9);
 
@@ -4317,9 +4387,69 @@ mod tests {
         assert_eq!(fs::read(data_dir.join("save.dat")).unwrap(), b"precious-save");
 
         // Second run is a clean no-op
-        let res2 = clean_compiled_cache(Some(&cache_dir)).expect("second clean should succeed");
+        let res2 = clean_compiled_cache(Some(&cache_dir), None).expect("second clean should succeed");
         assert_eq!(res2.removed_files, 0);
         assert_eq!(res2.freed_bytes, 0);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn external_pipeline_cache_dir_is_cleaned_pruned_and_warm_bad_cleared() {
+        let base = std::env::temp_dir().join(format!(
+            "larp-launcher-ext-pipe-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let cache_dir = base.join("cache");
+        let shaders_dir = cache_dir.join("shaders");
+        let ext_pipes = base.join("external-pipelines");
+        let active_dir = ext_pipes.join("blobs-windows-v1-active-0001-plain");
+        let stale_dir = ext_pipes.join("blobs-windows-v1-stale-0000-plain");
+
+        fs::create_dir_all(&shaders_dir).unwrap();
+        fs::create_dir_all(&active_dir).unwrap();
+        fs::create_dir_all(&stale_dir).unwrap();
+
+        // Discovery lists in external pipelines dir must be preserved across clean & prune.
+        fs::write(ext_pipes.join("created-shaders.bin"), b"ext-cs").unwrap();
+        fs::write(ext_pipes.join("created-pipelines.bin"), b"ext-cp").unwrap();
+        fs::write(ext_pipes.join("drawn-pipelines.txt"), b"ext-dp\n").unwrap();
+        fs::write(shaders_dir.join("s1.dxil"), vec![1u8; 64]).unwrap();
+
+        let keys: Vec<[u8; 16]> = (0..10).map(key_for_index).collect();
+        let active_hex = format_hex_lower_16(&keys[0]);
+        let stale_hex = format_hex_lower_16(&key_for_index(999));
+        write_sharded_blob(&active_dir, &active_hex, &vec![2u8; 100]);
+        write_sharded_blob(&stale_dir, &stale_hex, &vec![3u8; 150]);
+        fs::write(
+            active_dir.join("warm-manifest-v1.bin"),
+            make_manifest_bytes(&keys, &[]),
+        )
+        .unwrap();
+        fs::write(active_dir.join("warm-bad.txt"), b"deadbeef\n").unwrap();
+
+        // 1. clear_warm_bad removes warm-bad.txt from external pipelines dir.
+        assert!(clear_warm_bad(Some(&cache_dir), Some(&ext_pipes)));
+        assert!(!active_dir.join("warm-bad.txt").exists());
+        assert!(!clear_warm_bad(Some(&cache_dir), Some(&ext_pipes)));
+
+        // 2. prune_old_cache prunes stale dir inside external pipelines dir while keeping active & discovery lists.
+        let pruned = prune_old_cache(Some(&cache_dir), Some(&ext_pipes)).unwrap();
+        assert_eq!(pruned.removed_files, 1);
+        assert_eq!(pruned.freed_bytes, 150);
+        assert!(!stale_dir.exists());
+        assert!(active_dir.exists());
+        assert_eq!(fs::read(ext_pipes.join("created-shaders.bin")).unwrap(), b"ext-cs");
+
+        // 3. clean_compiled_cache cleans shaders/ AND external pipelines blobs/manifests while preserving discovery lists.
+        let cleaned = clean_compiled_cache(Some(&cache_dir), Some(&ext_pipes)).unwrap();
+        assert_eq!(cleaned.removed_files, 3); // s1.dxil + active blob + warm-manifest-v1.bin
+        assert!(!shaders_dir.exists());
+        assert!(!active_dir.exists());
+        assert_eq!(fs::read(ext_pipes.join("created-shaders.bin")).unwrap(), b"ext-cs");
+        assert_eq!(fs::read(ext_pipes.join("created-pipelines.bin")).unwrap(), b"ext-cp");
+        assert_eq!(fs::read(ext_pipes.join("drawn-pipelines.txt")).unwrap(), b"ext-dp\n");
 
         let _ = fs::remove_dir_all(&base);
     }
@@ -4622,7 +4752,7 @@ mod tests {
         assert_eq!(scan.stale_bytes, expected_bytes);
 
         // Post-warm variant preserves active_dir/warm-bad.txt while pruning stale dirs & blobs
-        let res_keep = prune_old_cache_keep_quarantine(Some(&cache_dir)).unwrap();
+        let res_keep = prune_old_cache_keep_quarantine(Some(&cache_dir), None).unwrap();
         assert_eq!(res_keep.removed_files, expected_files - 1);
         assert_eq!(res_keep.freed_bytes, expected_bytes - active_wb_bytes.len() as u64);
         assert!(!old_drv.exists());
@@ -4638,16 +4768,16 @@ mod tests {
         assert_eq!(fs::read(pipes_dir.join("drawn-pipelines.txt")).unwrap(), b"dp");
 
         // Manual prune_old_cache removes active_dir/warm-bad.txt
-        let res_wb = prune_old_cache(Some(&cache_dir)).unwrap();
+        let res_wb = prune_old_cache(Some(&cache_dir), None).unwrap();
         assert_eq!(res_wb.removed_files, 1);
         assert_eq!(res_wb.freed_bytes, active_wb_bytes.len() as u64);
         assert!(!cur_plain.join("warm-bad.txt").exists());
 
         // clear_warm_bad removes blobs*/warm-bad.txt
         fs::write(cur_plain.join("warm-bad.txt"), b"retry\n").unwrap();
-        assert!(clear_warm_bad(Some(&cache_dir)));
+        assert!(clear_warm_bad(Some(&cache_dir), None));
         assert!(!cur_plain.join("warm-bad.txt").exists());
-        assert!(!clear_warm_bad(Some(&cache_dir)));
+        assert!(!clear_warm_bad(Some(&cache_dir), None));
 
         // Tie test: two -plain dirs with identical mtime AND identical entry count -> fail-closed
         let tie_dir = pipes_dir.join("blobs-windows-v1-bbbb-tied-plain");
@@ -4663,7 +4793,7 @@ mod tests {
         assert_eq!(scan_tie.stale_dirs, 0);
         assert_eq!(scan_tie.stale_files, 0);
         assert_eq!(scan_tie.stale_bytes, 0);
-        let res_tie = prune_old_cache(Some(&cache_dir)).unwrap();
+        let res_tie = prune_old_cache(Some(&cache_dir), None).unwrap();
         assert_eq!(res_tie.removed_files, 0);
         assert!(tie_dir.exists());
         assert!(cur_plain.exists());
@@ -4702,7 +4832,7 @@ mod tests {
         let active_hex0 = format_hex_lower_16(&key_for_index(0));
         write_sharded_blob(&active_dir, &active_hex0, &vec![2u8; 100]);
         write_sharded_blob(&old_dir, &stale_hex, &vec![3u8; 200]);
-        let r0 = prune_old_cache(Some(&cache_dir)).unwrap();
+        let r0 = prune_old_cache(Some(&cache_dir), None).unwrap();
         assert_eq!(r0.removed_files, 0);
         assert_eq!(r0.freed_bytes, 0);
         assert!(old_dir.exists());
@@ -4724,7 +4854,7 @@ mod tests {
         assert_eq!(scan_tiny.stale_files, 1);
         assert_eq!(scan_tiny.stale_bytes, 200);
 
-        let r_tiny = prune_old_cache(Some(&cache_dir)).unwrap();
+        let r_tiny = prune_old_cache(Some(&cache_dir), None).unwrap();
         assert_eq!(r_tiny.removed_files, 1);
         assert_eq!(r_tiny.freed_bytes, 200);
         assert!(!old_dir.exists());
@@ -4750,7 +4880,7 @@ mod tests {
         assert_eq!(info.stale_files, 3);
         assert_eq!(info.stale_bytes, 150 + 77 + 33);
 
-        let r_full = prune_old_cache(Some(&cache_dir)).unwrap();
+        let r_full = prune_old_cache(Some(&cache_dir), None).unwrap();
         assert_eq!(r_full.removed_files, 3);
         assert_eq!(r_full.freed_bytes, 150 + 77 + 33);
         assert!(!old_dir.exists());
@@ -4775,7 +4905,7 @@ mod tests {
         .unwrap();
         fs::create_dir_all(&old_dir).unwrap();
         write_sharded_blob(&old_dir, &stale_hex, &vec![7u8; 99]);
-        let r_nomatch = prune_old_cache(Some(&cache_dir)).unwrap();
+        let r_nomatch = prune_old_cache(Some(&cache_dir), None).unwrap();
         assert_eq!(r_nomatch.removed_files, 0);
         assert_eq!(r_nomatch.freed_bytes, 0);
         assert!(old_dir.exists());
@@ -4809,7 +4939,7 @@ mod tests {
         assert_eq!(scan.stale_bytes, warm_bad_bytes.len() as u64);
 
         // Post-warm variant keeps freshly-written warm-bad.txt intact.
-        let keep_res = prune_old_cache_keep_quarantine(Some(&cache_dir)).unwrap();
+        let keep_res = prune_old_cache_keep_quarantine(Some(&cache_dir), None).unwrap();
         assert_eq!(keep_res.removed_files, 0);
         assert_eq!(keep_res.freed_bytes, 0);
         assert!(warm_bad.is_file());
@@ -4817,26 +4947,26 @@ mod tests {
 
         // Manual prune_old_cache removes warm-bad.txt even with missing manifest,
         // while still failing closed on blobs*.
-        let prune_res = prune_old_cache(Some(&cache_dir)).unwrap();
+        let prune_res = prune_old_cache(Some(&cache_dir), None).unwrap();
         assert_eq!(prune_res.removed_files, 1);
         assert_eq!(prune_res.freed_bytes, warm_bad_bytes.len() as u64);
         assert!(!warm_bad.exists());
         assert!(old_dir.exists());
 
         // Second clear_warm_bad / None returns false cleanly.
-        assert!(!clear_warm_bad(None));
-        assert!(!clear_warm_bad(Some(&cache_dir)));
+        assert!(!clear_warm_bad(None, None));
+        assert!(!clear_warm_bad(Some(&cache_dir), None));
 
         // Re-create warm-bad.txt and verify clear_warm_bad deletes it and returns true.
         fs::write(&warm_bad, b"cafebabe\n").unwrap();
-        assert!(clear_warm_bad(Some(&cache_dir)));
+        assert!(clear_warm_bad(Some(&cache_dir), None));
         assert!(!warm_bad.exists());
 
         // Non-file warm-bad.txt (directory) is safely skipped.
         fs::create_dir_all(&warm_bad).unwrap();
         assert_eq!(scan_stale_cache(Some(&cache_dir)).stale_files, 0);
-        assert!(!clear_warm_bad(Some(&cache_dir)));
-        let dir_prune = prune_old_cache(Some(&cache_dir)).unwrap();
+        assert!(!clear_warm_bad(Some(&cache_dir), None));
+        let dir_prune = prune_old_cache(Some(&cache_dir), None).unwrap();
         assert_eq!(dir_prune.removed_files, 0);
         assert!(warm_bad.is_dir());
 
@@ -4962,6 +5092,7 @@ mod tests {
                     action: None,
                 },
             ],
+            legacy_settings_issues: Vec::new(),
         };
 
         let mut settings = crate::settings_io::AllSettingsSnapshot::default();
@@ -5187,6 +5318,7 @@ mod tests {
                 power_plan_guid: None,
                 proxy_dlls_found: Vec::new(),
                 checks: Vec::new(),
+                legacy_settings_issues: Vec::new(),
             },
             settings: &crate::settings_io::AllSettingsSnapshot::default(),
             launch: &crate::state::LaunchPrefs::default(),

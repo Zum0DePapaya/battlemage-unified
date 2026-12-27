@@ -18,6 +18,10 @@ import {
   formatConsoleProfileLabel,
   resolveConsoleProfile,
 } from "../src/lib/presets.ts";
+import {
+  CUSTOM_ENV_TRAP_DENYLIST,
+  parseAndValidateCustomEnvText,
+} from "../src/lib/launchPrefs.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "../../..");
@@ -613,4 +617,25 @@ test("W7J: warm elapsed/ETA lifted to App, harmless warm failures softened, Defe
   const tip = "Tip: Use Automatic threads and exclude the cache folder in Windows Defender for faster warming. Use Fast Warm (Drawn Only) to warm only played shaders in minutes.";
   assert.ok(read("pages/SdkPage.tsx").includes(tip));
   assert.ok(read("pages/PlayPage.tsx").includes(tip));
+});
+
+test("W7K: LARP_KEEP_GRAPHICS_PIPELINES denylisted, startWarm terminal-event race guarded, legacy banner wired", () => {
+  assert.ok(CUSTOM_ENV_TRAP_DENYLIST.has("LARP_KEEP_GRAPHICS_PIPELINES"));
+  const res = parseAndValidateCustomEnvText("LARP_KEEP_GRAPHICS_PIPELINES=1");
+  assert.ok(res.error && res.error.includes("LARP_KEEP_GRAPHICS_PIPELINES"));
+
+  const srcRoot = path.join(repoRoot, "apps/larp-launcher/src");
+  const read = (rel) => fs.readFileSync(path.join(srcRoot, rel), "utf8");
+
+  const app = read("App.tsx");
+  assert.ok(app.includes("if (!cur.running && cur.stage !== \"idle\") return cur;"));
+
+  const ipcSrc = read("ipc-contract.ts");
+  assert.ok(ipcSrc.includes("cleanLegacySettings:"));
+  assert.ok(ipcSrc.includes("legacySettingsIssues?: LegacySettingIssue[];"));
+
+  const play = read("pages/PlayPage.tsx");
+  assert.ok(play.includes("Clean Legacy Settings"));
+  assert.ok(play.includes("ipc.cleanLegacySettings()"));
+  assert.ok(play.includes("legacyIssues.length > 0"));
 });

@@ -111,6 +111,7 @@ export default function PlayPage() {
   const [customEnvServerErr, setCustomEnvServerErr] = useState<string | null>(null);
   const [savingConsole, setSavingConsole] = useState(false);
   const [clearingBudgetOverrides, setClearingBudgetOverrides] = useState(false);
+  const [cleaningLegacySettings, setCleaningLegacySettings] = useState(false);
   const [doctorAlertDismissed, setDoctorAlertDismissed] = useState(false);
   const [copiedSummary, setCopiedSummary] = useState(false);
   const [confirmCleanCache, setConfirmCleanCache] = useState(false);
@@ -360,6 +361,27 @@ export default function PlayPage() {
       ctx.notify(errText(e));
     } finally {
       setClearingBudgetOverrides(false);
+    }
+  };
+
+  const legacyIssues = ctx.doctor?.legacySettingsIssues ?? [];
+
+  const handleCleanLegacySettings = async () => {
+    if (cleaningLegacySettings || ctx.hardLocked) return;
+    setCleaningLegacySettings(true);
+    try {
+      const count = legacyIssues.length;
+      await ipc.cleanLegacySettings();
+      await Promise.all([ctx.refreshBootstrap(), ctx.refreshDoctor()]);
+      ctx.notify(
+        count > 0
+          ? `Cleaned ${count} legacy setting${count === 1 ? "" : "s"} — resolution, language, HDR, controls, and upscaler/FG preserved.`
+          : "Legacy settings are already clean.",
+      );
+    } catch (e) {
+      ctx.notify(errText(e));
+    } finally {
+      setCleaningLegacySettings(false);
     }
   };
 
@@ -1379,6 +1401,38 @@ export default function PlayPage() {
               {copiedSummary ? "Copied!" : "Copy Support Summary"}
             </button>
           </div>
+        </div>
+      )}
+
+      {/* Compact Non-Destructive Legacy Settings Banner (ONLY when hazardous leftovers exist) */}
+      {legacyIssues.length > 0 && (
+        <div
+          className="rounded-lg px-4 py-2.5 flex items-center justify-between gap-3 text-[12.5px]"
+          role="status"
+          style={{
+            background: "var(--warn-soft)",
+            border: "1px solid var(--warn-line)",
+            color: "var(--warn)",
+          }}
+        >
+          <span className="flex items-center gap-2 min-w-0">
+            <AlertTriangle size={15} className="flex-none" />
+            <span className="min-w-0">
+              Legacy settings detected:{" "}
+              <span className="mono-sm font-semibold">
+                {legacyIssues.map((i) => `${i.key}=${i.current}`).join(", ")}
+              </span>
+              . Resets only flagged keys (keeps resolution, language, HDR, controls, and upscaler/FG).
+            </span>
+          </span>
+          <button
+            type="button"
+            className="l-btn !min-h-[26px] !py-0 text-[12px] flex-none whitespace-nowrap"
+            disabled={cleaningLegacySettings || ctx.hardLocked}
+            onClick={() => void handleCleanLegacySettings()}
+          >
+            {cleaningLegacySettings ? "Cleaning…" : "Clean Legacy Settings"}
+          </button>
         </div>
       )}
 

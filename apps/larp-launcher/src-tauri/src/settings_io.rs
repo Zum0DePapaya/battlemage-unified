@@ -1573,7 +1573,200 @@ const PRESET_BASELINE_RESET_KEYS: &[&str] = &[
     "sun_shadow_sharpness",
     "sync_interval",
     "nvapi_cvv",
+    "alpha_transmission",
+    "imposter_quality",
 ];
+
+/// A single hazardous legacy setting detected in `settings.ini` or `menu_style.ini`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LegacySettingIssue {
+    /// Target file: `"settings.ini"` or `"menu_style.ini"`.
+    pub file: String,
+    pub key: String,
+    pub current: String,
+    /// Safe reset value (`""` removes the key from `menu_style.ini`).
+    pub safe_value: String,
+    pub reason: String,
+}
+
+fn is_clean_baseline_graphics_key(key: &str) -> bool {
+    if CONSOLE_EXTRA_GRAPHICS_KEYS.contains(&key) {
+        return true;
+    }
+    schema::find_quality_preset("low")
+        .is_some_and(|p| p.entries.iter().any(|&(k, _)| k == key))
+}
+
+/// Detects ONLY real hazardous legacy settings leftovers in `settings.ini` and
+/// `menu_style.ini` for non-preset upgraders. Never flags `frame_generation` on UMA
+/// and never touches resolution, language, HDR, controls, or valid upscaler/FG choices.
+pub fn detect_legacy_settings_issues(
+    settings: &BTreeMap<String, String>,
+    menu: &BTreeMap<String, String>,
+    hw: &HardwareInfo,
+) -> Vec<LegacySettingIssue> {
+    let mut issues = Vec::new();
+    let get_lc = |map: &BTreeMap<String, String>, key: &str| -> Option<(String, String)> {
+        let raw = map.get(key)?.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        Some((raw.to_owned(), raw.to_ascii_lowercase()))
+    };
+
+    // 1. Half-refresh VSync (`sync_interval = 2`)
+    if let Some((raw, lc)) = get_lc(settings, "sync_interval")
+        && lc == "2"
+    {
+        issues.push(LegacySettingIssue {
+            file: "settings.ini".to_owned(),
+            key: "sync_interval".to_owned(),
+            current: raw,
+            safe_value: "default".to_owned(),
+            reason: "Half-refresh VSync (sync_interval=2) caps FPS at half refresh and conflicts with XeLL/FG.".to_owned(),
+        });
+    }
+
+    // 2. Wrong-vendor switches in settings.ini
+    if hw.vendor != GpuVendor::Nvidia {
+        if let Some((raw, lc)) = get_lc(settings, "reflex")
+            && lc != "off"
+            && lc != "default"
+        {
+            issues.push(LegacySettingIssue {
+                file: "settings.ini".to_owned(),
+                key: "reflex".to_owned(),
+                current: raw,
+                safe_value: "off".to_owned(),
+                reason: "NVIDIA Reflex override is active on a non-NVIDIA GPU.".to_owned(),
+            });
+        }
+        if let Some((raw, lc)) = get_lc(settings, "nvapi_cvv")
+            && matches!(lc.as_str(), "on" | "true" | "1")
+        {
+            issues.push(LegacySettingIssue {
+                file: "settings.ini".to_owned(),
+                key: "nvapi_cvv".to_owned(),
+                current: raw,
+                safe_value: "default".to_owned(),
+                reason: "NVIDIA NVAPI CVV override is active on a non-NVIDIA GPU.".to_owned(),
+            });
+        }
+    }
+    if hw.vendor != GpuVendor::Amd
+        && let Some((raw, lc)) = get_lc(settings, "antilag2")
+        && matches!(lc.as_str(), "on" | "true" | "1")
+    {
+        issues.push(LegacySettingIssue {
+            file: "settings.ini".to_owned(),
+            key: "antilag2".to_owned(),
+            current: raw,
+            safe_value: "off".to_owned(),
+            reason: "AMD Anti-Lag 2 is active on a non-AMD GPU.".to_owned(),
+        });
+    }
+
+    // 3. menu_style.ini leftovers
+    if hw.vendor != GpuVendor::Nvidia {
+        if let Some((raw, lc)) = get_lc(menu, "fg_backend")
+            && lc == "streamline"
+        {
+            issues.push(LegacySettingIssue {
+                file: "menu_style.ini".to_owned(),
+                key: "fg_backend".to_owned(),
+                current: raw,
+                safe_value: String::new(),
+                reason: "NVIDIA Streamline frame-gen backend is set on a non-NVIDIA GPU.".to_owned(),
+            });
+        }
+        if let Some((raw, _)) = get_lc(menu, "mfg_unlocker") {
+            issues.push(LegacySettingIssue {
+                file: "menu_style.ini".to_owned(),
+                key: "mfg_unlocker".to_owned(),
+                current: raw,
+                safe_value: String::new(),
+                reason: "NVIDIA MFG unlocker override is set on a non-NVIDIA GPU.".to_owned(),
+            });
+        }
+    }
+    if let Some((raw, _)) = get_lc(menu, "card_budget") {
+        issues.push(LegacySettingIssue {
+            file: "menu_style.ini".to_owned(),
+            key: "card_budget".to_owned(),
+            current: raw,
+            safe_value: String::new(),
+            reason: "Manual card_budget override caps adapter VRAM pool.".to_owned(),
+        });
+    }
+    if !is_uma_adapter(hw)
+        && hw.vram_mb >= 11_000
+        && let Some((raw, _)) = get_lc(menu, "stream_budget")
+    {
+        issues.push(LegacySettingIssue {
+            file: "menu_style.ini".to_owned(),
+            key: "stream_budget".to_owned(),
+            current: raw,
+            safe_value: String::new(),
+            reason: "Manual stream_budget caps native VRAM streaming pool on >=11 GB discrete GPU.".to_owned(),
+        });
+    }
+
+    // 4. unlock_broken_settings = true
+    if let Some((raw, lc)) = get_lc(settings, "unlock_broken_settings")
+        && matches!(lc.as_str(), "true" | "on" | "1")
+    {
+        issues.push(LegacySettingIssue {
+            file: "settings.ini".to_owned(),
+            key: "unlock_broken_settings".to_owned(),
+            current: raw,
+            safe_value: "false".to_owned(),
+            reason: "unlock_broken_settings unlocks known-broken visual/stability overrides.".to_owned(),
+        });
+    }
+
+    // 5. Polluted [untested] graphics keys (non-default keys outside clean preset baseline)
+    for def in schema::raw::SETTINGS {
+        if def.page != schema::raw::Page::Untested || is_clean_baseline_graphics_key(def.key) {
+            continue;
+        }
+        if let Some((raw, lc)) = get_lc(settings, def.key)
+            && lc != "default"
+        {
+            issues.push(LegacySettingIssue {
+                file: "settings.ini".to_owned(),
+                key: def.key.to_owned(),
+                current: raw,
+                safe_value: "default".to_owned(),
+                reason: "Polluted [untested] graphics override outside clean preset baseline.".to_owned(),
+            });
+        }
+    }
+
+    issues
+}
+
+/// Builds a surgical [`SettingsPatch`] that resets ONLY the flagged legacy issues
+/// while preserving resolution, language, HDR, controls, and upscaler/FG choices.
+pub fn build_legacy_settings_clean_patch(issues: &[LegacySettingIssue]) -> SettingsPatch {
+    let mut patch = SettingsPatch::default();
+    for issue in issues {
+        match issue.file.as_str() {
+            "settings.ini" => {
+                patch
+                    .settings
+                    .insert(issue.key.clone(), issue.safe_value.clone());
+            }
+            "menu_style.ini" => {
+                patch
+                    .menu
+                    .insert(issue.key.clone(), issue.safe_value.clone());
+            }
+            _ => {}
+        }
+    }
+    patch
+}
 
 /// Resets graphics, `[untested]`, VSync, and wrong-vendor keys to clean defaults
 /// before applying any preset's overrides. Preserves user `resolution`, `language`,
@@ -1591,6 +1784,18 @@ fn reset_preset_baseline_defaults(patch: &mut SettingsPatch, hw: &HardwareInfo) 
     for &k in PRESET_BASELINE_RESET_KEYS {
         patch.settings.insert(k.to_owned(), "default".to_owned());
     }
+    patch
+        .settings
+        .insert("unlock_broken_settings".into(), "false".into());
+    patch
+        .settings
+        .insert("frame_generator".into(), "default".into());
+    patch
+        .settings
+        .insert("frame_generation".into(), "off".into());
+    // Clear legacy manual budget overrides so presets start from auto VRAM pools.
+    patch.menu.insert("stream_budget".into(), String::new());
+    patch.menu.insert("card_budget".into(), String::new());
     // Keep AMD Anti-Lag 2 off (#113) and prevent stale values leaking across presets.
     patch.settings.insert("antilag2".into(), "off".into());
 
@@ -2456,7 +2661,7 @@ mod tests {
         );
         assert_eq!(patch_a750.menu.get("stream_budget").map(String::as_str), Some(""));
 
-        // Intel UMA adapter (e.g. Arc 140V / B390 even with large shared budget): must keep FG off.
+        // B580Smooth keeps FG off on UMA (Recommended enables 2x XeSS-FG on >18 GB UMA such as B390).
         let mut uma = mock_hw(GpuVendor::Intel, 128);
         uma.is_uma = true;
         uma.local_budget_mb = 12_288;
@@ -3551,5 +3756,158 @@ mfg_unlocker = 1
         assert!(!nv_rec.settings.contains_key("reflex"));
         assert!(!nv_rec.menu.contains_key("fg_backend"));
         assert!(!nv_rec.menu.contains_key("mfg_unlocker"));
+    }
+
+    #[test]
+    fn all_presets_clear_unlock_broken_budgets_alpha_imposter_and_stale_fg() {
+        let b580 = mock_hw(GpuVendor::Intel, 12_288);
+        for preset in [
+            PresetId::Low,
+            PresetId::Medium,
+            PresetId::High,
+            PresetId::Ultra,
+            PresetId::Recommended,
+            PresetId::B580Smooth,
+        ] {
+            let patch = compute_preset_patch(preset, &b580, true, false);
+            assert_eq!(
+                patch.settings.get("unlock_broken_settings").map(String::as_str),
+                Some("false"),
+                "{preset:?} must clear unlock_broken_settings"
+            );
+            assert_eq!(
+                patch.settings.get("alpha_transmission").map(String::as_str),
+                Some("default"),
+                "{preset:?} must reset alpha_transmission"
+            );
+            assert_eq!(
+                patch.settings.get("imposter_quality").map(String::as_str),
+                Some("default"),
+                "{preset:?} must reset imposter_quality"
+            );
+            assert_eq!(
+                patch.menu.get("card_budget").map(String::as_str),
+                Some(""),
+                "{preset:?} must strip card_budget"
+            );
+            assert_eq!(
+                patch.menu.get("stream_budget").map(String::as_str),
+                Some(""),
+                "{preset:?} must uncap stream_budget on B580"
+            );
+            assert_eq!(
+                patch.settings.get("frame_generator").map(String::as_str),
+                Some("default"),
+                "{preset:?} must clear stale frame_generator when FG DLL absent"
+            );
+            assert_eq!(
+                patch.settings.get("frame_generation").map(String::as_str),
+                Some("off"),
+                "{preset:?} must clear stale frame_generation when FG DLL absent"
+            );
+            assert_ne!(patch.settings.get("frame_rate").map(String::as_str), Some("30"));
+        }
+
+        // B390 >18 GB UMA Recommended still enables XeSS-FG 2x when XeSS-FG DLL is installed.
+        let mut b390 = mock_hw(GpuVendor::Intel, 128);
+        b390.is_uma = true;
+        b390.total_ram_mb = 32_768;
+        b390.local_budget_mb = 20_480;
+        let rec_b390 = compute_preset_patch(PresetId::Recommended, &b390, true, true);
+        assert_eq!(rec_b390.settings.get("frame_generator").map(String::as_str), Some("xess"));
+        assert_eq!(rec_b390.settings.get("frame_generation").map(String::as_str), Some("2x"));
+        assert_eq!(rec_b390.settings.get("unlock_broken_settings").map(String::as_str), Some("false"));
+        assert_eq!(rec_b390.menu.get("card_budget").map(String::as_str), Some(""));
+        assert_eq!(rec_b390.menu.get("stream_budget").map(String::as_str), Some(""));
+    }
+
+    #[test]
+    fn detect_legacy_settings_issues_flags_only_hazardous_leftovers_and_allows_uma_fg() {
+        let b580 = mock_hw(GpuVendor::Intel, 12_288);
+        let mut settings = BTreeMap::new();
+        settings.insert("resolution".into(), "2560x1440".into());
+        settings.insert("language".into(), "en".into());
+        settings.insert("hdr".into(), "on".into());
+        settings.insert("upscaler".into(), "xess".into());
+        settings.insert("frame_generation".into(), "3x".into());
+        settings.insert("sync_interval".into(), "2".into());
+        settings.insert("reflex".into(), "boost".into());
+        settings.insert("antilag2".into(), "on".into());
+        settings.insert("nvapi_cvv".into(), "on".into());
+        settings.insert("unlock_broken_settings".into(), "true".into());
+        settings.insert("alpha_transmission".into(), "ultra".into());
+        settings.insert("imposter_quality".into(), "high".into());
+        settings.insert("global_illumination_quality".into(), "medium".into());
+
+        let mut menu = BTreeMap::new();
+        menu.insert("fg_backend".into(), "streamline".into());
+        menu.insert("mfg_unlocker".into(), "1".into());
+        menu.insert("card_budget".into(), "8192".into());
+        menu.insert("stream_budget".into(), "3400".into());
+
+        let issues = detect_legacy_settings_issues(&settings, &menu, &b580);
+        let keys: Vec<&str> = issues.iter().map(|i| i.key.as_str()).collect();
+        for expected in [
+            "sync_interval",
+            "reflex",
+            "nvapi_cvv",
+            "antilag2",
+            "fg_backend",
+            "mfg_unlocker",
+            "card_budget",
+            "stream_budget",
+            "unlock_broken_settings",
+            "alpha_transmission",
+            "imposter_quality",
+        ] {
+            assert!(keys.contains(&expected), "missing expected issue {expected}: {keys:?}");
+        }
+        assert!(!keys.contains(&"global_illumination_quality"));
+        assert!(!keys.contains(&"frame_generation"));
+        assert!(!keys.contains(&"resolution"));
+
+        let clean_patch = build_legacy_settings_clean_patch(&issues);
+        assert!(!clean_patch.settings.contains_key("resolution"));
+        assert!(!clean_patch.settings.contains_key("language"));
+        assert!(!clean_patch.settings.contains_key("hdr"));
+        assert!(!clean_patch.settings.contains_key("upscaler"));
+        assert!(!clean_patch.settings.contains_key("frame_generation"));
+        assert_eq!(clean_patch.settings.get("unlock_broken_settings").map(String::as_str), Some("false"));
+        assert_eq!(clean_patch.menu.get("stream_budget").map(String::as_str), Some(""));
+
+        // 16 GB UMA with XeSS-FG enabled and stream_budget=2560 must NOT be flagged!
+        let mut uma16 = mock_hw(GpuVendor::Intel, 128);
+        uma16.is_uma = true;
+        uma16.total_ram_mb = 16_384;
+        uma16.local_budget_mb = 8_382;
+        let mut uma_settings = BTreeMap::new();
+        uma_settings.insert("frame_generator".into(), "xess".into());
+        uma_settings.insert("frame_generation".into(), "2x".into());
+        let mut uma_menu = BTreeMap::new();
+        uma_menu.insert("stream_budget".into(), "2560".into());
+        assert!(
+            detect_legacy_settings_issues(&uma_settings, &uma_menu, &uma16).is_empty(),
+            "UMA FG choice and UMA stream_budget must never be flagged"
+        );
+
+        // Clean presets must produce zero legacy issues on B580.
+        for preset in [
+            PresetId::B580Smooth,
+            PresetId::Recommended,
+            PresetId::Low,
+            PresetId::Medium,
+            PresetId::High,
+            PresetId::Ultra,
+            PresetId::SeriesS,
+            PresetId::SeriesX,
+            PresetId::Ps5Pro,
+        ] {
+            let p = compute_preset_patch(preset, &b580, true, true);
+            let preset_issues = detect_legacy_settings_issues(&p.settings, &p.menu, &b580);
+            assert!(
+                preset_issues.is_empty(),
+                "clean preset {preset:?} must have zero legacy issues, got: {preset_issues:?}"
+            );
+        }
     }
 }

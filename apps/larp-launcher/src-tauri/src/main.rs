@@ -926,26 +926,66 @@ async fn fix_nv_profile(app: State<'_, AppState>, mb: u32) -> Reply<NvProfileRes
     .await
 }
 
+fn read_pipeline_cache_dir(st: &AppState, resolved: &ResolvedPaths) -> Option<PathBuf> {
+    let _io = st.settings_io.lock().unwrap();
+    settings_io::load_all_settings(
+        resolved.settings_ini.as_deref().map(Path::new),
+        None,
+        None,
+    )
+    .ok()
+    .and_then(|s| s.layer.get("pipeline_cache_dir").cloned())
+    .map(|s| s.trim().to_owned())
+    .filter(|s| !s.is_empty())
+    .map(PathBuf::from)
+}
+
+#[tauri::command]
+async fn clean_legacy_settings(app: State<'_, AppState>) -> Reply<AllSettingsSnapshot> {
+    let st = app.inner().clone();
+    blocking(move || {
+        if st.runner.is_hard_locked() {
+            return Err(
+                "Cannot modify settings while shader pre-compilation or benchmark is running."
+                    .to_owned(),
+            );
+        }
+        let resolved = st.resolved_paths();
+        let agility_dir = doctor::resolve_agility_dir(resolved.larp_exe.as_deref().map(Path::new));
+        let hw = doctor::detect_hardware_with_agility(agility_dir.as_deref());
+        let _io = st.settings_io.lock().unwrap();
+        let snap = settings_io::load_all_settings(
+            resolved.settings_ini.as_deref().map(Path::new),
+            resolved.menu_style_ini.as_deref().map(Path::new),
+            resolved.controls_ini.as_deref().map(Path::new),
+        )?;
+        let issues = settings_io::detect_legacy_settings_issues(&snap.settings, &snap.menu, &hw);
+        if issues.is_empty() {
+            return Ok(snap);
+        }
+        let patch = settings_io::build_legacy_settings_clean_patch(&issues);
+        let updated = settings_io::save_settings_patch(
+            resolved.settings_ini.as_deref().map(Path::new),
+            resolved.menu_style_ini.as_deref().map(Path::new),
+            resolved.controls_ini.as_deref().map(Path::new),
+            &patch,
+            false,
+        )?;
+        clear_launch_overrides_for_patch(&st.data_dir, &st.state, &patch)?;
+        Ok(updated)
+    })
+    .await
+}
+
 #[tauri::command]
 async fn cache_info(app: State<'_, AppState>) -> Reply<CacheInfo> {
     let st = app.inner().clone();
     blocking(move || {
         let resolved = st.resolved_paths();
-        let pipe_dir = {
-            let _io = st.settings_io.lock().unwrap();
-            settings_io::load_all_settings(
-                resolved.settings_ini.as_deref().map(Path::new),
-                None,
-                None,
-            )
-            .ok()
-            .and_then(|s| s.layer.get("pipeline_cache_dir").cloned())
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-        };
+        let pipe_dir = read_pipeline_cache_dir(&st, &resolved);
         Ok(doctor::collect_cache_info(
             resolved.cache_dir.as_deref().map(Path::new),
-            pipe_dir.as_deref().map(Path::new),
+            pipe_dir.as_deref(),
         ))
     })
     .await
@@ -962,7 +1002,11 @@ async fn clean_compiled_cache(app: State<'_, AppState>) -> Reply<CleanCacheResul
             );
         }
         let resolved = st.resolved_paths();
-        doctor::clean_compiled_cache(resolved.cache_dir.as_deref().map(Path::new))
+        let pipe_dir = read_pipeline_cache_dir(&st, &resolved);
+        doctor::clean_compiled_cache(
+            resolved.cache_dir.as_deref().map(Path::new),
+            pipe_dir.as_deref(),
+        )
     })
     .await
 }
@@ -978,7 +1022,11 @@ async fn prune_old_cache(app: State<'_, AppState>) -> Reply<CleanCacheResult> {
             );
         }
         let resolved = st.resolved_paths();
-        doctor::prune_old_cache(resolved.cache_dir.as_deref().map(Path::new))
+        let pipe_dir = read_pipeline_cache_dir(&st, &resolved);
+        doctor::prune_old_cache(
+            resolved.cache_dir.as_deref().map(Path::new),
+            pipe_dir.as_deref(),
+        )
     })
     .await
 }
@@ -1400,7 +1448,10 @@ fn main() {
             fs::create_dir_all(&webview_dir)?;
 
             let (mut loaded_state, startup_notice) = load_state(&data_dir);
-            if loaded_state.schema_version < state::CURRENT_SCHEMA_VERSION {
+            if loaded_state.schema_version < state::CURRENT_SCHEMA_VERSION
+                || loaded_state.launch.stream_budget_override.is_some()
+                || loaded_state.launch.card_budget_override.is_some()
+            {
                 let hw = doctor::detect_hardware();
                 if state::migrate_legacy_state(&mut loaded_state, hw.is_uma, hw.vram_mb) {
                     let _ = save_state(&data_dir, &loaded_state);
@@ -1495,6 +1546,7 @@ fn main() {
             export_saves_zip,
             hardware_info,
             doctor_run,
+            clean_legacy_settings,
             enable_dev_mode,
             fix_nv_profile,
             cache_info,

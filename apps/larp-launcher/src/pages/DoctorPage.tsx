@@ -60,6 +60,8 @@ function formatDoctorAction(action: string, uiT: UiTranslateFn): string {
       return uiT("doctor.actionFixNvProfile");
     case "enable_dev_mode":
       return uiT("doctor.actionEnableDevMode");
+    case "clean_legacy_settings":
+      return "Clean Legacy Settings";
     default:
       return action;
   }
@@ -132,6 +134,19 @@ export default function DoctorPage() {
       await run();
     } catch (e) {
       ctx.notify(uiT("doctor.nvHeapFixFailed", { error: errText(e) }));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const cleanLegacy = async () => {
+    setBusy(true);
+    try {
+      await ipc.cleanLegacySettings();
+      await Promise.all([ctx.refreshBootstrap(), run()]);
+      ctx.notify("Cleaned flagged legacy settings.");
+    } catch (e) {
+      ctx.notify(errText(e));
     } finally {
       setBusy(false);
     }
@@ -374,6 +389,11 @@ export default function DoctorPage() {
                     {c.id === "nv_shader_heap" && hw?.vendor === "nvidia" && (
                       <button type="button" className="l-btn l-btn-primary !min-h-[28px] text-xs" disabled={busy} onClick={() => void fixHeap()}>
                         <Wrench size={13} /> {uiT("doctor.set2048Mb")}
+                      </button>
+                    )}
+                    {c.id === "settings_hygiene" && (
+                      <button type="button" className="l-btn l-btn-primary !min-h-[28px] text-xs" disabled={busy || ctx.hardLocked} onClick={() => void cleanLegacy()}>
+                        <Wrench size={13} /> Clean Legacy Settings
                       </button>
                     )}
                     {showConfigurePath && (

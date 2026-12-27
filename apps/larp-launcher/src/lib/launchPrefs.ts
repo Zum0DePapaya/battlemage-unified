@@ -79,6 +79,7 @@ export const CUSTOM_ENV_TRAP_DENYLIST = new Set([
   "LARP_BARRIER_NARROW",
   "LARP_OPT_BUFFER_BARRIERS",
   "LARP_FAST_LEGACY_MUL",
+  "LARP_KEEP_GRAPHICS_PIPELINES",
 ]);
 
 export interface CustomEnvParseResult {

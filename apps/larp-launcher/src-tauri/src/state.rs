@@ -129,6 +129,7 @@ pub const CUSTOM_ENV_TRAP_DENYLIST: &[&str] = &[
     "LARP_BARRIER_NARROW",
     "LARP_OPT_BUFFER_BARRIERS",
     "LARP_FAST_LEGACY_MUL",
+    "LARP_KEEP_GRAPHICS_PIPELINES",
 ];
 
 /// Checks whether a custom env variable name matches `^LARP_[A-Z0-9_]+$`.
@@ -383,17 +384,18 @@ impl Default for LauncherState {
     }
 }
 
-/// One-time migration for schema_version < 3: unconditionally clears hidden legacy
-/// `stream_budget_override` and `card_budget_override` CLI overrides regardless of GPU VRAM or UMA,
-/// since `settings.ini` / `menu_style.ini` is the single source of truth and there is no UI for
-/// those CLI overrides. Keeps `console_override` and `skip_to_iis` intact.
+/// Migration / startup hygiene: unconditionally clears hidden legacy
+/// `stream_budget_override` and `card_budget_override` CLI overrides regardless of
+/// `schema_version` (including `schema_version >= 3`, since v0.7.0 already wrote schema v3
+/// and no UI exposes those fields) and bumps older schemas to `CURRENT_SCHEMA_VERSION`.
+/// Keeps `console_override` and `skip_to_iis` intact.
 pub fn migrate_legacy_state(state: &mut LauncherState, _is_uma: bool, _vram_mb: u64) -> bool {
-    if state.schema_version >= CURRENT_SCHEMA_VERSION {
-        return false;
+    let cleared_budgets = state.launch.clear_budget_overrides();
+    let bumped_schema = state.schema_version < CURRENT_SCHEMA_VERSION;
+    if bumped_schema {
+        state.schema_version = CURRENT_SCHEMA_VERSION;
     }
-    state.launch.clear_budget_overrides();
-    state.schema_version = CURRENT_SCHEMA_VERSION;
-    true
+    cleared_budgets || bumped_schema
 }
 
 /// Returns `%LOCALAPPDATA%\larp-launcher` (falling back to temp dir only if env is absent).
@@ -660,7 +662,7 @@ mod tests {
     }
 
     #[test]
-    fn schema_v0_v1_v2_migration_clears_all_budget_overrides_unconditionally_and_preserves_v3_manual() {
+    fn schema_migration_always_clears_hidden_budget_overrides_including_v3() {
         let dir = temp_dir("migrate-v3");
         let legacy_v0_json = r#"{
             "launch": {
@@ -683,25 +685,31 @@ mod tests {
         assert_eq!(loaded.launch.card_budget_override, None);
         assert_eq!(loaded.launch.console_override.as_deref(), Some("series-x"));
         assert!(loaded.launch.skip_to_iis);
+        // Clean v3 state is an idempotent no-op.
+        assert!(!migrate_legacy_state(&mut loaded, false, 12_288));
 
-        // Schema v3 manual overrides stay until explicitly cleared.
+        // Schema v3 states carrying hidden legacy budget overrides (e.g. from v0.7.0)
+        // are ALSO unconditionally cleared.
         loaded.launch.stream_budget_override = Some(3072);
         loaded.launch.card_budget_override = Some(8192);
-        assert!(!migrate_legacy_state(&mut loaded, false, 12_288));
-        assert_eq!(loaded.launch.stream_budget_override, Some(3072));
-        assert_eq!(loaded.launch.card_budget_override, Some(8192));
+        assert!(migrate_legacy_state(&mut loaded, false, 12_288));
+        assert_eq!(loaded.launch.stream_budget_override, None);
+        assert_eq!(loaded.launch.card_budget_override, None);
+        assert_eq!(loaded.launch.console_override.as_deref(), Some("series-x"));
+        assert!(loaded.launch.skip_to_iis);
 
-        // v0, v1, v2 states on B580 (12288 MB), B570 (10074 MB), 8 GB (8192 MB), and UMA (16384 MB)
+        // v0, v1, v2, and v3 states on B580 (12288 MB), B570 (10074 MB), 8 GB (8192 MB), and UMA (16384 MB)
         // all clear Some(2048), Some(3400), and card_budget_override unconditionally.
         let cases: &[(u32, bool, u64, u64, u64)] = &[
             (0, false, 12_288, 2048, 4096),
             (1, false, 10_074, 2048, 6144), // B570 10074 MB
             (2, false, 10_074, 2048, 6144), // B570 10074 MB already on v2
             (2, false, 12_288, 3400, 8192), // B580 on v2
+            (3, false, 12_288, 3400, 8192), // B580 on v3 (v0.7.0 upgrade)
             (1, false, 8_192, 3400, 4096),  // 8 GB discrete
             (2, false, 8_192, 2048, 4096),  // 8 GB discrete on v2
             (0, true, 16_384, 3400, 4096),  // UMA
-            (2, true, 16_384, 2048, 6144),  // UMA on v2
+            (3, true, 16_384, 2048, 6144),  // UMA on v3
         ];
         for &(ver, is_uma, vram_mb, stream_mb, card_mb) in cases {
             let mut st = LauncherState {
@@ -838,6 +846,7 @@ mod tests {
             ("LARP_NO_LIVE_QUADS", "all"),
             ("LARP_NO_LIVE_QUADS", "ALL"),
             ("LARP_FAST_LEGACY_MUL", "1"),
+            ("LARP_KEEP_GRAPHICS_PIPELINES", "1"),
         ] {
             assert!(
                 validate_custom_env_entry(k, v).is_err(),

@@ -497,6 +497,14 @@ export interface DoctorCheck {
   action: string | null;
 }
 
+export interface LegacySettingIssue {
+  file: string;
+  key: string;
+  current: string;
+  safeValue: string;
+  reason: string;
+}
+
 export interface DoctorReport {
   hardware: HardwareInfo;
   devModeEnabled: boolean | null;
@@ -504,6 +512,7 @@ export interface DoctorReport {
   powerPlanGuid: string | null;
   proxyDllsFound: string[];
   checks: DoctorCheck[];
+  legacySettingsIssues?: LegacySettingIssue[];
 }
 
 export interface CrashDiagnosis {
@@ -710,6 +719,7 @@ export const ipc = {
   // Doctor, Hardware, Cache & SDK
   hardwareInfo: () => invoke<HardwareInfo>("hardware_info"),
   doctorRun: () => invoke<DoctorReport>("doctor_run"),
+  cleanLegacySettings: () => invoke<AllSettingsSnapshot>("clean_legacy_settings"),
   enableDevMode: () => invoke<DevModeResult>("enable_dev_mode"),
   fixNvProfile: (mb: 1024 | 2048) =>
     invoke<NvProfileResult>("fix_nv_profile", { mb }),

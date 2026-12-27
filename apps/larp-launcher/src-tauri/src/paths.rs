@@ -115,7 +115,9 @@ fn localappdata_larp() -> PathBuf {
 }
 
 /// Auto-discovers launcher paths in strict priority order:
-/// 1. saved state -> 2. `game-dir.txt` -> 3. env (`LARP_GAME_DIR`/`LARP_CACHE_DIR`/`LARP_DATA_DIR`)
+/// 1. bundled `larp.exe` beside the running launcher binary (prevents stale old-folder upgrades)
+///    -> valid saved state -> `discover_larp_exe`
+/// 2. `game-dir.txt` -> 3. env (`LARP_GAME_DIR`/`LARP_CACHE_DIR`/`LARP_DATA_DIR`)
 /// -> 4. beside `larp.exe` (`bin\` parent) -> 5. `%LOCALAPPDATA%\larp`.
 pub fn resolve_paths(saved: &ConfiguredPaths) -> ResolvedPaths {
     let exe_dir = std::env::current_exe()
@@ -123,7 +125,11 @@ pub fn resolve_paths(saved: &ConfiguredPaths) -> ResolvedPaths {
         .and_then(|p| p.parent().map(Path::to_path_buf));
     let cwd = std::env::current_dir().ok();
 
-    let larp_exe = non_empty_path(&saved.larp_exe).or_else(|| discover_larp_exe(exe_dir.as_deref(), cwd.as_deref()));
+    let larp_exe = resolve_larp_exe(
+        non_empty_path(&saved.larp_exe),
+        exe_dir.as_deref(),
+        cwd.as_deref(),
+    );
     let larp_root = larp_exe.as_deref().and_then(larp_root_from_exe);
 
     let mut game_txt_dirs = Vec::new();
@@ -289,6 +295,34 @@ fn discover_presentmon_exe(larp_root: Option<&Path>) -> Option<PathBuf> {
         dirs.push(PathBuf::from(local).join("Programs"));
     }
     find_presentmon_in_dirs(&dirs)
+}
+
+/// Finds a bundled `larp.exe` sitting directly beside the running launcher binary
+/// (`<exe_dir>\larp.exe` or `<exe_dir>\bin\larp.exe`).
+fn bundled_larp_exe(exe_dir: Option<&Path>) -> Option<PathBuf> {
+    let d = exe_dir?;
+    [d.join("larp.exe"), d.join("bin").join("larp.exe")]
+        .into_iter()
+        .find(|p| p.is_file())
+}
+
+/// Resolves the active `larp.exe` binary:
+/// - If a valid `larp.exe` or `bin\larp.exe` sits directly beside the running launcher
+///   (`exe_dir`), prefer that bundled runtime over a stale `saved_larp_exe` from an older
+///   extracted folder.
+/// - Otherwise validate `saved_larp_exe` with `.is_file()` before accepting it (so deleted
+///   old folders fall back cleanly instead of failing), falling back to `discover_larp_exe`.
+fn resolve_larp_exe(
+    saved_larp_exe: Option<PathBuf>,
+    exe_dir: Option<&Path>,
+    cwd: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(bundled) = bundled_larp_exe(exe_dir) {
+        return Some(bundled);
+    }
+    saved_larp_exe
+        .filter(|p| p.is_file())
+        .or_else(|| discover_larp_exe(exe_dir, cwd))
 }
 
 fn discover_larp_exe(exe_dir: Option<&Path>, cwd: Option<&Path>) -> Option<PathBuf> {
@@ -1030,6 +1064,52 @@ mod tests {
         let exe = game.join("MissingGame.exe");
         fs::write(&exe, b"MZ").unwrap();
         assert_eq!(validate_game_dir(&game).unwrap(), exe);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_larp_exe_prefers_bundled_on_upgrade_and_drops_missing_saved_exe() {
+        let dir = temp_dir("larp-exe-upgrade");
+        let old_dir = dir.join("v0.7.0");
+        let new_dir = dir.join("v0.8.0");
+        let dev_dir = dir.join("dev-empty-exe-dir");
+        let cwd_dir = dir.join("cwd-fallback");
+        fs::create_dir_all(old_dir.join("bin")).unwrap();
+        fs::create_dir_all(new_dir.join("bin")).unwrap();
+        fs::create_dir_all(&dev_dir).unwrap();
+        fs::create_dir_all(cwd_dir.join("bin")).unwrap();
+
+        let old_exe = old_dir.join("bin").join("larp.exe");
+        let new_exe = new_dir.join("bin").join("larp.exe");
+        let cwd_exe = cwd_dir.join("bin").join("larp.exe");
+        fs::write(&old_exe, b"MZ-old").unwrap();
+        fs::write(&new_exe, b"MZ-new").unwrap();
+        fs::write(&cwd_exe, b"MZ-cwd").unwrap();
+
+        // 1. New-folder upgrade: bundled v0.8.0\bin\larp.exe overrides stale saved v0.7.0\bin\larp.exe.
+        assert_eq!(
+            resolve_larp_exe(Some(old_exe.clone()), Some(&new_dir), Some(&cwd_dir)),
+            Some(new_exe.clone())
+        );
+
+        // 2. Non-bundled dev tree: valid manual saved larp.exe is preserved cleanly.
+        assert_eq!(
+            resolve_larp_exe(Some(old_exe.clone()), Some(&dev_dir), Some(&cwd_dir)),
+            Some(old_exe.clone())
+        );
+
+        // 3. Deleted/missing saved larp.exe is rejected via .is_file() and falls back to discovery.
+        let deleted_exe = dir.join("v0.5.0").join("bin").join("larp.exe");
+        assert_eq!(
+            resolve_larp_exe(Some(deleted_exe.clone()), Some(&dev_dir), Some(&cwd_dir)),
+            Some(cwd_exe.clone())
+        );
+        // And when bundled in v0.8.0 with deleted saved v0.5.0, bundled wins.
+        assert_eq!(
+            resolve_larp_exe(Some(deleted_exe), Some(&new_dir), None),
+            Some(new_exe)
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -1130,6 +1130,19 @@ impl GameRunner {
         let shaders_only_flag = shaders_only.unwrap_or(false);
         let drawn_only_flag = drawn_only.unwrap_or(false);
         let cache_dir = resolved.cache_dir.as_deref().map(PathBuf::from);
+        let pipeline_cache_dir = {
+            let _io = settings_io_lock.lock().unwrap();
+            crate::settings_io::load_all_settings(
+                resolved.settings_ini.as_deref().map(Path::new),
+                None,
+                None,
+            )
+            .ok()
+            .and_then(|s| s.layer.get("pipeline_cache_dir").cloned())
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+        };
         let args = build_larp_warm_args(shaders_only_flag, drawn_only_flag, effective_jobs);
 
         let mut env_overrides: Vec<(String, OsString)> = build_shared_larp_env(&resolved, &larp_exe)
@@ -1140,7 +1153,10 @@ impl GameRunner {
             env_overrides.push((k, OsString::from(v)));
         }
 
-        if !shaders_only_flag && !drawn_only_flag && crate::doctor::clear_warm_bad(cache_dir.as_deref()) {
+        if !shaders_only_flag
+            && !drawn_only_flag
+            && crate::doctor::clear_warm_bad(cache_dir.as_deref(), pipeline_cache_dir.as_deref())
+        {
             let _ = app.emit(
                 EVENT_LOG,
                 LogLinePayload {
@@ -1250,6 +1266,7 @@ impl GameRunner {
                 stdout_handle,
                 stderr_handle,
                 cache_dir,
+                pipeline_cache_dir,
                 shaders_only_flag,
             );
         });
@@ -1724,6 +1741,14 @@ fn pump_warm_stderr<R: std::io::Read>(reader: R, app: AppHandle) -> Option<Strin
     last_non_empty
 }
 
+fn cancelled_warm_message(exit_code: Option<i32>) -> String {
+    if exit_code == Some(0) {
+        "Shader pre-compilation cancelled — partial progress was saved to cache.".to_owned()
+    } else {
+        "Shader pre-compilation cancelled (process terminated before final flush).".to_owned()
+    }
+}
+
 fn wait_for_warm_end(
     mut child: SpawnedChild,
     runner: GameRunner,
@@ -1733,6 +1758,7 @@ fn wait_for_warm_end(
     stdout_handle: Option<thread::JoinHandle<WarmStdoutSummary>>,
     stderr_handle: Option<thread::JoinHandle<Option<String>>>,
     cache_dir: Option<PathBuf>,
+    pipeline_cache_dir: Option<PathBuf>,
     shaders_only: bool,
 ) {
     let wait_res = child.wait();
@@ -1773,8 +1799,7 @@ fn wait_for_warm_end(
             built: last_built,
             failed: last_failed,
             elapsed_ms: Some(stdout_summary.done.map_or(wall_ms, |d| d.4)),
-            message: "Shader pre-compilation cancelled — partial progress was saved to cache."
-                .to_owned(),
+            message: cancelled_warm_message(exit_code),
         }
     } else if wait_err.is_some() || exit_code != Some(0) {
         let msg = wait_err
@@ -1842,7 +1867,10 @@ fn wait_for_warm_end(
     };
 
     if should_prune {
-        match crate::doctor::prune_old_cache_keep_quarantine(cache_dir.as_deref()) {
+        match crate::doctor::prune_old_cache_keep_quarantine(
+            cache_dir.as_deref(),
+            pipeline_cache_dir.as_deref(),
+        ) {
             Ok(res) if res.freed_bytes > 0 => {
                 let mb = (res.freed_bytes as f64) / (1024.0 * 1024.0);
                 let label = if mb >= 10.0 {
@@ -2915,6 +2943,21 @@ mod tests {
 
         // Explicitly prove parent still holds extra handles without affecting child EOF.
         let _ = CloseHandle;
+    }
+
+    #[test]
+    fn cancelled_warm_message_distinguishes_clean_flush_from_forced_termination() {
+        let clean = cancelled_warm_message(Some(0));
+        assert!(clean.contains("partial progress was saved to cache"), "got: {clean}");
+
+        for code in [None, Some(1), Some(-1), Some(0xC000_013Au32 as i32)] {
+            let forced = cancelled_warm_message(code);
+            assert!(
+                forced.contains("process terminated before final flush"),
+                "exit_code={code:?} got: {forced}"
+            );
+            assert!(!forced.contains("partial progress was saved"));
+        }
     }
 }
 

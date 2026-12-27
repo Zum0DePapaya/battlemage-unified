@@ -1071,9 +1071,25 @@ export default function App() {
         window.clearTimeout(warmDismissTimer.current);
         warmDismissTimer.current = null;
       }
+      // Clear any leftover terminal banner from a prior run before starting a new one
+      // so the merge guard below only compares events belonging to this run.
+      setWarmProgress(null);
       try {
         const initial = await ipc.startWarm(shadersOnly ?? null, jobs ?? null, drawnOnly ?? null);
-        setWarmProgress(initial);
+        setWarmProgress((cur) => {
+          if (!cur) return initial;
+          if (!cur.running && cur.stage !== "idle") return cur;
+          if (cur.running && initial.running) {
+            const rank = (s: WarmProgressPayload["stage"]) =>
+              s === "pipelines" ? 2 : s === "shaders" ? 1 : 0;
+            const curRank = rank(cur.stage);
+            const initRank = rank(initial.stage);
+            if (curRank > initRank || (curRank === initRank && cur.done > initial.done)) {
+              return cur;
+            }
+          }
+          return initial;
+        });
       } catch (e) {
         notify(uiTRef.current("toast.warmStartFailed", { error: errText(e) }));
       } finally {
