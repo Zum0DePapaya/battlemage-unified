@@ -3870,30 +3870,11 @@ fn try_feed_early_with<T, R>(
     send(lock, number, taken);
 }
 
-/// Returns true when the host uses vectorized compute `HeapScatter` in
-/// `small_and_heap_send`, so `try_feed_early` should leave `heapfeed` queued
-/// rather than spilling batches onto the copy queue ahead of submission.
-#[inline]
-const fn should_suppress_early_feed_for_scatter(
-    intel: bool,
-    enhanced: bool,
-    opt_copy_batch: bool,
-) -> bool {
-    intel && enhanced && opt_copy_batch
-}
-
 impl Host {
     fn try_feed_early(
         &self,
         take: impl FnOnce(u64) -> Option<crate::heapfeed::TakenFeed>,
     ) {
-        if should_suppress_early_feed_for_scatter(
-            is_intel(),
-            enhanced_barriers_supported(),
-            crate::perf_flags::opt_copy_batch(),
-        ) {
-            return;
-        }
         try_feed_early_with(&self.submitted, take, |lock, number, taken| {
             if crate::cardzones::times() {
                 record_scatter_diag(ScatterDiag::EarlyFeedSent, taken.queued.len());
@@ -3926,12 +3907,46 @@ impl Host {
 
 #[cfg(test)]
 #[test]
-fn should_suppress_early_feed_for_scatter_gates_intel_enhanced_copy_batch() {
-    assert!(should_suppress_early_feed_for_scatter(true, true, true));
-    assert!(!should_suppress_early_feed_for_scatter(false, true, true));
-    assert!(!should_suppress_early_feed_for_scatter(true, false, true));
-    assert!(!should_suppress_early_feed_for_scatter(true, true, false));
-    assert!(!should_suppress_early_feed_for_scatter(false, false, false));
+fn try_feed_early_with_runs_when_idle_and_guards_live_or_busy_submitters() {
+    let _state = execute_own_retirement_tests::StateGuard::enter(10, 10);
+    let submitted = Mutex::new(());
+
+    // Idle: early feed is not suppressed and runs with `prior + 1`.
+    let mut sent = None;
+    try_feed_early_with(
+        &submitted,
+        |n| Some(n * 10),
+        |_lock, number, payload| sent = Some((number, payload)),
+    );
+    assert_eq!(sent, Some((11, 110)));
+
+    // Busy submission lock: must skip without taking queued feed.
+    {
+        let _busy = submitted.lock().unwrap();
+        try_feed_early_with(
+            &submitted,
+            |_| -> Option<u64> { panic!("must not take while submitted is locked") },
+            |_, _, _| panic!("must not send while submitted is locked"),
+        );
+    }
+
+    // Registered pre-STARTED submitter: must skip without taking queued feed.
+    {
+        let _guard = enter_submit_guard();
+        try_feed_early_with(
+            &submitted,
+            |_| -> Option<u64> { panic!("must not take while submitter is registering") },
+            |_, _, _| panic!("must not send while submitter is registering"),
+        );
+    }
+
+    // Live in-flight reader (`STARTED > FINISHED`): must skip without taking queued feed.
+    STARTED.store(11, Ordering::SeqCst);
+    try_feed_early_with(
+        &submitted,
+        |_| -> Option<u64> { panic!("must not take while reader is live") },
+        |_, _, _| panic!("must not send while reader is live"),
+    );
 }
 
 #[cfg(test)]

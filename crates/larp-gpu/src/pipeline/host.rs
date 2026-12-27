@@ -1026,6 +1026,40 @@ fn should_clear_gs(has_rect_gs: bool, with_gs: bool) -> bool {
     has_rect_gs && !with_gs
 }
 
+/// Whether a triangle-mode retranslation (`made`) keeps the exact host bind
+/// layout that the pipeline's root signature and draw-time bind plan were built
+/// from (`own`).
+fn bound_alike(
+    made: &larp_shader::emit::HostShader,
+    own: &larp_shader::emit::HostShader,
+) -> bool {
+    made.user_data == own.user_data
+        && made.static_samplers == own.static_samplers
+        && made.root_cbvs == own.root_cbvs
+        && made.root_srvs == own.root_srvs
+        && made.root_uavs == own.root_uavs
+        && made.root_indexed_views == own.root_indexed_views
+        && made.half_views == own.half_views
+        && made.slot_views == own.slot_views
+}
+
+/// Validates a triangle-mode retranslation candidate against the stage's
+/// original translation: rejects replacement stages (`t.replaced`) and
+/// discards any candidate whose host bindings diverge from `own.host`.
+fn accept_triangle_variant(
+    own: Option<&Translated>,
+    candidate: impl FnOnce() -> Option<larp_shader::emit::HostShader>,
+    on_mismatch: impl FnOnce(),
+) -> Option<larp_shader::emit::HostShader> {
+    let own = own.filter(|t| !t.replaced)?;
+    let made = candidate()?;
+    if !bound_alike(&made, &own.host) {
+        on_mismatch();
+        return None;
+    }
+    Some(made)
+}
+
 fn with_tri_gs_standin_fallback_outcome<T, S>(
     made: Fallback<T>,
     has_tri_gs: bool,
@@ -1547,11 +1581,33 @@ impl HostPipeline {
                 && stages.len() > 1
                 && larp_shader::emit::wants_triangle(dxil(1))
             {
-                tri_ms = super::translated_with_triangles(stages[0].0, stages[0].2, 1)
-                    .filter(|t| larp_shader::emit::gives_triangle(&t.dxil));
+                tri_ms = accept_triangle_variant(
+                    translation(stages[0].0, stages[0].2),
+                    || {
+                        super::translated_with_triangles(stages[0].0, stages[0].2, 1)
+                            .filter(|t| larp_shader::emit::gives_triangle(&t.dxil))
+                    },
+                    || {
+                        tracing::warn!(
+                            ?shaders,
+                            mode = 1u8,
+                            "barycentrics triangle variant changed mesh bindings; discarding"
+                        );
+                    },
+                );
                 if tri_ms.is_none() {
                     tracing::info!(?shaders, "mesh program without room for the triangle: pixel program uses stand-in barycentrics");
-                    tri_ps = super::translated_with_triangles(stages[1].0, stages[1].2, 2);
+                    tri_ps = accept_triangle_variant(
+                        translation(stages[1].0, stages[1].2),
+                        || super::translated_with_triangles(stages[1].0, stages[1].2, 2),
+                        || {
+                            tracing::warn!(
+                                ?shaders,
+                                mode = 2u8,
+                                "barycentrics stand-in variant changed pixel bindings; discarding"
+                            );
+                        },
+                    );
                 }
             }
             let empty_ps = stages.len() == 1 && depth_only_pixel_stage(g.depth_format);
@@ -1654,7 +1710,17 @@ impl HostPipeline {
                 }
             }
             if tri_gs.is_none() {
-                tri_ps = super::translated_with_triangles(stages[1].0, stages[1].2, 2);
+                tri_ps = accept_triangle_variant(
+                    translation(stages[1].0, stages[1].2),
+                    || super::translated_with_triangles(stages[1].0, stages[1].2, 2),
+                    || {
+                        tracing::warn!(
+                            ?shaders,
+                            mode = 2u8,
+                            "barycentrics stand-in variant changed pixel bindings; discarding"
+                        );
+                    },
+                );
             }
         }
         let code1 = match &tri_ps {
@@ -1742,7 +1808,19 @@ impl HostPipeline {
         let made = with_tri_gs_standin_fallback_outcome(
             made,
             rect_gs.is_none() && tri_gs.is_some(),
-            || super::translated_with_triangles(stages[1].0, stages[1].2, 2),
+            || {
+                accept_triangle_variant(
+                    translation(stages[1].0, stages[1].2),
+                    || super::translated_with_triangles(stages[1].0, stages[1].2, 2),
+                    || {
+                        tracing::warn!(
+                            ?shaders,
+                            mode = 2u8,
+                            "barycentrics stand-in fallback changed pixel bindings; discarding"
+                        );
+                    },
+                )
+            },
             |standin| {
                 desc.GS = D3D12_SHADER_BYTECODE::default();
                 desc.PS = D3D12_SHADER_BYTECODE {
@@ -3037,5 +3115,221 @@ mod host_blend_tests {
             original_name,
             crate::pipeline::blobs::name("compute", b"root-original", &[b"dxil-gc7-original"], "")
         );
+    }
+
+    fn sample_host_shader() -> larp_shader::emit::HostShader {
+        use larp_shader::emit::{HostShader, StaticSampler, UserData};
+        use larp_shader::resource::RootIndexedView;
+        use larp_shader::{HwStage, RootType};
+
+        HostShader {
+            stage: HwStage::Ps,
+            dxil: vec![1, 2, 3, 4],
+            user_data: vec![
+                UserData { index: 0, slot: 1, root: RootType::Constants, dword: 0 },
+                UserData { index: 1, slot: 2, root: RootType::Table, dword: 0 },
+            ],
+            samplers: vec![[1, 2, 3, 4], [5, 6, 7, 8]],
+            static_samplers: vec![
+                StaticSampler {
+                    filter: 0x15,
+                    address: [1, 1, 1],
+                    mip_lod_bias: 0.0,
+                    max_anisotropy: 1,
+                    comparison: 1,
+                    border: 0,
+                    min_lod: 0.0,
+                    max_lod: 16.0,
+                },
+                StaticSampler {
+                    filter: 0x55,
+                    address: [3, 3, 3],
+                    mip_lod_bias: 0.5,
+                    max_anisotropy: 8,
+                    comparison: 2,
+                    border: 1,
+                    min_lod: 1.0,
+                    max_lod: 8.0,
+                },
+            ],
+            root_cbvs: vec![1, 3],
+            root_srvs: vec![2, 4],
+            root_uavs: vec![5, 7],
+            root_indexed_views: vec![
+                RootIndexedView {
+                    table_slot: 1,
+                    constant_slot: 0,
+                    constant_dword: 2,
+                    byte_offset: 16,
+                    shift: 4,
+                },
+                RootIndexedView {
+                    table_slot: 2,
+                    constant_slot: 1,
+                    constant_dword: 4,
+                    byte_offset: 32,
+                    shift: 5,
+                },
+            ],
+            half_views: vec![(1, 8), (2, 16)],
+            half_accesses: 2,
+            lds_meetings: [1, 0],
+            constant_reads: vec![(1, 0, 16, 0)],
+            slot_views: vec![(1, 0), (2, 3)],
+        }
+    }
+
+    fn sample_translated(mut host: larp_shader::emit::HostShader, replaced: bool) -> Translated {
+        let code = crate::pipeline::Code::take(&mut host, replaced);
+        Translated {
+            host,
+            code,
+            used: Vec::new(),
+            stores: false,
+            stores_by_address: false,
+            stores_images: false,
+            threads: None,
+            replaced,
+            fallback: None,
+        }
+    }
+
+    #[test]
+    fn bound_alike_accepts_identical_bindings_and_ignores_non_binding_metadata() {
+        let own = sample_host_shader();
+        let mut made = own.clone();
+        made.dxil = vec![9, 8, 7, 6, 5];
+        made.samplers.clear();
+        made.half_accesses = 99;
+        made.lds_meetings = [3, 4];
+        made.constant_reads.clear();
+        assert!(bound_alike(&made, &own));
+    }
+
+    #[test]
+    fn bound_alike_rejects_changed_or_reversed_binding_fields() {
+        let own = sample_host_shader();
+
+        // 1. user_data: reversed & changed
+        let mut m = own.clone();
+        m.user_data.reverse();
+        assert!(!bound_alike(&m, &own), "reversed user_data");
+        let mut m = own.clone();
+        m.user_data[0].slot = 9;
+        assert!(!bound_alike(&m, &own), "changed user_data");
+
+        // 2. static_samplers: reversed & changed
+        let mut m = own.clone();
+        m.static_samplers.reverse();
+        assert!(!bound_alike(&m, &own), "reversed static_samplers");
+        let mut m = own.clone();
+        m.static_samplers[0].filter ^= 1;
+        assert!(!bound_alike(&m, &own), "changed static_samplers");
+
+        // 3. root_cbvs: reversed & changed
+        let mut m = own.clone();
+        m.root_cbvs.reverse();
+        assert!(!bound_alike(&m, &own), "reversed root_cbvs");
+        let mut m = own.clone();
+        m.root_cbvs.push(9);
+        assert!(!bound_alike(&m, &own), "changed root_cbvs");
+
+        // 4. root_srvs: reversed & changed
+        let mut m = own.clone();
+        m.root_srvs.reverse();
+        assert!(!bound_alike(&m, &own), "reversed root_srvs");
+        let mut m = own.clone();
+        m.root_srvs.push(9);
+        assert!(!bound_alike(&m, &own), "changed root_srvs");
+
+        // 5. root_uavs: reversed & changed
+        let mut m = own.clone();
+        m.root_uavs.reverse();
+        assert!(!bound_alike(&m, &own), "reversed root_uavs");
+        let mut m = own.clone();
+        m.root_uavs.push(9);
+        assert!(!bound_alike(&m, &own), "changed root_uavs");
+
+        // 6. root_indexed_views: reversed & changed
+        let mut m = own.clone();
+        m.root_indexed_views.reverse();
+        assert!(!bound_alike(&m, &own), "reversed root_indexed_views");
+        let mut m = own.clone();
+        m.root_indexed_views[0].byte_offset += 16;
+        assert!(!bound_alike(&m, &own), "changed root_indexed_views");
+
+        // 7. half_views: reversed & changed
+        let mut m = own.clone();
+        m.half_views.reverse();
+        assert!(!bound_alike(&m, &own), "reversed half_views");
+        let mut m = own.clone();
+        m.half_views.push((3, 24));
+        assert!(!bound_alike(&m, &own), "changed half_views");
+
+        // 8. slot_views: reversed & changed
+        let mut m = own.clone();
+        m.slot_views.reverse();
+        assert!(!bound_alike(&m, &own), "reversed slot_views");
+        let mut m = own.clone();
+        m.slot_views.push((3, 4));
+        assert!(!bound_alike(&m, &own), "changed slot_views");
+    }
+
+    #[test]
+    fn accept_triangle_variant_rejects_replacements_and_binding_mismatches() {
+        let base = sample_host_shader();
+
+        // Missing original translation -> rejected without retranslating.
+        let mut warned = false;
+        let out = accept_triangle_variant(
+            None,
+            || panic!("must not retranslate when original translation is missing"),
+            || warned = true,
+        );
+        assert!(out.is_none());
+        assert!(!warned);
+
+        // Replaced stage -> rejected without retranslating or warning.
+        let replaced = sample_translated(base.clone(), true);
+        let mut warned = false;
+        let out = accept_triangle_variant(
+            Some(&replaced),
+            || panic!("must not retranslate a replaced stage"),
+            || warned = true,
+        );
+        assert!(out.is_none());
+        assert!(!warned);
+
+        // Non-replaced stage with matching bindings (and distinct non-empty DXIL) -> accepted.
+        let own = sample_translated(base.clone(), false);
+        assert!(own.host.dxil.is_empty());
+        let mut candidate = base.clone();
+        candidate.dxil = vec![0xAA, 0xBB, 0xCC];
+        let mut warned = false;
+        let out = accept_triangle_variant(
+            Some(&own),
+            || Some(candidate.clone()),
+            || warned = true,
+        );
+        assert_eq!(out, Some(candidate));
+        assert!(!warned);
+
+        // Non-replaced stage with mismatched bindings -> discarded and warned.
+        let mut mismatched = base.clone();
+        mismatched.root_srvs.reverse();
+        let mut warned = false;
+        let out = accept_triangle_variant(
+            Some(&own),
+            || Some(mismatched),
+            || warned = true,
+        );
+        assert!(out.is_none());
+        assert!(warned);
+
+        // Non-replaced stage where candidate returns None -> discarded without warning.
+        let mut warned = false;
+        let out = accept_triangle_variant(Some(&own), || None, || warned = true);
+        assert!(out.is_none());
+        assert!(!warned);
     }
 }
