@@ -173,6 +173,10 @@ struct File {
     /// True when the program exists only under `intel/` (no portable root DXIL):
     /// [`host_build`] returns `None` on non-Intel hosts so they keep the translation.
     intel_only: bool,
+    /// True when the program exists only under `intel-hpg/` (no portable or generic
+    /// `intel/` DXIL): [`host_build_for`] returns `None` unless the host is native
+    /// Windows Intel Xe-HPG (`0x56xx`) with `table_atomics` enabled.
+    intel_hpg_only: bool,
 }
 
 /// The usable files of the folder, or why the folder was not read.
@@ -233,7 +237,16 @@ fn folder_identity(dir: &Path) -> [u8; 32] {
         hash.update(bytes);
     };
     part(dir.as_os_str().as_encoded_bytes());
-    for sub in ["", "heap-2097152", "nvidia-od", "nvidia-od/heap-2097152", "intel", "intel/heap-2097152"] {
+    for sub in [
+        "",
+        "heap-2097152",
+        "nvidia-od",
+        "nvidia-od/heap-2097152",
+        "intel",
+        "intel/heap-2097152",
+        "intel-hpg",
+        "intel-hpg/heap-2097152",
+    ] {
         let at = if sub.is_empty() { dir.to_path_buf() } else { dir.join(sub) };
         let Ok(entries) = std::fs::read_dir(&at) else {
             part(format!("{sub}: none").as_bytes());
@@ -312,13 +325,31 @@ fn committed_guard() -> bool {
     larp_shader::emit::intel_forms() & larp_shader::emit::INTEL_COMMITTED_GUARD != 0
 }
 
+/// Whether the host is native Windows discrete Intel Arc Alchemist (Xe-HPG, `0x56xx`).
+fn native_intel_xe_hpg() -> bool {
+    cfg!(windows) && crate::host::is_intel_xe_hpg()
+}
+
 /// The build of replacement `file` for this host:
+/// - `intel_hpg_only` files return `Some(file)` strictly when
+///   `native_intel_xe_hpg && table_atomics`, and `None` (keep translation) on B580,
+///   B570, UMA, NVIDIA, AMD, Wine, or `LARP_TABLE_ATOMICS=0`;
 /// - `intel_only` files return `None` when `!guard`;
 /// - `intel_hardware_variant(hash)` (`2561af9577c47289`) selects `file.intel`
 ///   strictly when `native_intel` (`crate::host::is_intel()`) is true, ignoring
 ///   `LARP_COMMITTED_GUARD` overrides on NV/AMD/Wine;
 /// - all other replacements select `file.intel` when `guard` (`committed_guard()`).
-fn host_build_for<'a>(hash: &str, file: &'a File, guard: bool, native_intel: bool) -> Option<&'a File> {
+fn host_build_for<'a>(
+    hash: &str,
+    file: &'a File,
+    guard: bool,
+    native_intel: bool,
+    native_intel_xe_hpg: bool,
+    table_atomics: bool,
+) -> Option<&'a File> {
+    if file.intel_hpg_only {
+        return (native_intel_xe_hpg && table_atomics).then_some(file);
+    }
     if file.intel_only {
         return guard.then_some(file);
     }
@@ -335,7 +366,7 @@ fn host_build_for<'a>(hash: &str, file: &'a File, guard: bool, native_intel: boo
 
 #[cfg(test)]
 fn host_build(file: &File, guard: bool) -> Option<&File> {
-    host_build_for("", file, guard, guard)
+    host_build_for("", file, guard, guard, false, false)
 }
 
 /// The build of a replacement for the host's view heap. Every 1M-slot build
@@ -357,15 +388,25 @@ fn pick_heap_variant<'a>(hash: &str, stage: &str, file: &'a File) -> Option<&'a 
 /// For `intel_hardware_variant` (`2561af9577c47289`), falls back cleanly to the
 /// portable build (1M or 2M) when the Intel variant for that heap is missing,
 /// and to `None` (translation) when no matching wide-heap build exists.
+#[allow(clippy::too_many_arguments)]
 fn select_variant<'a>(
     hash: &str,
     stage: &str,
     file: &'a File,
     guard: bool,
     native_intel: bool,
+    native_intel_xe_hpg: bool,
+    table_atomics: bool,
     wide_heap: bool,
 ) -> Option<&'a File> {
-    let chosen = host_build_for(hash, file, guard, native_intel)?;
+    let chosen = host_build_for(
+        hash,
+        file,
+        guard,
+        native_intel,
+        native_intel_xe_hpg,
+        table_atomics,
+    )?;
     if !wide_heap {
         return Some(chosen);
     }
@@ -387,7 +428,16 @@ fn select_variant<'a>(
 fn file(hash: &str, stage: &str) -> Option<&'static File> {
     let raw = raw_entry(hash, stage)?;
     let wide = larp_shader::emit::view_heap_limit() == (1 << 21) - 1;
-    select_variant(hash, stage, raw, committed_guard(), crate::host::is_intel(), wide)
+    select_variant(
+        hash,
+        stage,
+        raw,
+        committed_guard(),
+        crate::host::is_intel(),
+        native_intel_xe_hpg(),
+        larp_shader::emit::table_atomics(),
+        wide,
+    )
 }
 
 /// Reads the folder, once. Called at the start of `larp run` and
@@ -725,6 +775,41 @@ fn attach_variants(
             }
         }
     }
+    let intel_hpg_dir = dir.join("intel-hpg");
+    if let Ok(entries) = std::fs::read_dir(&intel_hpg_dir) {
+        let mut hpg_paths: Vec<PathBuf> =
+            entries.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
+        hpg_paths.sort();
+        for path in hpg_paths {
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            if name.split_once('.').is_some_and(|(hash, _)| native.contains(hash)) {
+                continue;
+            }
+            let Some((hash, stage, _)) = key(name, ".dxil") else {
+                continue;
+            };
+            if files.contains_key(&(hash.clone(), stage)) {
+                continue;
+            }
+            match load(&path) {
+                Ok((key, mut file)) => {
+                    file.intel_hpg_only = true;
+                    file.wide = load_variant(
+                        &intel_hpg_dir.join("heap-2097152").join(name),
+                        &file,
+                        "Intel Xe-HPG wide",
+                        refused,
+                    )
+                    .map(Box::new);
+                    files.insert(key, file);
+                }
+                Err(why) => {
+                    *refused += 1;
+                    tracing::warn!(file = %path.display(), "Intel Xe-HPG shader replacement refused: {why}; the translation is used");
+                }
+            }
+        }
+    }
 }
 
 /// The file names of `paths` (those that are not valid Unicode left out).
@@ -939,6 +1024,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         od: None,
         intel: None,
         intel_only: false,
+        intel_hpg_only: false,
     };
     Ok(((hash, stage), file))
 }
@@ -1645,9 +1731,11 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     let raw = raw_entry(hash, stage)?;
     let guard = committed_guard();
     let native_intel = crate::host::is_intel();
+    let native_hpg = native_intel_xe_hpg();
+    let table_atomics = larp_shader::emit::table_atomics();
     let wide = larp_shader::emit::view_heap_limit() == (1 << 21) - 1;
-    let base = host_build_for(hash, raw, guard, native_intel)?;
-    let o3_variant = select_variant(hash, stage, raw, guard, native_intel, wide);
+    let base = host_build_for(hash, raw, guard, native_intel, native_hpg, table_atomics)?;
+    let o3_variant = select_variant(hash, stage, raw, guard, native_intel, native_hpg, table_atomics, wide);
     let od_variant = base.od.as_deref().and_then(|f| pick_heap_variant(hash, stage, f));
     let env = std::env::var("LARP_NVIDIA_SHADOW_REPLACE").ok();
     let file = if stage == "compute" && hash == "191ecaed66eea3b1" {
@@ -2776,6 +2864,7 @@ mod shadow_ray_tile_sync_tests {
             od: None,
             intel: None,
             intel_only: true,
+            intel_hpg_only: false,
         };
         assert!(super::host_build(&intel, false).is_none());
         assert!(super::host_build(&intel, true).is_some());
@@ -2796,6 +2885,7 @@ mod shadow_ray_tile_sync_tests {
             od: None,
             intel: None,
             intel_only: false,
+            intel_hpg_only: false,
         };
 
         let mut intel_full = stub("intel/2561af9577c47289.compute.dxil");
@@ -2807,11 +2897,11 @@ mod shadow_ray_tile_sync_tests {
         // 1. NV / AMD / Wine (`native_intel = false`): ALWAYS selects portable, even if
         //    `LARP_COMMITTED_GUARD=1` (`guard = true`) is forced!
         for guard in [false, true] {
-            let m1 = super::select_variant(H, "compute", &portable_full, guard, false, false)
+            let m1 = super::select_variant(H, "compute", &portable_full, guard, false, false, false, false)
                 .expect("1M portable");
             assert_eq!(m1.path, std::path::Path::new("2561af9577c47289.compute.dxil"));
 
-            let m2 = super::select_variant(H, "compute", &portable_full, guard, false, true)
+            let m2 = super::select_variant(H, "compute", &portable_full, guard, false, false, false, true)
                 .expect("2M portable");
             assert_eq!(m2.path, std::path::Path::new("heap-2097152/2561af9577c47289.compute.dxil"));
         }
@@ -2819,11 +2909,11 @@ mod shadow_ray_tile_sync_tests {
         // 2. Native Windows Intel (`native_intel = true`): selects `intel/` for both heaps,
         //    even if `LARP_COMMITTED_GUARD=0` (`guard = false`) is forced!
         for guard in [false, true] {
-            let m1 = super::select_variant(H, "compute", &portable_full, guard, true, false)
+            let m1 = super::select_variant(H, "compute", &portable_full, guard, true, false, false, false)
                 .expect("1M intel");
             assert_eq!(m1.path, std::path::Path::new("intel/2561af9577c47289.compute.dxil"));
 
-            let m2 = super::select_variant(H, "compute", &portable_full, guard, true, true)
+            let m2 = super::select_variant(H, "compute", &portable_full, guard, true, false, false, true)
                 .expect("2M intel");
             assert_eq!(m2.path, std::path::Path::new("intel/heap-2097152/2561af9577c47289.compute.dxil"));
         }
@@ -2832,13 +2922,13 @@ mod shadow_ray_tile_sync_tests {
         let mut portable_no_intel = stub("2561af9577c47289.compute.dxil");
         portable_no_intel.wide = Some(Box::new(stub("heap-2097152/2561af9577c47289.compute.dxil")));
         assert_eq!(
-            super::select_variant(H, "compute", &portable_no_intel, true, true, false)
+            super::select_variant(H, "compute", &portable_no_intel, true, true, false, false, false)
                 .expect("fallback 1M")
                 .path,
             std::path::Path::new("2561af9577c47289.compute.dxil")
         );
         assert_eq!(
-            super::select_variant(H, "compute", &portable_no_intel, true, true, true)
+            super::select_variant(H, "compute", &portable_no_intel, true, true, false, false, true)
                 .expect("fallback 2M")
                 .path,
             std::path::Path::new("heap-2097152/2561af9577c47289.compute.dxil")
@@ -2850,7 +2940,7 @@ mod shadow_ray_tile_sync_tests {
         portable_no_intel_wide.wide = Some(Box::new(stub("heap-2097152/2561af9577c47289.compute.dxil")));
         portable_no_intel_wide.intel = Some(Box::new(stub("intel/2561af9577c47289.compute.dxil")));
         assert_eq!(
-            super::select_variant(H, "compute", &portable_no_intel_wide, true, true, true)
+            super::select_variant(H, "compute", &portable_no_intel_wide, true, true, false, false, true)
                 .expect("fallback to portable 2M")
                 .path,
             std::path::Path::new("heap-2097152/2561af9577c47289.compute.dxil")
@@ -2858,24 +2948,140 @@ mod shadow_ray_tile_sync_tests {
 
         let mut no_wide_at_all = stub("2561af9577c47289.compute.dxil");
         no_wide_at_all.intel = Some(Box::new(stub("intel/2561af9577c47289.compute.dxil")));
-        assert!(super::select_variant(H, "compute", &no_wide_at_all, true, true, true).is_none());
-        assert!(super::select_variant(H, "compute", &no_wide_at_all, true, false, true).is_none());
+        assert!(super::select_variant(H, "compute", &no_wide_at_all, true, true, false, false, true).is_none());
+        assert!(super::select_variant(H, "compute", &no_wide_at_all, true, false, false, false, true).is_none());
 
         // 5. Non-hardware-variant ray-query replacement (`3592426e3e9142d8`) still honors `guard`.
         let mut rq = stub("3592426e3e9142d8.compute.dxil");
         rq.intel = Some(Box::new(stub("intel/3592426e3e9142d8.compute.dxil")));
         assert_eq!(
-            super::select_variant("3592426e3e9142d8", "compute", &rq, true, false, false)
+            super::select_variant("3592426e3e9142d8", "compute", &rq, true, false, false, false, false)
                 .expect("forced committed guard")
                 .path,
             std::path::Path::new("intel/3592426e3e9142d8.compute.dxil")
         );
         assert_eq!(
-            super::select_variant("3592426e3e9142d8", "compute", &rq, false, true, false)
+            super::select_variant("3592426e3e9142d8", "compute", &rq, false, true, false, false, false)
                 .expect("guard off")
                 .path,
             std::path::Path::new("3592426e3e9142d8.compute.dxil")
         );
+    }
+
+    #[test]
+    fn intel_hpg_only_replacement_selection_and_gating() {
+        const H: &str = "2cc4c197ee29e291";
+        let stub = |path: &str, hpg_only: bool| super::File {
+            path: std::path::PathBuf::from(path),
+            bytes: Vec::new(),
+            digest_set: false,
+            bindings: Vec::new(),
+            views: Vec::new(),
+            heap: false,
+            interface: None,
+            wide: None,
+            od: None,
+            intel: None,
+            intel_only: false,
+            intel_hpg_only: hpg_only,
+        };
+
+        let mut hpg_file = stub("intel-hpg/2cc4c197ee29e291.compute.dxil", true);
+        hpg_file.wide = Some(Box::new(stub(
+            "intel-hpg/heap-2097152/2cc4c197ee29e291.compute.dxil",
+            false,
+        )));
+
+        // Admitted ONLY when native_intel_xe_hpg && table_atomics (1M and 2M heaps).
+        for guard in [false, true] {
+            let m1 = super::select_variant(H, "compute", &hpg_file, guard, true, true, true, false)
+                .expect("Xe-HPG + table_atomics 1M");
+            assert_eq!(m1.path, std::path::Path::new("intel-hpg/2cc4c197ee29e291.compute.dxil"));
+
+            let m2 = super::select_variant(H, "compute", &hpg_file, guard, true, true, true, true)
+                .expect("Xe-HPG + table_atomics 2M");
+            assert_eq!(
+                m2.path,
+                std::path::Path::new("intel-hpg/heap-2097152/2cc4c197ee29e291.compute.dxil")
+            );
+        }
+
+        // Missing wide variant on 2M heap returns None (safe fallback to translation).
+        let hpg_no_wide = stub("intel-hpg/2cc4c197ee29e291.compute.dxil", true);
+        assert!(super::select_variant(H, "compute", &hpg_no_wide, true, true, true, true, true).is_none());
+
+        // Excluded hosts and disabled table_atomics MUST return None (both 1M and 2M).
+        for &(label, guard, native_intel, native_hpg, table_atomics) in &[
+            ("B580/B570/UMA (Intel non-HPG)", true, true, false, true),
+            ("B580/B570/UMA guard=false", false, true, false, true),
+            ("NVIDIA", false, false, false, false),
+            ("NVIDIA forced guard", true, false, false, true),
+            ("AMD", false, false, false, false),
+            ("Wine", true, false, false, true),
+            ("Xe-HPG with LARP_TABLE_ATOMICS=0", true, true, true, false),
+        ] {
+            for wide_heap in [false, true] {
+                assert!(
+                    super::select_variant(
+                        H,
+                        "compute",
+                        &hpg_file,
+                        guard,
+                        native_intel,
+                        native_hpg,
+                        table_atomics,
+                        wide_heap,
+                    )
+                    .is_none(),
+                    "{label} (wide_heap={wide_heap}) must reject intel_hpg_only replacement"
+                );
+            }
+        }
+
+        // Device-ID matrix backing `crate::host::is_intel_xe_hpg()`:
+        assert!(crate::host::is_xe_hpg_device(0x8086, 0x56a0)); // Arc A770
+        assert!(crate::host::is_xe_hpg_device(0x8086, 0x56a1)); // Arc A750
+        assert!(!crate::host::is_xe_hpg_device(0x8086, 0xe20b)); // Arc B580
+        assert!(!crate::host::is_xe_hpg_device(0x8086, 0xe20c)); // Arc B570
+        assert!(!crate::host::is_xe_hpg_device(0x8086, 0x64a0)); // Lunar Lake 130V UMA
+        assert!(!crate::host::is_xe_hpg_device(0x8086, 0xb080)); // Panther Lake B390 UMA
+        assert!(!crate::host::is_xe_hpg_device(0x10de, 0x56a0)); // NVIDIA
+        assert!(!crate::host::is_xe_hpg_device(0x1002, 0x56a0)); // AMD
+
+        // `host_build` test helper remains false for `intel_hpg_only`.
+        assert!(super::host_build(&hpg_file, false).is_none());
+        assert!(super::host_build(&hpg_file, true).is_none());
+    }
+
+    #[test]
+    fn folder_identity_tracks_intel_hpg_variants() {
+        let dir = std::env::temp_dir().join(format!(
+            "larp_shader_replace_intel_hpg_id_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let id0 = super::folder_identity(&dir);
+        let hpg = dir.join("intel-hpg");
+        std::fs::create_dir_all(&hpg).expect("create intel-hpg");
+        let file1 = hpg.join("2cc4c197ee29e291.compute.dxil");
+        std::fs::write(&file1, b"v1").expect("write 1M hpg");
+        let id1 = super::folder_identity(&dir);
+        assert_ne!(id0, id1, "adding intel-hpg/ file must change folder_identity");
+
+        std::fs::write(&file1, b"v2").expect("update 1M hpg");
+        let id2 = super::folder_identity(&dir);
+        assert_ne!(id1, id2, "modifying intel-hpg/ file must change folder_identity");
+
+        let hpg_wide = hpg.join("heap-2097152");
+        std::fs::create_dir_all(&hpg_wide).expect("create intel-hpg/heap-2097152");
+        let file2 = hpg_wide.join("2cc4c197ee29e291.compute.dxil");
+        std::fs::write(&file2, b"w1").expect("write 2M hpg");
+        let id3 = super::folder_identity(&dir);
+        assert_ne!(id2, id3, "adding intel-hpg/heap-2097152/ file must change folder_identity");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(windows)]

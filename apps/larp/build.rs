@@ -144,6 +144,16 @@ fn native_matmul(path: &Path) -> bool {
     )
 }
 
+/// Replacements compiled solely into `intel-hpg/` (and `intel-hpg/heap-2097152/`) so
+/// portable and generic `intel/` DXIL outputs remain unchanged and only native Windows
+/// Xe-HPG (`0x56xx`) hosts with `table_atomics` select them.
+fn intel_hpg_only(path: &Path) -> bool {
+    matches!(
+        path.file_name().and_then(|s| s.to_str()),
+        Some("2cc4c197ee29e291.compute.hlsl")
+    )
+}
+
 /// Replacements compiled solely into `intel/` (and `intel/heap-2097152/`) so
 /// non-Intel DXIL outputs remain byte-identical and non-Intel hosts keep the translation.
 fn intel_only(path: &Path) -> bool {
@@ -197,11 +207,15 @@ fn compile(
     profile: &str,
     heap_size: Option<u32>,
     opt_flag: &str,
+    strict_fp: bool,
     define: Option<&str>,
 ) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
     let mut command = Command::new(dxc);
     command.args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", opt_flag, "-Qstrip_reflect", "-Qstrip_debug"]);
+    if strict_fp {
+        command.arg("-Gis");
+    }
     if native_matmul(from) {
         command.arg("-enable-16bit-types");
     }
@@ -293,7 +307,7 @@ fn replacements() {
     }
     let mut failed: Vec<String> = Vec::new();
     let mut expected_dxil: HashSet<PathBuf> = HashSet::new();
-    let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str, Option<&'static str>)> = Vec::new();
+    let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str, bool, Option<&'static str>)> = Vec::new();
     for path in &files {
         let (Some(name), Some(kind)) =
             (path.file_stem().and_then(|s| s.to_str()), path.extension().and_then(|e| e.to_str()))
@@ -329,6 +343,7 @@ fn replacements() {
             continue;
         }
         let source = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let is_intel_hpg_only = intel_hpg_only(path);
         let is_intel_only = intel_only(path);
         let uses_intel_wave = source.contains(INTEL_WAVE_AGNOSTIC_DEFINE);
         // A flag-only edit must regenerate both heap sizes, even when
@@ -336,7 +351,7 @@ fn replacements() {
         let from = if native_matmul(path) {
             let shared = modified(&sources.join("matmul.hlsli")).expect("missing MatMul include");
             from.max(modified(Path::new("build.rs"))).max(Some(shared))
-        } else if is_intel_only || uses_intel_wave {
+        } else if is_intel_hpg_only || is_intel_only || uses_intel_wave {
             from.max(modified(Path::new("build.rs")))
         } else {
             from
@@ -363,41 +378,56 @@ fn replacements() {
             || source.lines().any(|line| {
                 line.trim_start().starts_with("#include") && line.contains("trace_shadow_rays.hlsli")
             });
-        let variants: Vec<(PathBuf, Option<u32>, &str, Option<&str>)> = if is_intel_only {
+        let variants: Vec<(PathBuf, Option<u32>, &str, bool, Option<&str>)> = if is_intel_hpg_only {
             [
-                (out.join("intel"), uses_layout.then_some(1_000_000), "-O3", Some(INTEL_DEFINE)),
+                (out.join("intel-hpg"), uses_layout.then_some(1_000_000), "-O3", true, Some(INTEL_DEFINE)),
             ]
             .into_iter()
             .chain(uses_layout.then(|| {
-                (out.join("intel").join("heap-2097152"), Some(2_097_152), "-O3", Some(INTEL_DEFINE))
+                (
+                    out.join("intel-hpg").join("heap-2097152"),
+                    Some(2_097_152),
+                    "-O3",
+                    true,
+                    Some(INTEL_DEFINE),
+                )
+            }))
+            .collect()
+        } else if is_intel_only {
+            [
+                (out.join("intel"), uses_layout.then_some(1_000_000), "-O3", false, Some(INTEL_DEFINE)),
+            ]
+            .into_iter()
+            .chain(uses_layout.then(|| {
+                (out.join("intel").join("heap-2097152"), Some(2_097_152), "-O3", false, Some(INTEL_DEFINE))
             }))
             .collect()
         } else {
             [
-                (out.clone(), uses_layout.then_some(1_000_000), "-O3", None),
+                (out.clone(), uses_layout.then_some(1_000_000), "-O3", false, None),
             ]
             .into_iter()
-            .chain(uses_layout.then(|| (out.join("heap-2097152"), Some(2_097_152), "-O3", None)))
-            .chain(needs_nvidia_od.then(|| (out.join("nvidia-od"), uses_layout.then_some(1_000_000), "-Od", None)))
+            .chain(uses_layout.then(|| (out.join("heap-2097152"), Some(2_097_152), "-O3", false, None)))
+            .chain(needs_nvidia_od.then(|| (out.join("nvidia-od"), uses_layout.then_some(1_000_000), "-Od", false, None)))
             .chain((needs_nvidia_od && uses_layout).then(|| {
-                (out.join("nvidia-od").join("heap-2097152"), Some(2_097_152), "-Od", None)
+                (out.join("nvidia-od").join("heap-2097152"), Some(2_097_152), "-Od", false, None)
             }))
             .chain(needs_intel.then(|| {
-                (out.join("intel"), uses_layout.then_some(1_000_000), "-O3", intel_define)
+                (out.join("intel"), uses_layout.then_some(1_000_000), "-O3", false, intel_define)
             }))
             .chain((needs_intel && uses_layout).then(|| {
-                (out.join("intel").join("heap-2097152"), Some(2_097_152), "-O3", intel_define)
+                (out.join("intel").join("heap-2097152"), Some(2_097_152), "-O3", false, intel_define)
             }))
             .collect()
         };
-        for (dir, heap_size, opt_flag, define) in variants {
+        for (dir, heap_size, opt_flag, strict_fp, define) in variants {
             std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
             let to = dir.join(format!("{name}.dxil"));
             expected_dxil.insert(to.clone());
             if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
                 continue;
             }
-            jobs.push((path.as_path(), to, profile, heap_size, opt_flag, define));
+            jobs.push((path.as_path(), to, profile, heap_size, opt_flag, strict_fp, define));
         }
     }
     if !jobs.is_empty() {
@@ -412,10 +442,10 @@ fn replacements() {
                 scope.spawn(|| {
                     loop {
                         let index = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(&(from, ref to, profile, heap_size, opt_flag, define)) = jobs.get(index) else {
+                        let Some(&(from, ref to, profile, heap_size, opt_flag, strict_fp, define)) = jobs.get(index) else {
                             break;
                         };
-                        if let Err(e) = compile(&compiler, from, to, profile, heap_size, opt_flag, define) {
+                        if let Err(e) = compile(&compiler, from, to, profile, heap_size, opt_flag, strict_fp, define) {
                             compile_failed.lock().unwrap().push((index, e));
                         }
                     }
