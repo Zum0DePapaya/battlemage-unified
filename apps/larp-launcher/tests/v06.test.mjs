@@ -400,10 +400,13 @@ test("v0.6.1-test presets, crash diagnosis, startup alert, PID cleanup, console 
   assert.ok(play.includes("<span>Stop Game</span>"));
   assert.ok(play.includes('backup" : "backups"'));
 
-  // App.tsx: PID removed from visible running banner & footer
+  // App.tsx: PID removed from visible running banner & footer; banners routed through i18n
   const app = readSrc("App.tsx");
-  assert.ok(app.includes("Game running — saved changes apply on next restart (use F10 in-game for live changes)."));
-  assert.ok(app.includes("Pre-compiling shaders — settings locked"));
+  const i18n = readSrc("lib/i18n.ts");
+  assert.ok(app.includes('uiT("shell.runningRestartNotice")'));
+  assert.ok(app.includes('uiT("shell.warmLockBanner")'));
+  assert.ok(i18n.includes("Game running — saved changes apply on next restart (use F10 in-game for live changes)."));
+  assert.ok(i18n.includes("Pre-compiling shaders — settings locked"));
   assert.ok(!app.includes("Running${gameStatus.pid ? ` (PID"));
   assert.ok(app.includes("refreshCrashDiagnosis"));
   assert.ok(app.includes("refreshDoctor"));
@@ -611,12 +614,15 @@ test("W7J: warm elapsed/ETA lifted to App, harmless warm failures softened, Defe
   assert.ok(app.includes("warmProgress.running && warmEtaLabel ? warmEtaLabel : null"));
 
   const card = read("components/WarmProgressCard.tsx");
+  const i18n = read("lib/i18n.ts");
   assert.ok(!card.includes("warmStartRef"), "WarmProgressCard must not keep local warmStartRef that resets on tab switch");
   assert.ok(card.includes("ctx.warmElapsedMs"));
   assert.ok(card.includes("ctx.warmEtaLabel"));
   assert.ok(card.includes('wp.failed > 0 && wp.failed <= 25 && wp.stage !== "error"'));
-  assert.ok(card.includes("Skipped: {wp.failed}"));
-  assert.ok(card.includes("A few unused catalog permutations are skipped by the driver"));
+  assert.ok(card.includes('ctx.uiT("warm.skipped", { count: wp.failed })'));
+  assert.ok(card.includes('ctx.uiT("warm.skippedTip")'));
+  assert.ok(i18n.includes("Skipped: {count}"));
+  assert.ok(i18n.includes("A few unused catalog permutations are skipped by the driver"));
 
   const tip = "Tip: Use Automatic threads and exclude the cache folder in Windows Defender for faster warming. Use Fast Warm (Drawn Only) to warm only played shaders in minutes.";
   assert.ok(read("pages/SdkPage.tsx").includes(tip));
@@ -645,7 +651,9 @@ test("W7K: LARP_KEEP_GRAPHICS_PIPELINES denylisted, startWarm terminal-event rac
   assert.ok(ipcSrc.includes("incomplete?: boolean;"));
 
   const play = read("pages/PlayPage.tsx");
-  assert.ok(play.includes("Clean Legacy Settings"));
+  const i18n = read("lib/i18n.ts");
+  assert.ok(play.includes('ctx.uiT("play.legacyCleanBtn")'));
+  assert.ok(i18n.includes("Clean Legacy Settings"));
   assert.ok(play.includes("ipc.cleanLegacySettings()"));
   assert.ok(play.includes("legacyIssues.length > 0"));
 });

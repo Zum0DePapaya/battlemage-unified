@@ -375,8 +375,8 @@ export default function PlayPage() {
       await Promise.all([ctx.refreshBootstrap(), ctx.refreshDoctor()]);
       ctx.notify(
         count > 0
-          ? `Cleaned ${count} legacy setting${count === 1 ? "" : "s"} — resolution, language, HDR, controls, and upscaler/FG preserved.`
-          : "Legacy settings are already clean.",
+          ? ctx.uiT("play.legacyCleaned", { count })
+          : ctx.uiT("play.legacyAlreadyClean"),
       );
     } catch (e) {
       ctx.notify(errText(e));
@@ -1048,10 +1048,13 @@ export default function PlayPage() {
                     <Flame size={15} style={{ color: ctx.warming ? "var(--warn)" : "var(--accent-2)" }} />
                     <span>
                       {ctx.warming
-                        ? `Warming ${ctx.warmProgress?.done ?? 0}/${ctx.warmProgress?.total || "?"}…`
+                        ? ctx.uiT("play.warmBtnRunning", {
+                            done: ctx.warmProgress?.done ?? 0,
+                            total: ctx.warmProgress?.total || "?",
+                          })
                         : ctx.warmSpeed === "auto"
-                          ? "Pre-compile Shaders"
-                          : `Pre-compile · ${selectedOpt.shortLabel}`}
+                          ? ctx.uiT("play.warmBtnDefault")
+                          : ctx.uiT("play.warmBtnMode", { mode: selectedOpt.shortLabel })}
                     </span>
                     {lowRamWarn && !ctx.warming && (
                       <AlertTriangle size={13} style={{ color: "var(--warn)" }} aria-label="Low RAM warning" />
@@ -1418,11 +1421,11 @@ export default function PlayPage() {
           <span className="flex items-center gap-2 min-w-0">
             <AlertTriangle size={15} className="flex-none" />
             <span className="min-w-0">
-              Legacy settings detected:{" "}
+              {ctx.uiT("play.legacyBannerPrefix")}{" "}
               <span className="mono-sm font-semibold">
                 {legacyIssues.map((i) => `${i.key}=${i.current}`).join(", ")}
               </span>
-              . Resets only flagged keys (keeps resolution, language, HDR, controls, and upscaler/FG).
+              {ctx.uiT("play.legacyBannerNote")}
             </span>
           </span>
           <button
@@ -1431,7 +1434,7 @@ export default function PlayPage() {
             disabled={cleaningLegacySettings || ctx.hardLocked}
             onClick={() => void handleCleanLegacySettings()}
           >
-            {cleaningLegacySettings ? "Cleaning…" : "Clean Legacy Settings"}
+            {cleaningLegacySettings ? ctx.uiT("play.legacyCleaning") : ctx.uiT("play.legacyCleanBtn")}
           </button>
         </div>
       )}

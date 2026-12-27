@@ -1429,6 +1429,9 @@ mod tests {
 
     #[test]
     fn normal_and_dev_cards_render_generated_fps_in_hero_slot_and_degrade_when_none() {
+        let _guard = super::super::PANEL_STYLE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         use crate::overlay::painted::paint::has_fg_green_pixels;
         use crate::overlay::perf::{Bound, HudExtra, SystemMetrics, compute_ring_stats};
 
@@ -1463,9 +1466,9 @@ mod tests {
                 let norm_none = paint_compact(all_on, &make_input(real, None, true, bound), (1920, 1080));
                 let norm_off = paint_compact(fg_off, &make_input(real, Some(shown), true, bound), (1920, 1080));
                 assert_eq!((norm_proxy.w, norm_proxy.h), (norm_none.w, norm_none.h));
-                assert_eq!(
+                assert_ne!(
                     norm_proxy.px, norm_meas.px,
-                    "Normal hero pair must render exact integer without `~` tilde clutter"
+                    "Normal hero pair must distinguish fg_proxy=true (`~`) from measured fg_proxy=false"
                 );
                 assert_ne!(norm_proxy.px, norm_none.px, "Normal must render shown_fps differently from warm-up");
                 assert!(
@@ -1492,10 +1495,10 @@ mod tests {
             let row_stride = dev_fps.w as usize * 4;
             let hdr_start = 30usize * row_stride;
             let hdr_end = 70usize.min(dev_fps.h as usize) * row_stride;
-            assert_eq!(
+            assert_ne!(
                 &dev_fps.px[hdr_start..hdr_end],
                 &dev_proxy.px[hdr_start..hdr_end],
-                "Dev header hero pair must render exact integer without `~` tilde clutter"
+                "Dev header hero pair must distinguish fg_proxy=true (`~`) from measured fg_proxy=false"
             );
             assert_ne!(
                 &dev_fps.px[hdr_start..hdr_end],

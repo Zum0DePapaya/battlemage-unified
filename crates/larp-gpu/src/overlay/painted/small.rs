@@ -779,6 +779,9 @@ mod tests {
 
     #[test]
     fn minimal_and_bar_render_generated_fps_in_hero_slot_without_overlap() {
+        let _guard = super::super::PANEL_STYLE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let all_on = PanelOpts { small_detail: true, graph: true, vram: true, fg: true };
         let fg_off = PanelOpts { fg: false, ..all_on };
         assert_eq!(BarPlan::nominal_width(true, true, true, false), 694.0);
@@ -799,9 +802,9 @@ mod tests {
             assert_eq!((min_fps.w, min_fps.h), (min_none.w, min_none.h));
             assert_eq!((min_off.w, min_off.h), (220, 28));
             assert_eq!(min_off.px, min_no_fg.px);
-            assert_eq!(
+            assert_ne!(
                 min_fps.px, min_meas.px,
-                "Minimal hero pair must render exact integer without `~` tilde clutter"
+                "Minimal hero pair must distinguish fg_proxy=true (`~`) from measured fg_proxy=false"
             );
             assert_ne!(min_fps.px, min_none.px, "Minimal must render shown_fps differently from warm-up");
             assert!(
@@ -822,9 +825,9 @@ mod tests {
             assert_eq!((bar_fps.w, bar_fps.h), (738, 30));
             assert_eq!((bar_fps.w, bar_fps.h), (bar_none.w, bar_none.h));
             assert_eq!((bar_off.w, bar_off.h), (694, 30));
-            assert_eq!(
+            assert_ne!(
                 bar_fps.px, bar_meas.px,
-                "Bar hero pair must render exact integer without `~` tilde clutter"
+                "Bar hero pair must distinguish fg_proxy=true (`~`) from measured fg_proxy=false"
             );
             assert_ne!(bar_fps.px, bar_none.px, "Bar must render shown_fps differently from warm-up");
             assert!(

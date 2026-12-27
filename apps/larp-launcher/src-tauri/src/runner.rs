@@ -1194,6 +1194,12 @@ impl GameRunner {
             );
         }
 
+        let warm_bad_before = if shaders_only_flag || drawn_only_flag {
+            count_warm_bad_entries_at(resolved_pipelines_dir.as_deref())
+        } else {
+            0
+        };
+
         #[cfg(windows)]
         let job = JobHandle::create_kill_on_close().ok();
 
@@ -1289,6 +1295,7 @@ impl GameRunner {
                 stdout_handle,
                 stderr_handle,
                 resolved_pipelines_dir,
+                warm_bad_before,
                 shaders_only_flag,
                 drawn_only_flag,
             );
@@ -1677,7 +1684,7 @@ struct WarmStdoutSummary {
     done: Option<(usize, usize, usize, usize, u64)>,
     incomplete: bool,
     manifest_flushed: bool,
-    last_stage: Option<(usize, usize, usize, usize, usize)>,
+    last_stage: Option<(WarmStageKind, usize, usize, usize, usize, usize)>,
 }
 
 fn pump_warm_stdout<R: std::io::Read>(
@@ -1711,7 +1718,7 @@ fn pump_warm_stdout<R: std::io::Read>(
                     built,
                     failed,
                 } => {
-                    summary.last_stage = Some((done, total, cached, built, failed));
+                    summary.last_stage = Some((stage, done, total, cached, built, failed));
                     let label = match stage {
                         WarmStageKind::Shaders => format!(
                             "Translating shaders ({done}/{total} · {cached} cached, {built} new)"
@@ -1799,6 +1806,51 @@ fn cancelled_warm_message(exit_code: Option<i32>) -> String {
     }
 }
 
+fn parse_warm_bad_entry_key(line: &str) -> Option<&str> {
+    let trimmed = line.trim_start();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    let mut parts = trimmed.split_whitespace();
+    let first = parts.next()?;
+    let is_hex = |s: &str, len: usize| s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit());
+    if let Some(second) = parts.next() {
+        if second.starts_with("fp=") && is_hex(first, 32) {
+            return Some(first);
+        }
+        if is_hex(first, 16) && is_hex(second, 32) {
+            return Some(second);
+        }
+    }
+    is_hex(first, 32).then_some(first)
+}
+
+/// Counts distinct quarantined pipeline entries across regular, non-reparse legacy and
+/// validated scoped `warm-bad.txt` files under `resolved_pipelines_dir` (fail-closed).
+fn count_warm_bad_entries_at(resolved_pipelines_dir: Option<&Path>) -> usize {
+    let Some(pipelines_dir) = resolved_pipelines_dir else {
+        return 0;
+    };
+    let Ok(pipe_meta) = fs::symlink_metadata(pipelines_dir) else {
+        return 0;
+    };
+    if crate::paths::is_reparse_point(&pipe_meta) || !pipe_meta.is_dir() {
+        return 0;
+    }
+    let mut keys = std::collections::HashSet::new();
+    for (path, _) in crate::doctor::warm_bad_files(pipelines_dir) {
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        for line in text.lines() {
+            if let Some(key) = parse_warm_bad_entry_key(line) {
+                keys.insert(key.to_owned());
+            }
+        }
+    }
+    keys.len()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn finalize_warm_outcome(
     run_id: u64,
@@ -1809,10 +1861,16 @@ fn finalize_warm_outcome(
     wait_err: Option<String>,
     last_stderr: Option<String>,
     stdout_summary: WarmStdoutSummary,
+    quarantined: usize,
     wall_ms: u64,
 ) -> (WarmProgressPayload, bool) {
-    let (last_done, last_total, last_cached, last_built, last_failed) =
-        stdout_summary.last_stage.unwrap_or((0, 0, 0, 0, 0));
+    let (last_stage_kind, last_done, last_total, last_cached, last_built, last_failed) =
+        match stdout_summary.last_stage {
+            Some((stage, done, total, cached, built, failed)) => {
+                (Some(stage), done, total, cached, built, failed)
+            }
+            None => (None, 0, 0, 0, 0, 0),
+        };
 
     let should_prune = !shaders_only
         && !drawn_only
@@ -1839,15 +1897,56 @@ fn finalize_warm_outcome(
             message: cancelled_warm_message(exit_code),
         }
     } else if stdout_summary.incomplete {
+        let shaders_incomplete = shaders_only
+            || last_stage_kind == Some(WarmStageKind::Shaders)
+            || matches!(stdout_summary.done, Some((_, _, _, 0, _)));
         let (done, total, elapsed_ms) = match stdout_summary.done {
             Some((sd, st, pd, pt, ms)) => {
-                if pt > 0 {
+                if !shaders_incomplete && pt > 0 {
                     (pd, pt, ms)
                 } else {
                     (sd, st, ms)
                 }
             }
             None => (last_done, last_total, wall_ms),
+        };
+        let remaining = total.saturating_sub(done);
+        let message = if shaders_incomplete {
+            let mut details = vec![format!("{done}/{total}")];
+            if last_failed > 0 {
+                details.push(format!("{last_failed} failed"));
+            }
+            if remaining > 0 {
+                details.push(format!("{remaining} remaining"));
+            }
+            format!(
+                "Shader translation exited incomplete ({}) — re-run Pre-compile Shaders to retry.",
+                details.join(", ")
+            )
+        } else {
+            let timed_out = quarantined;
+            let other_skipped = last_failed.saturating_sub(timed_out);
+            let mut details = vec![format!("{done}/{total}")];
+            if timed_out > 0 {
+                details.push(format!("{timed_out} timed out"));
+            }
+            if other_skipped > 0 {
+                details.push(format!("{other_skipped} skipped/failed"));
+            }
+            if remaining > 0 {
+                details.push(format!("{remaining} remaining"));
+            }
+            if timed_out > 0 {
+                format!(
+                    "Shader pre-compilation exited incomplete ({}): driver-hung pipeline(s) were quarantined in warm-bad.txt — re-run Pre-compile Shaders to finish remaining pipelines.",
+                    details.join(", ")
+                )
+            } else {
+                format!(
+                    "Shader pre-compilation exited incomplete ({}) — re-run Pre-compile Shaders to finish remaining pipelines.",
+                    details.join(", ")
+                )
+            }
         };
         WarmProgressPayload {
             run_id,
@@ -1860,9 +1959,7 @@ fn finalize_warm_outcome(
             failed: last_failed,
             incomplete: true,
             elapsed_ms: Some(elapsed_ms),
-            message: format!(
-                "Shader pre-compilation exited incomplete ({done}/{total}, {last_failed} timed out): driver-hung pipeline(s) were quarantined in warm-bad.txt — re-run Pre-compile Shaders to finish remaining pipelines."
-            ),
+            message,
         }
     } else if wait_err.is_some() || exit_code != Some(0) {
         let msg = wait_err
@@ -1951,6 +2048,7 @@ fn wait_for_warm_end(
     stdout_handle: Option<thread::JoinHandle<WarmStdoutSummary>>,
     stderr_handle: Option<thread::JoinHandle<Option<String>>>,
     resolved_pipelines_dir: Option<PathBuf>,
+    warm_bad_before: usize,
     shaders_only: bool,
     drawn_only: bool,
 ) {
@@ -1967,6 +2065,13 @@ fn wait_for_warm_end(
     let was_cancelled = cancel_requested.load(Ordering::SeqCst);
     let wall_ms = started_instant.elapsed().as_millis() as u64;
 
+    let warm_bad_after = count_warm_bad_entries_at(resolved_pipelines_dir.as_deref());
+    let quarantined = if shaders_only || drawn_only {
+        warm_bad_after.saturating_sub(warm_bad_before)
+    } else {
+        warm_bad_after
+    };
+
     // Clear active warm handle BEFORE emitting final state so D4 lock & UI unlock cleanly.
     {
         let mut guard = runner.warm.lock().unwrap();
@@ -1982,6 +2087,7 @@ fn wait_for_warm_end(
         wait_err,
         last_stderr,
         stdout_summary,
+        quarantined,
         wall_ms,
     );
 
@@ -2729,8 +2835,9 @@ mod tests {
                         done: Some((10, 10, done, total, 4321)),
                         incomplete: true,
                         manifest_flushed: false,
-                        last_stage: Some((done, total, 0, 0, 1)),
+                        last_stage: Some((WarmStageKind::Pipelines, done, total, 0, 0, 1)),
                     },
+                    1,
                     5000,
                 );
                 assert!(
@@ -2743,6 +2850,7 @@ mod tests {
                 assert!(!payload.running);
                 assert_eq!(payload.done, done);
                 assert_eq!(payload.total, total);
+                assert!(payload.message.contains("1 timed out"));
                 assert!(payload.message.contains("warm-bad.txt"));
                 assert!(payload.message.contains("re-run"));
             }
@@ -2762,8 +2870,9 @@ mod tests {
                 done: Some((10, 10, 2, 2, 1200)),
                 incomplete: false,
                 manifest_flushed: true,
-                last_stage: Some((2, 2, 1, 1, 0)),
+                last_stage: Some((WarmStageKind::Pipelines, 2, 2, 1, 1, 0)),
             },
+            0,
             1500,
         );
         assert!(!drawn_prune, "drawn_only=true must suppress auto-prune");
@@ -2782,8 +2891,9 @@ mod tests {
                 done: Some((10, 10, 2, 2, 1200)),
                 incomplete: false,
                 manifest_flushed: false,
-                last_stage: Some((2, 2, 1, 1, 0)),
+                last_stage: Some((WarmStageKind::Pipelines, 2, 2, 1, 1, 0)),
             },
+            0,
             1500,
         );
         assert!(!unflushed_prune, "manifest_flushed=false must suppress auto-prune");
@@ -2802,8 +2912,9 @@ mod tests {
                 done: None,
                 incomplete: false,
                 manifest_flushed: true,
-                last_stage: Some((2, 2, 1, 1, 0)),
+                last_stage: Some((WarmStageKind::Pipelines, 2, 2, 1, 1, 0)),
             },
+            0,
             1500,
         );
         assert!(!no_done_prune, "done=None must suppress auto-prune");
@@ -2822,8 +2933,9 @@ mod tests {
                 done: Some((10, 10, 1, 2, 600)),
                 incomplete: true,
                 manifest_flushed: false,
-                last_stage: Some((1, 2, 1, 0, 0)),
+                last_stage: Some((WarmStageKind::Pipelines, 1, 2, 1, 0, 0)),
             },
+            0,
             700,
         );
         assert!(!cancelled_prune, "cancelled=true must suppress auto-prune");
@@ -2843,14 +2955,137 @@ mod tests {
                 done: Some((10, 10, 2, 2, 1200)),
                 incomplete: false,
                 manifest_flushed: true,
-                last_stage: Some((2, 2, 1, 1, 0)),
+                last_stage: Some((WarmStageKind::Pipelines, 2, 2, 1, 1, 0)),
             },
+            0,
             1500,
         );
         assert!(ok_prune);
         assert_eq!(ok_payload.run_id, 12);
         assert_eq!(ok_payload.stage, WarmStageKind::Done);
         assert!(!ok_payload.incomplete);
+    }
+
+    #[test]
+    fn incomplete_warm_separates_quarantined_timeouts_from_other_failures_and_shaders_stage() {
+        // 1 quarantined timeout + 6 other skipped/failed must NEVER print "7 timed out".
+        let (p1, prune1) = finalize_warm_outcome(
+            21,
+            false,
+            false,
+            false,
+            Some(1),
+            None,
+            None,
+            WarmStdoutSummary {
+                no_catalog: None,
+                done: Some((100, 100, 93, 100, 9000)),
+                incomplete: true,
+                manifest_flushed: false,
+                last_stage: Some((WarmStageKind::Pipelines, 93, 100, 80, 6, 7)),
+            },
+            1,
+            9100,
+        );
+        assert!(!prune1);
+        assert_eq!(p1.stage, WarmStageKind::Error);
+        assert!(p1.incomplete);
+        assert!(p1.message.contains("1 timed out"), "msg={}", p1.message);
+        assert!(p1.message.contains("6 skipped/failed"), "msg={}", p1.message);
+        assert!(p1.message.contains("7 remaining"), "msg={}", p1.message);
+        assert!(p1.message.contains("warm-bad.txt"), "msg={}", p1.message);
+        assert!(!p1.message.contains("7 timed out"), "msg={}", p1.message);
+
+        // 0 quarantined + 3 failed must NOT claim any timeouts or warm-bad quarantine.
+        let (p2, prune2) = finalize_warm_outcome(
+            22,
+            false,
+            false,
+            false,
+            Some(1),
+            None,
+            None,
+            WarmStdoutSummary {
+                no_catalog: None,
+                done: Some((100, 100, 97, 100, 5000)),
+                incomplete: true,
+                manifest_flushed: false,
+                last_stage: Some((WarmStageKind::Pipelines, 97, 100, 90, 4, 3)),
+            },
+            0,
+            5100,
+        );
+        assert!(!prune2);
+        assert_eq!(p2.stage, WarmStageKind::Error);
+        assert!(p2.message.contains("3 skipped/failed"), "msg={}", p2.message);
+        assert!(p2.message.contains("3 remaining"), "msg={}", p2.message);
+        assert!(!p2.message.contains("timed out"), "msg={}", p2.message);
+        assert!(!p2.message.contains("warm-bad.txt"), "msg={}", p2.message);
+
+        // Shaders-stage incomplete must never render as a pipeline timeout.
+        let (p3, prune3) = finalize_warm_outcome(
+            23,
+            false,
+            false,
+            false,
+            Some(1),
+            None,
+            None,
+            WarmStdoutSummary {
+                no_catalog: None,
+                done: Some((40, 100, 0, 50, 2000)),
+                incomplete: true,
+                manifest_flushed: false,
+                last_stage: Some((WarmStageKind::Shaders, 40, 100, 30, 8, 2)),
+            },
+            0,
+            2100,
+        );
+        assert!(!prune3);
+        assert_eq!(p3.stage, WarmStageKind::Error);
+        assert_eq!(p3.done, 40);
+        assert_eq!(p3.total, 100);
+        assert!(p3.message.contains("Shader translation exited incomplete"), "msg={}", p3.message);
+        assert!(p3.message.contains("2 failed"), "msg={}", p3.message);
+        assert!(p3.message.contains("60 remaining"), "msg={}", p3.message);
+        assert!(!p3.message.contains("timed out"), "msg={}", p3.message);
+        assert!(!p3.message.contains("warm-bad.txt"), "msg={}", p3.message);
+    }
+
+    #[test]
+    fn count_warm_bad_entries_at_counts_active_keys_and_ignores_comments_and_duplicates() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "larp-launcher-warmbad-count-{}-{nanos}",
+            std::process::id()
+        ));
+        let blobs = root.join("blobs");
+        fs::create_dir_all(&blobs).unwrap();
+        let key1 = "0123456789abcdef0123456789abcdef";
+        let key2 = "fedcba9876543210fedcba9876543210";
+        let fp = "0123456789abcdef";
+        fs::write(
+            blobs.join("warm-bad.txt"),
+            format!(
+                "# strike {key2} fp={fp} ended the compiler once\n\
+                 {key1} fp={fp} timeout\n\
+                 {key1} fp={fp} timeout\n\
+                 \n\
+                 # another comment\n"
+            ),
+        )
+        .unwrap();
+        assert_eq!(count_warm_bad_entries_at(Some(&root)), 1);
+
+        // Legacy root warm-bad.txt with second distinct key adds to count.
+        fs::write(root.join("warm-bad.txt"), format!("{fp} {key2} timeout\n")).unwrap();
+        assert_eq!(count_warm_bad_entries_at(Some(&root)), 2);
+
+        assert_eq!(count_warm_bad_entries_at(None), 0);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

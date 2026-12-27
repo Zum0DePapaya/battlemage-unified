@@ -2454,7 +2454,7 @@ fn find_active_blobs_dir(
     active.map(|a| (a, others))
 }
 
-fn warm_bad_files(pipelines_dir: &Path) -> Vec<(PathBuf, u64)> {
+pub(crate) fn warm_bad_files(pipelines_dir: &Path) -> Vec<(PathBuf, u64)> {
     let mut out = Vec::new();
     let legacy = pipelines_dir.join("warm-bad.txt");
     if let Ok(meta) = fs::symlink_metadata(&legacy)

@@ -61,7 +61,7 @@ function formatDoctorAction(action: string, uiT: UiTranslateFn): string {
     case "enable_dev_mode":
       return uiT("doctor.actionEnableDevMode");
     case "clean_legacy_settings":
-      return "Clean Legacy Settings";
+      return uiT("doctor.actionCleanLegacySettings");
     default:
       return action;
   }
@@ -144,7 +144,7 @@ export default function DoctorPage() {
     try {
       await ipc.cleanLegacySettings();
       await Promise.all([ctx.refreshBootstrap(), run()]);
-      ctx.notify("Cleaned flagged legacy settings.");
+      ctx.notify(uiT("doctor.legacyCleaned"));
     } catch (e) {
       ctx.notify(errText(e));
     } finally {
@@ -393,7 +393,7 @@ export default function DoctorPage() {
                     )}
                     {c.id === "settings_hygiene" && (
                       <button type="button" className="l-btn l-btn-primary !min-h-[28px] text-xs" disabled={busy || ctx.hardLocked} onClick={() => void cleanLegacy()}>
-                        <Wrench size={13} /> Clean Legacy Settings
+                        <Wrench size={13} /> {uiT("doctor.actionCleanLegacySettings")}
                       </button>
                     )}
                     {showConfigurePath && (

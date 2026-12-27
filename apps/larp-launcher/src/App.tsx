@@ -1701,8 +1701,10 @@ export default function App() {
                 <Lock size={14} />
                 <span>
                   {benching
-                    ? `Benchmark running${benchProgress?.currentZoneName ? ` · ${benchProgress.currentZoneName}` : ""} — settings locked`
-                    : "Pre-compiling shaders — settings locked"}
+                    ? benchProgress?.currentZoneName
+                      ? uiT("shell.benchLockBannerZone", { zone: benchProgress.currentZoneName })
+                      : uiT("shell.benchLockBanner")
+                    : uiT("shell.warmLockBanner")}
                 </span>
               </div>
             )}
@@ -1719,7 +1721,7 @@ export default function App() {
               >
                 <Info size={14} />
                 <span>
-                  Game running — saved changes apply on next restart (use F10 in-game for live changes).
+                  {uiT("shell.runningRestartNotice")}
                 </span>
               </div>
             )}
@@ -1787,8 +1789,12 @@ export default function App() {
             <span className={`l-dot flex-none ${warmProgress.running ? "l-dot-accent l-pulse" : warmProgress.stage === "done" ? "l-dot-ok" : "l-dot-warn"}`} />
             <span className="mono-sm text-[11.5px] font-medium truncate min-w-0">
               {warmProgress.running
-                ? `Pre-compiling ${warmProgress.stage}: ${warmProgress.done}/${warmProgress.total || "?"}`
-                : warmProgress.message || `Warm ${warmProgress.stage}`}
+                ? uiT("shell.warmStripProgress", {
+                    stage: warmProgress.stage,
+                    done: warmProgress.done,
+                    total: warmProgress.total || "?",
+                  })
+                : warmProgress.message || uiT("shell.warmStripFallback", { stage: warmProgress.stage })}
             </span>
             <div className="flex-1 min-w-[64px] max-w-[220px] h-1.5 rounded-full overflow-hidden" style={{ background: "var(--bg-high)" }}>
               <div
@@ -1810,11 +1816,11 @@ export default function App() {
             </span>
             {warmProgress.running ? (
               <button type="button" className="l-btn !min-h-[24px] !py-0 !px-2.5 text-[11.5px] ml-auto flex-none" onClick={() => void stopWarm()}>
-                Cancel Warm
+                {uiT("shell.cancelWarm")}
               </button>
             ) : (
               <button type="button" className="l-btn l-btn-ghost !min-h-[24px] !py-0 !px-2 text-[11.5px] ml-auto flex-none" onClick={dismissWarm}>
-                Dismiss
+                {uiT("shell.dismiss")}
               </button>
             )}
           </div>
@@ -1838,14 +1844,14 @@ export default function App() {
             <span className="truncate">
               v{appVersion} ·{" "}
               {running
-                ? "Running"
+                ? uiT("shell.running")
                 : benching
-                  ? "Benchmarking"
+                  ? uiT("shell.benchmarking")
                   : warming
-                    ? "Pre-compiling…"
+                    ? uiT("shell.precompiling")
                     : runtimeReady
-                      ? "Ready"
-                      : "Setup required"}
+                      ? uiT("common.ready")
+                      : uiT("shell.setupRequired")}
             </span>
           </div>
           <div className="flex items-center gap-3 flex-none whitespace-nowrap" style={{ color: "var(--text-faint)" }}>

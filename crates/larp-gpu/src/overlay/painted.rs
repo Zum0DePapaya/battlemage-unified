@@ -50,16 +50,21 @@ pub(super) fn start_worker() {
         .spawn(worker_loop);
 }
 
+#[cfg(test)]
+pub(self) static PANEL_STYLE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[derive(Default)]
 struct TargetCache {
     output: Option<(u32, u32, i32, (u32, u32))>,
     f9_toggles: u32,
     f9_style: u64,
+    f9_lang: &'static str,
     f9_last_paint: Option<Instant>,
     f9_strip: Option<ReadyStrip>,
     bench_epoch: u64,
     bench_rev: u64,
     bench_style: u64,
+    bench_lang: &'static str,
     bench_last_paint: Option<Instant>,
     bench_strip: Option<ReadyStrip>,
     published_non_empty: bool,
@@ -72,6 +77,32 @@ impl TargetCache {
         self.f9_strip = None;
         self.bench_last_paint = None;
         self.bench_strip = None;
+    }
+
+    fn f9_key_changed(
+        &self,
+        output: (u32, u32, i32, (u32, u32)),
+        toggles: u32,
+        style: u64,
+        lang: &'static str,
+    ) -> bool {
+        self.output != Some(output)
+            || self.f9_toggles != toggles
+            || self.f9_style != style
+            || self.f9_lang != lang
+    }
+
+    fn bench_key_changed(
+        &self,
+        output: (u32, u32, i32, (u32, u32)),
+        bench_epoch: u64,
+        style: u64,
+        lang: &'static str,
+    ) -> bool {
+        self.output != Some(output)
+            || self.bench_epoch != bench_epoch
+            || self.bench_style != style
+            || self.bench_lang != lang
     }
 }
 
@@ -116,6 +147,7 @@ fn worker_loop() {
         let mode = super::perf::size();
         let toggles = super::perf::toggle_epoch();
         let style = super::panels::revision();
+        let lang = larp_core::i18n::language();
         let bench_active = super::bench::is_active();
         let bench_epoch = super::bench::activation_epoch();
         let bench_rev = super::bench::content_revision();
@@ -161,7 +193,7 @@ fn worker_loop() {
         let any_needs_f9 = mode != Size::Off
             && targets.iter().any(|&(slot_idx, output)| {
                 let c = &caches[slot_idx];
-                let key_changed = c.output != Some(output) || c.f9_toggles != toggles || c.f9_style != style;
+                let key_changed = c.f9_key_changed(output, toggles, style, lang);
                 should_paint_surface(key_changed, true, c.f9_last_paint, now)
             });
         let f9_input = if any_needs_f9 {
@@ -175,7 +207,7 @@ fn worker_loop() {
         let any_needs_bench = bench_active
             && targets.iter().any(|&(slot_idx, output)| {
                 let c = &caches[slot_idx];
-                let key_changed = c.output != Some(output) || c.bench_epoch != bench_epoch || c.bench_style != style;
+                let key_changed = c.bench_key_changed(output, bench_epoch, style, lang);
                 let content_changed = c.bench_rev != bench_rev;
                 should_paint_surface(key_changed, content_changed, c.bench_last_paint, now)
             });
@@ -200,11 +232,12 @@ fn worker_loop() {
                 if cache.f9_strip.take().is_some() || cache.f9_toggles != toggles {
                     cache.f9_toggles = toggles;
                     cache.f9_style = style;
+                    cache.f9_lang = lang;
                     cache.f9_last_paint = None;
                     dirty = true;
                 }
             } else if let Some(ref input) = f9_input {
-                let key_changed = cache.f9_toggles != toggles || cache.f9_style != style;
+                let key_changed = cache.f9_key_changed(output, toggles, style, lang);
                 if should_paint_surface(key_changed, true, cache.f9_last_paint, now) {
                     let frame = HudFrame {
                         mode,
@@ -218,6 +251,7 @@ fn worker_loop() {
                     cache.f9_strip = prepared;
                     cache.f9_toggles = toggles;
                     cache.f9_style = style;
+                    cache.f9_lang = lang;
                     cache.f9_last_paint = Some(now);
                     dirty = true;
                 }
@@ -228,11 +262,12 @@ fn worker_loop() {
                     cache.bench_epoch = bench_epoch;
                     cache.bench_rev = bench_rev;
                     cache.bench_style = style;
+                    cache.bench_lang = lang;
                     cache.bench_last_paint = None;
                     dirty = true;
                 }
             } else if let Some(ref snap) = bench_snap {
-                let key_changed = cache.bench_epoch != bench_epoch || cache.bench_style != style;
+                let key_changed = cache.bench_key_changed(output, bench_epoch, style, lang);
                 let content_changed = cache.bench_rev != bench_rev;
                 if should_paint_surface(key_changed, content_changed, cache.bench_last_paint, now) {
                     let prepared = render_bench_strip(snap, (output.0, output.1)).and_then(|strip| {
@@ -242,6 +277,7 @@ fn worker_loop() {
                     cache.bench_epoch = bench_epoch;
                     cache.bench_rev = bench_rev;
                     cache.bench_style = style;
+                    cache.bench_lang = lang;
                     cache.bench_last_paint = Some(now);
                     dirty = true;
                 }
@@ -251,9 +287,10 @@ fn worker_loop() {
                 continue;
             }
 
-            // Reject stale paints right before publishing if mode/style/bench changed mid-paint.
+            // Reject stale paints right before publishing if mode/style/lang/bench changed mid-paint.
             if super::perf::toggle_epoch() != toggles
                 || super::panels::revision() != style
+                || larp_core::i18n::language() != lang
                 || super::bench::activation_epoch() != bench_epoch
             {
                 continue;
@@ -663,8 +700,7 @@ mod tests {
         }
     }
 
-    use std::sync::Mutex;
-    static PANEL_STYLE_TEST_LOCK: Mutex<()> = Mutex::new(());
+    use super::PANEL_STYLE_TEST_LOCK;
 
     #[test]
     fn only_bar_sets_f9_centered_x_while_dev_and_cards_dock_to_corner() {
@@ -1112,5 +1148,105 @@ mod tests {
 
         let _ = panels::set("panel_scale", &format!("{}", (prev_scale * 100.0).round() as u32));
         let _ = panels::set("panel_opacity", &format!("{}", (prev_opacity * 100.0).round() as u32));
+    }
+
+    #[test]
+    fn matrix_720p_1080p_1440p_scales_and_3digit_fg_pairs_respect_bounds_and_proxy_honesty() {
+        let _guard = PANEL_STYLE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_scale = panels::scale();
+        let prev_opacity = panels::opacity();
+        assert!(panels::set("panel_opacity", "50"));
+        let all_on = PanelOpts { small_detail: true, graph: true, vram: true, fg: true };
+
+        for output in [(1280, 720), (1920, 1080), (2560, 1440)] {
+            for scale_str in ["75", "125", "150"] {
+                assert!(panels::set("panel_scale", scale_str));
+                for mode in [Size::Minimal, Size::Bar, Size::Normal, Size::Dev] {
+                    for (real_fps, shown_fps, fg_each) in [(30.0, 120.0, 4u32), (100.0, 400.0, 4u32)] {
+                        let mut measured = sample_input(fg_each, false);
+                        measured.title_fps = Some(real_fps);
+                        measured.title_ms = Some(1000.0 / real_fps);
+                        measured.shown_fps = Some(shown_fps);
+                        measured.fg_proxy = false;
+
+                        let mut proxy = measured.clone();
+                        proxy.fg_proxy = true;
+
+                        let s_measured = render_strip(&HudFrame {
+                            mode,
+                            opts: all_on,
+                            input: measured,
+                            output,
+                        })
+                        .unwrap_or_else(|| {
+                            panic!("render_strip failed for {mode:?} {output:?} scale={scale_str}")
+                        });
+                        let s_proxy = render_strip(&HudFrame {
+                            mode,
+                            opts: all_on,
+                            input: proxy,
+                            output,
+                        })
+                        .unwrap_or_else(|| {
+                            panic!("render_strip failed (proxy) for {mode:?} {output:?} scale={scale_str}")
+                        });
+
+                        assert!(s_measured.width > 0 && s_measured.height > 0);
+                        assert!(
+                            s_measured.width <= output.0 && s_measured.height <= output.1,
+                            "{mode:?} clipped at {output:?} scale={scale_str}: {}x{}",
+                            s_measured.width,
+                            s_measured.height
+                        );
+                        assert_eq!(
+                            (s_measured.width, s_measured.height),
+                            (s_proxy.width, s_proxy.height),
+                            "{mode:?} {output:?} scale={scale_str} proxy must not change card rect"
+                        );
+                        assert_ne!(
+                            s_measured.pixels, s_proxy.pixels,
+                            "{mode:?} {output:?} scale={scale_str} ({real_fps}->{shown_fps}) fg_proxy=true must render `~` while fg_proxy=false stays clean"
+                        );
+                    }
+                }
+            }
+        }
+
+        let _ = panels::set("panel_scale", &format!("{}", (prev_scale * 100.0).round() as u32));
+        let _ = panels::set("panel_opacity", &format!("{}", (prev_opacity * 100.0).round() as u32));
+    }
+
+    #[test]
+    fn language_switch_marks_paint_key_changed_for_immediate_repaint() {
+        let out = (1920, 1080, 28, (0, 0));
+        let t0 = Instant::now();
+        let cache = TargetCache {
+            output: Some(out),
+            f9_toggles: 3,
+            f9_style: 7,
+            f9_lang: "en",
+            f9_last_paint: Some(t0),
+            bench_epoch: 2,
+            bench_style: 7,
+            bench_lang: "en",
+            bench_last_paint: Some(t0),
+            ..Default::default()
+        };
+
+        // Steady state within 250ms cap: no repaint when language is unchanged.
+        let f9_same = cache.f9_key_changed(out, 3, 7, "en");
+        assert!(!f9_same);
+        assert!(!should_paint_surface(f9_same, true, cache.f9_last_paint, t0 + Duration::from_millis(10)));
+
+        // Switching F10 language immediately marks key_changed and bypasses 4 Hz cap.
+        let f9_lang_changed = cache.f9_key_changed(out, 3, 7, "de");
+        assert!(f9_lang_changed);
+        assert!(should_paint_surface(f9_lang_changed, false, cache.f9_last_paint, t0 + Duration::from_millis(10)));
+
+        let bench_same = cache.bench_key_changed(out, 2, 7, "en");
+        assert!(!bench_same);
+        let bench_lang_changed = cache.bench_key_changed(out, 2, 7, "zh-CN");
+        assert!(bench_lang_changed);
+        assert!(should_paint_surface(bench_lang_changed, false, cache.bench_last_paint, t0 + Duration::from_millis(10)));
     }
 }

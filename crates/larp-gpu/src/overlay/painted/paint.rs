@@ -347,18 +347,35 @@ pub(super) fn draw_fps_hero_cell(
         return 0.0;
     };
 
-    let Some(fg_s) = fg_fps else {
+    let draw_real_only = |c: &mut Canvas| -> f32 {
         let unit_sz = 11.0 * k;
         let unit_gap = 4.0 * k;
         let unit_w = Canvas::measure(Face::Ui, unit_sz, 600, "FPS").0;
-        let chosen_dp = step_sizes_dp
+        let extra_dp = [10.0f32, 9.0, 8.0];
+        let floor_dp = min_step_dp.min(8.0);
+        let chosen_with_unit = step_sizes_dp
             .iter()
             .copied()
+            .chain(extra_dp.iter().copied().filter(|&sz| sz < min_step_dp))
             .find(|&sz_dp| {
-                Canvas::measure(Face::Mono, sz_dp * k, 700, real_fps).0 + unit_gap + unit_w
-                    <= w + 0.5
-            })
-            .unwrap_or(min_step_dp);
+                Canvas::measure(Face::Mono, sz_dp * k, 700, real_fps).0 + unit_gap + unit_w <= w
+            });
+        let (chosen_dp, try_unit) = if let Some(sz_dp) = chosen_with_unit {
+            (sz_dp, true)
+        } else {
+            let sz_dp = step_sizes_dp
+                .iter()
+                .copied()
+                .chain(extra_dp.iter().copied().filter(|&sz| sz < min_step_dp))
+                .find(|&sz_dp| Canvas::measure(Face::Mono, sz_dp * k, 700, real_fps).0 <= w)
+                .unwrap_or(floor_dp);
+            (sz_dp, false)
+        };
+        let fitted = if Canvas::measure(Face::Mono, chosen_dp * k, 700, real_fps).0 <= w {
+            real_fps.to_owned()
+        } else {
+            fit_text(Face::Mono, chosen_dp * k, 700, real_fps, w)
+        };
         let adv = draw_text_mid(
             c,
             Face::Mono,
@@ -371,9 +388,9 @@ pub(super) fn draw_fps_hero_cell(
             1.0,
             Align::Left,
             strong_shadow,
-            real_fps,
+            &fitted,
         );
-        if adv + unit_gap + unit_w <= w + 2.0 {
+        if try_unit && adv + unit_gap + unit_w <= w {
             let u_off = if chosen_dp >= 22.0 {
                 unit_y_offset_dp * k
             } else {
@@ -395,7 +412,11 @@ pub(super) fn draw_fps_hero_cell(
             );
             return adv + unit_gap + u_adv;
         }
-        return adv;
+        adv
+    };
+
+    let Some(fg_s) = fg_fps else {
+        return draw_real_only(c);
     };
 
     struct PairMetrics {
@@ -410,7 +431,7 @@ pub(super) fn draw_fps_hero_cell(
 
     let measure_pair = |sz_dp: f32, sep: &str| -> PairMetrics {
         let num_sz = sz_dp * k;
-        let sep_sz = (sz_dp * 0.72).clamp(8.5, 16.0) * k;
+        let sep_sz = (sz_dp * 0.72).clamp(6.0, 16.0) * k;
         let unit_sz = (if sz_dp >= 12.0 {
             11.0
         } else if sz_dp >= 10.0 {
@@ -443,34 +464,47 @@ pub(super) fn draw_fps_hero_cell(
     };
 
     let emergency_dp = [10.0f32, 9.0, 8.0];
-    let (chosen_dp, chosen_sep, draw_unit, m) = 'pick: {
+    let picked = 'pick: {
         // 1. Prefer `→` across caller step sizes with `FPS` unit.
         for &sz_dp in step_sizes_dp {
             let m = measure_pair(sz_dp, "\u{2192}");
-            if m.total_w <= w + 0.5 {
-                break 'pick (sz_dp, "\u{2192}", true, m);
+            if m.total_w <= w {
+                break 'pick Some((sz_dp, "\u{2192}", true, m));
             }
         }
         // 2. Try extra small sizes with `→` before switching separator.
         for &sz_dp in &emergency_dp {
             if sz_dp < min_step_dp {
                 let m = measure_pair(sz_dp, "\u{2192}");
-                if m.total_w <= w + 0.5 {
-                    break 'pick (sz_dp, "\u{2192}", true, m);
+                if m.total_w <= w {
+                    break 'pick Some((sz_dp, "\u{2192}", true, m));
                 }
             }
         }
-        // 3. Ultra-tight fallback: switch separator from `→` to `/`.
+        // 3. Ultra-tight fallback: switch separator from `→` to `/` with `FPS` unit.
         for &sz_dp in [min_step_dp, 10.0, 9.0, 8.0].iter() {
-            let m = measure_pair(sz_dp, "/");
-            if m.total_w <= w + 0.5 {
-                break 'pick (sz_dp, "/", true, m);
+            if sz_dp <= min_step_dp {
+                let m = measure_pair(sz_dp, "/");
+                if m.total_w <= w {
+                    break 'pick Some((sz_dp, "/", true, m));
+                }
             }
         }
-        // 4. Last resort: drop `FPS` unit before ever overflowing neighboring cells.
-        let floor_dp = min_step_dp.min(8.0);
-        let m = measure_pair(floor_dp, "/");
-        (floor_dp, "/", m.total_w <= w + 0.5, m)
+        // 4. Drop `FPS` unit with `/` before ever falling back to real-only.
+        for &sz_dp in [min_step_dp, 10.0, 9.0, 8.0].iter() {
+            if sz_dp <= min_step_dp {
+                let m = measure_pair(sz_dp, "/");
+                if m.pair_w <= w {
+                    break 'pick Some((sz_dp, "/", false, m));
+                }
+            }
+        }
+        // 5. Hard max_w clamp: even the 8dp `/` floor exceeds `w` -> fall back cleanly to `{real}`.
+        None
+    };
+
+    let Some((chosen_dp, chosen_sep, draw_unit, m)) = picked else {
+        return draw_real_only(c);
     };
 
     let mut cur_x = x;
@@ -882,7 +916,9 @@ pub(super) fn vram_bar_color(pressure: VramPressure) -> [u8; 3] {
 }
 
 /// Returns the rounded integer generated FPS string when `panel_fg` is enabled, FG is active
-/// (`fg_each > 1`), and `shown_fps` is finite and positive.
+/// (`fg_each > 1`), and `shown_fps` is finite and positive. Prefixes `~` ONLY when
+/// `input.fg_proxy` is true (proxy estimate); measured FG (`fg_proxy == false`, e.g., XeSS-FG)
+/// stays 100% clean without `~`.
 pub(super) fn fg_shown_fps_int(opts: PanelOpts, input: &PanelInput) -> Option<String> {
     if !opts.fg || input.fg_each <= 1 {
         return None;
@@ -890,7 +926,13 @@ pub(super) fn fg_shown_fps_int(opts: PanelOpts, input: &PanelInput) -> Option<St
     input
         .shown_fps
         .filter(|v| v.is_finite() && *v > 0.0)
-        .map(|fps| format!("{fps:.0}"))
+        .map(|fps| {
+            if input.fg_proxy {
+                format!("~{fps:.0}")
+            } else {
+                format!("{fps:.0}")
+            }
+        })
 }
 
 /// Formats an honest FG generator identity badge (`XeFG ×2`, `DLSS FG ×2`, `FSR FG ×2`,
@@ -1065,10 +1107,15 @@ mod tests {
             sys: crate::overlay::perf::SystemMetrics::default(),
             extra: HudExtra::default(),
         };
-        assert_eq!(fg_shown_fps_int(on, &input).as_deref(), Some("120"));
+        assert_eq!(fg_shown_fps_int(on, &input).as_deref(), Some("~120"));
         assert_eq!(fg_shown_fps_int(off, &input), None);
         assert_eq!(fg_dev_output_text(on, &input).as_deref(), Some("FG ~120"));
         assert_eq!(fg_dev_output_text(off, &input), None);
+
+        // Measured FG (`fg_proxy == false`, e.g. XeSS-FG) must stay 100% clean without `~`.
+        input.fg_proxy = false;
+        assert_eq!(fg_shown_fps_int(on, &input).as_deref(), Some("120"));
+        input.fg_proxy = true;
 
         input.shown_fps = None;
         assert_eq!(fg_shown_fps_int(on, &input), None);
@@ -1092,6 +1139,24 @@ mod tests {
         assert_eq!(fg_shown_fps_int(on, &input), None);
     }
 
+    fn has_foreground_pixels(c: &Canvas, x0: u32, y0: u32, x1: u32, y1: u32) -> bool {
+        let x1 = x1.min(c.w);
+        let y1 = y1.min(c.h);
+        for y in y0.min(y1)..y1 {
+            for x in x0.min(x1)..x1 {
+                let idx = ((y * c.w + x) * 4) as usize;
+                let r = c.px[idx];
+                let g = c.px[idx + 1];
+                let b = c.px[idx + 2];
+                let a = c.px[idx + 3];
+                if a >= 64 && (r > 0 || g > 0 || b > 0) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     #[test]
     fn draw_fps_hero_cell_fits_pairs_without_overflow_and_renders_fg_emerald() {
         let cases: &[(&str, f32, &[f32])] = &[
@@ -1101,33 +1166,52 @@ mod tests {
             ("Dev", 134.0, &[32.0, 24.0, 20.0, 18.0, 15.0, 12.5]),
         ];
         for &(label, w, steps) in cases {
-            for &(real_s, fg_s) in &[("2", "4"), ("28", "56"), ("120", "240"), ("1234", "2468")] {
-                let mut c = Canvas::new(220, 44);
-                let adv = draw_fps_hero_cell(
-                    &mut c,
-                    10.0,
-                    2.0,
-                    w,
-                    40.0,
-                    1.0,
-                    real_s,
-                    Some(fg_s),
-                    steps,
-                    0.0,
-                    false,
-                );
-                assert!(
-                    adv <= w + 2.0,
-                    "{label} pair `{real_s} -> {fg_s}` overflowed cell width {w}: adv={adv}"
-                );
-                assert!(
-                    has_fg_green_pixels(&c, 10, 2, 10 + w as u32, 42),
-                    "{label} pair `{real_s} -> {fg_s}` must render O_FG pixels inside hero cell"
-                );
-                assert!(
-                    !has_fg_green_pixels(&c, 10 + w as u32 + 2, 2, 220, 42),
-                    "{label} pair `{real_s} -> {fg_s}` leaked O_FG pixels past cell right edge"
-                );
+            for &(real_s, fg_s) in &[
+                ("2", "4"),
+                ("28", "56"),
+                ("30", "120"),
+                ("30", "~120"),
+                ("100", "400"),
+                ("100", "~400"),
+                ("120", "240"),
+                ("1234", "2468"),
+            ] {
+                for &k in &[0.75f32, 1.0, 1.25, 1.5] {
+                    let wk = w * k;
+                    let cw = (10.0 + wk + 80.0).ceil() as u32;
+                    let ch = (44.0 * k).ceil() as u32;
+                    let mut c = Canvas::new(cw, ch);
+                    let adv = draw_fps_hero_cell(
+                        &mut c,
+                        10.0,
+                        2.0,
+                        wk,
+                        ch as f32 - 4.0,
+                        k,
+                        real_s,
+                        Some(fg_s),
+                        steps,
+                        0.0,
+                        false,
+                    );
+                    let x_end = 10 + wk.ceil() as u32;
+                    assert!(
+                        adv <= wk + 0.5,
+                        "{label} k={k} pair `{real_s} -> {fg_s}` overflowed cell width {wk}: adv={adv}"
+                    );
+                    assert!(
+                        has_fg_green_pixels(&c, 10, 2, x_end, ch - 2),
+                        "{label} k={k} pair `{real_s} -> {fg_s}` must render O_FG pixels inside hero cell"
+                    );
+                    assert!(
+                        !has_fg_green_pixels(&c, x_end, 2, cw, ch - 2),
+                        "{label} k={k} pair `{real_s} -> {fg_s}` leaked O_FG pixels past cell right edge {x_end}"
+                    );
+                    assert!(
+                        !has_foreground_pixels(&c, x_end, 2, cw, ch - 2),
+                        "{label} k={k} pair `{real_s} -> {fg_s}` leaked foreground pixels past cell right edge {x_end}"
+                    );
+                }
             }
 
             let mut c_none = Canvas::new(220, 44);
@@ -1144,12 +1228,51 @@ mod tests {
                 0.0,
                 false,
             );
-            assert!(adv_none <= w + 2.0);
+            assert!(adv_none <= w + 0.5);
             assert!(
                 !has_fg_green_pixels(&c_none, 0, 0, 220, 44),
                 "{label} without fg_fps must not draw O_FG pixels"
             );
+            assert!(
+                !has_foreground_pixels(&c_none, 10 + w.ceil() as u32, 2, 220, 42),
+                "{label} without fg_fps leaked foreground pixels past cell right edge"
+            );
         }
+
+        // Hard max_w clamp: when even the 8dp `/` floor exceeds `w`, fall back cleanly to `{real}`
+        // with zero pixel bleed past `w`.
+        let tight_w = 34.0;
+        let mut c_tight = Canvas::new(160, 44);
+        let adv_tight = draw_fps_hero_cell(
+            &mut c_tight,
+            10.0,
+            2.0,
+            tight_w,
+            40.0,
+            1.0,
+            "100",
+            Some("~400"),
+            &[16.0, 14.0, 12.5, 11.0, 9.5],
+            0.0,
+            false,
+        );
+        let x_end = 10 + tight_w.ceil() as u32;
+        assert!(
+            adv_tight <= tight_w + 0.5,
+            "tight fallback overflowed {tight_w}: adv={adv_tight}"
+        );
+        assert!(
+            !has_fg_green_pixels(&c_tight, 0, 0, 160, 44),
+            "tight fallback must drop FG instead of overflowing"
+        );
+        assert!(
+            has_foreground_pixels(&c_tight, 10, 2, x_end, 42),
+            "tight fallback must still render real FPS inside cell"
+        );
+        assert!(
+            !has_foreground_pixels(&c_tight, x_end, 2, 160, 42),
+            "tight fallback leaked foreground pixels past {x_end}"
+        );
     }
 
     #[test]

@@ -175,9 +175,9 @@ export function WarmProgressCard({ compact = false }: WarmProgressCardProps) {
             {wp.failed > 0 && wp.failed <= 25 && wp.stage !== "error" && !wp.incomplete ? (
               <span
                 style={{ color: "var(--warn)", fontWeight: 600 }}
-                title="A few unused catalog permutations are skipped by the driver — safe to ignore."
+                title={ctx.uiT("warm.skippedTip")}
               >
-                Skipped: {wp.failed}
+                {ctx.uiT("warm.skipped", { count: wp.failed })}
               </span>
             ) : (
               <span
