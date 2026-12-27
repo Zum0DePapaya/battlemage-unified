@@ -302,7 +302,7 @@ pub fn run(
     if larp_hle::modules::d3d12x::virtual_hud()
         && let Some(mode) = larp_game::hooks::hooks(&hash).and_then(|hooks| hooks.upscaler_mode)
         && let Some(&output) = larp_core::NATIVE_OUTPUT.get()
-        && crate::hooks::frame_reset_for_hud(image.base(), &mode)
+        && crate::hooks::frame_reset_for_hud(image.base(), &mode).map_err(anyhow::Error::msg)?
     {
         crate::hud_virtual::configure_live(image.base(), image.base() + mode.reset_request, output);
     }

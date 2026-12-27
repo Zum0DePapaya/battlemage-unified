@@ -736,7 +736,7 @@ mod tests {
         let all_on = PanelOpts { small_detail: true, graph: true, vram: true, fg: true };
         let out = (1920, 1080);
 
-        // Minimal without FG: 230x26; with FG: 290x26; without SmallDetail: 161x26.
+        // Minimal without FG: 220x28; with FG: 280x28; without SmallDetail: 154x28.
         let min_no_fg = render_strip(&HudFrame {
             mode: Size::Minimal,
             opts: all_on,
@@ -744,7 +744,7 @@ mod tests {
             output: out,
         })
         .unwrap();
-        assert_eq!((min_no_fg.width, min_no_fg.height), (230, 26));
+        assert_eq!((min_no_fg.width, min_no_fg.height), (220, 28));
 
         let min_fg = render_strip(&HudFrame {
             mode: Size::Minimal,
@@ -753,7 +753,7 @@ mod tests {
             output: out,
         })
         .unwrap();
-        assert_eq!((min_fg.width, min_fg.height), (290, 26));
+        assert_eq!((min_fg.width, min_fg.height), (280, 28));
 
         let min_short = render_strip(&HudFrame {
             mode: Size::Minimal,
@@ -762,9 +762,9 @@ mod tests {
             output: out,
         })
         .unwrap();
-        assert_eq!((min_short.width, min_short.height), (161, 26));
+        assert_eq!((min_short.width, min_short.height), (154, 28));
 
-        // Bar without FG (with scaler): 940x28; with FG: 1000x28.
+        // Bar without FG: 694x30; with FG: 754x30 (no static scaler chip in Bar).
         let bar = render_strip(&HudFrame {
             mode: Size::Bar,
             opts: all_on,
@@ -772,7 +772,7 @@ mod tests {
             output: out,
         })
         .unwrap();
-        assert_eq!((bar.width, bar.height), (940, 28));
+        assert_eq!((bar.width, bar.height), (694, 30));
         assert!(bar.centered_x);
 
         let bar_fg = render_strip(&HudFrame {
@@ -782,9 +782,9 @@ mod tests {
             output: out,
         })
         .unwrap();
-        assert_eq!((bar_fg.width, bar_fg.height), (1000, 28));
+        assert_eq!((bar_fg.width, bar_fg.height), (754, 30));
 
-        // Compact: 284x232; Graph off -> 284x172; Vram off -> 284x198.
+        // Compact: 276x196; Graph off -> 276x138; Vram off -> 276x162.
         let compact = render_strip(&HudFrame {
             mode: Size::Normal,
             opts: all_on,
@@ -792,7 +792,7 @@ mod tests {
             output: out,
         })
         .unwrap();
-        assert_eq!((compact.width, compact.height), (284, 232));
+        assert_eq!((compact.width, compact.height), (276, 196));
         assert!(!compact.centered_x);
 
         let compact_no_g = render_strip(&HudFrame {
@@ -802,7 +802,7 @@ mod tests {
             output: out,
         })
         .unwrap();
-        assert_eq!((compact_no_g.width, compact_no_g.height), (284, 172));
+        assert_eq!((compact_no_g.width, compact_no_g.height), (276, 138));
 
         let compact_no_v = render_strip(&HudFrame {
             mode: Size::Normal,
@@ -811,7 +811,7 @@ mod tests {
             output: out,
         })
         .unwrap();
-        assert_eq!((compact_no_v.width, compact_no_v.height), (284, 198));
+        assert_eq!((compact_no_v.width, compact_no_v.height), (276, 162));
 
         // Dev with DStorage enabled: 432x620 (12.92% of 1080p); without DStorage: 432x600.
         let dev_full = cards::paint_dev_with_dstorage(all_on, &sample_input(2, true), out, true);
@@ -896,7 +896,7 @@ mod tests {
             .unwrap();
             assert!(s.width <= 1920 && s.height <= 1080);
             if sc == "50" {
-                assert_eq!((s.width, s.height), (142, 116), "deliberate 50% user scale must be honored");
+                assert_eq!((s.width, s.height), (138, 98), "deliberate 50% user scale must be honored");
             }
         }
 
@@ -947,20 +947,24 @@ mod tests {
         assert!(panels::set("panel_scale", "100"));
         let all_on = PanelOpts { small_detail: true, graph: true, vram: true, fg: true };
 
-        // Bar simplifies scaler -> RAM -> graph -> VRAM in order before falling back to Minimal.
-        let (p_full, _) = small::BarPlan::build(all_on, false, true, (1920, 1080)).unwrap();
-        assert_eq!(p_full.nom_w, 940.0);
-        assert!(p_full.show_scaler && p_full.show_ram && p_full.show_graph && p_full.show_vram);
+        // Bar simplifies RAM -> graph -> VRAM in order before falling back to Minimal.
+        let (p_full, _) = small::BarPlan::build(all_on, false, (1920, 1080)).unwrap();
+        assert_eq!(p_full.nom_w, 694.0);
+        assert!(p_full.show_ram && p_full.show_graph && p_full.show_vram);
 
-        // At width 520 (0.60 * 940 = 564 > 520): drops scaler (810 -> 486 <= 520)!
-        let (p_narrow, _) = small::BarPlan::build(all_on, false, true, (520, 720)).unwrap();
-        assert!(!p_narrow.show_scaler, "scaler must drop first on narrow Bar");
-        assert!(p_narrow.show_ram && p_narrow.show_graph && p_narrow.show_vram);
+        // At width 400 (0.60 * 694 = 416.4 > 400): drops RAM (598 -> 358.8 <= 400)!
+        let (p_narrow, _) = small::BarPlan::build(all_on, false, (400, 720)).unwrap();
+        assert!(!p_narrow.show_ram, "RAM must drop first on narrow Bar");
+        assert!(p_narrow.show_graph && p_narrow.show_vram);
 
-        // At width 400: drops scaler, RAM, graph -> keeps VRAM (560 * 0.6 = 336 <= 400).
-        let (p_tight, _) = small::BarPlan::build(all_on, false, true, (400, 720)).unwrap();
-        assert!(!p_tight.show_scaler && !p_tight.show_ram && !p_tight.show_graph);
+        // At width 340 (0.60 * 598 = 358.8 > 340): drops RAM and graph -> keeps VRAM (490 * 0.6 = 294 <= 340).
+        let (p_tight, _) = small::BarPlan::build(all_on, false, (340, 720)).unwrap();
+        assert!(!p_tight.show_ram && !p_tight.show_graph);
         assert!(p_tight.show_vram);
+
+        // At width 280 (0.60 * 490 = 294 > 280): drops RAM, graph, and VRAM (280 * 0.6 = 168 <= 280).
+        let (p_min, _) = small::BarPlan::build(all_on, false, (280, 720)).unwrap();
+        assert!(!p_min.show_ram && !p_min.show_graph && !p_min.show_vram);
 
         // Bench pill compacts to <= 256px wide on narrow 300px screen and hides on tiny 60px screen.
         let snap = crate::overlay::bench::BenchHudSnapshot {

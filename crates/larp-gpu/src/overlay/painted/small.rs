@@ -1,6 +1,6 @@
 //! Compact RGBA `F9` HUD pills, top-edge horizontal `Bar`, and live `Bench` pill:
-//! - [`paint_minimal`]: `230×26` (or `290×26` with FG, `161×26` without SmallDetail), radius `13`.
-//! - [`paint_bar`]: `940×28` top-edge strip, radius `6`, progressive simplification before fit floor.
+//! - [`paint_minimal`]: `220×28` (or `280×28` with FG, `154×28` without SmallDetail), radius `8`.
+//! - [`paint_bar`]: `694×30` top-edge strip (`754×30` with FG), radius `7`, progressive simplification before fit floor.
 //! - [`paint_bench_pill`]: `480×30` (or `256×30` compact) bottom-center benchmark pill using `panels::colour()`.
 
 use super::super::bench::{
@@ -11,9 +11,9 @@ use super::super::panels;
 use super::super::perf::{PanelInput, PanelOpts};
 use super::canvas::{Align, Canvas, Face};
 use super::paint::{
-    EM_DASH, O_AMBER, O_BORDER, O_CYAN, O_FG, O_MS, O_TEXT, O_WHITE, compute_fit,
-    draw_bar_bottom_rule, draw_chip, draw_dot, draw_kv_cell, draw_text_mid, draw_value_unit_cell,
-    fit_text, format_scaler_chip, gib, glass_alpha, paint_glass_backdrop, vram_pressure,
+    EM_DASH, O_AMBER, O_FG, O_LABEL, O_MS, O_TEXT, O_WHITE, compute_fit, draw_bar_bottom_rule,
+    draw_chip, draw_dot, draw_kv_cell, draw_text_mid, draw_v_rule, draw_value_unit_cell, fit_text,
+    gib, glass_alpha, paint_glass_backdrop, stripe_alpha, vram_bar_color, vram_pressure,
     vram_pressure_color,
 };
 
@@ -67,7 +67,65 @@ pub(super) fn paint_fps_only(input: &PanelInput, output: (u32, u32), margin: u32
     c
 }
 
-/// Minimal pill (`230×26`, `290×26` with FG, `-69` without `SmallDetail`, radius `13`).
+/// Draws a compact inline `label + value` pair (`1%` + amber value) so label and value sit tightly together.
+#[allow(clippy::too_many_arguments)]
+fn draw_tight_kv_cell(
+    c: &mut Canvas,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    k: f32,
+    label: &str,
+    val: &str,
+    val_color: [u8; 3],
+    strong_shadow: bool,
+) {
+    let gap = 4.0 * k;
+    let lbl_sz = 11.0 * k;
+    let lbl_w = Canvas::measure(Face::Ui, lbl_sz, 600, label).0;
+    let mut val_sz = 13.0 * k;
+    let avail = (w - lbl_w - gap).max(8.0 * k);
+    if Canvas::measure(Face::Mono, val_sz, 600, val).0 > avail {
+        val_sz = 11.0 * k;
+    }
+    if Canvas::measure(Face::Mono, val_sz, 600, val).0 > avail {
+        val_sz = 9.5 * k;
+    }
+    let val_w = Canvas::measure(Face::Mono, val_sz, 600, val).0;
+    let total_w = (lbl_w + gap + val_w).min(w);
+    let start_x = x + ((w - total_w) * 0.5).max(0.0);
+    let adv = draw_text_mid(
+        c,
+        Face::Ui,
+        start_x,
+        y,
+        h,
+        lbl_sz,
+        600,
+        O_LABEL,
+        1.0,
+        Align::Left,
+        strong_shadow,
+        label,
+    );
+    draw_text_mid(
+        c,
+        Face::Mono,
+        start_x + adv + gap,
+        y,
+        h,
+        val_sz,
+        600,
+        val_color,
+        1.0,
+        Align::Left,
+        strong_shadow,
+        val,
+    );
+}
+
+/// Minimal pill (`220×28`, `280×28` with FG, `154×28` without `SmallDetail`, radius `8`).
 /// Falls back to `94×26` FPS-only, then hides when geometry pushes `k < 0.60`.
 pub(super) fn paint_minimal(opts: PanelOpts, input: &PanelInput, output: (u32, u32)) -> Canvas {
     paint_minimal_with_margin(opts, input, output, panels::painted_margin(output.1))
@@ -79,10 +137,10 @@ pub(super) fn paint_minimal_with_margin(
     output: (u32, u32),
     margin: u32,
 ) -> Canvas {
-    let base_w: f32 = if opts.small_detail { 230.0 } else { 161.0 };
+    let base_w: f32 = if opts.small_detail { 220.0 } else { 154.0 };
     let show_fg = opts.fg && input.fg_each > 1;
     let nom_w = base_w + if show_fg { 60.0 } else { 0.0 };
-    let nom_h = 26.0;
+    let nom_h = 28.0;
 
     let Some(fit) = compute_fit(nom_w, nom_h, output, margin, false, false) else {
         return Canvas::new(0, 0);
@@ -97,15 +155,32 @@ pub(super) fn paint_minimal_with_margin(
     let strong_shadow = glass_alpha(opacity) <= 0.0;
     let mut c = Canvas::new(fit.px_w, fit.px_h);
     let (wf, hf) = (fit.px_w as f32, fit.px_h as f32);
-    paint_glass_backdrop(&mut c, wf, hf, (13.0 * k).min(hf * 0.5), theme, opacity);
+    paint_glass_backdrop(&mut c, wf, hf, (8.0 * k).min(hf * 0.5), theme, opacity);
+
+    // Crisp vertical 3dp left theme accent pill (inset x=6, y=6, h=16)
+    let accent_a = stripe_alpha(opacity);
+    if accent_a > 0.0 {
+        c.fill_rounded_rect(
+            6.0 * k,
+            6.0 * k,
+            (3.0 * k).max(1.5),
+            16.0 * k,
+            1.5 * k,
+            theme.accent,
+            accent_a,
+        );
+    }
+
+    let div_h = 14.0 * k;
+    let div_y = (hf - div_h) * 0.5;
 
     let fps_s = fmt_fps_int(input.title_fps);
     let ms_s = fmt_ms_1(input.title_ms);
 
-    // x=10..78: F title FPS + L FPS
+    // x=15..83: title FPS + FPS unit
     draw_value_unit_cell(
         &mut c,
-        10.0 * k,
+        15.0 * k,
         0.0,
         68.0 * k,
         hf,
@@ -119,15 +194,15 @@ pub(super) fn paint_minimal_with_margin(
         strong_shadow,
     );
 
-    // dot x=84 y=13
-    draw_dot(&mut c, 84.0 * k, 13.0 * k, k);
+    // pipe x=87
+    draw_v_rule(&mut c, 87.0 * k, div_y, div_h, 0.18);
 
-    // x=90..151: V ms + L ms
+    // x=92..148: ms + ms unit
     draw_value_unit_cell(
         &mut c,
-        90.0 * k,
+        92.0 * k,
         0.0,
-        61.0 * k,
+        56.0 * k,
         hf,
         k,
         &ms_s,
@@ -140,22 +215,20 @@ pub(super) fn paint_minimal_with_margin(
     );
 
     if opts.small_detail {
-        // dot x=157 y=13
-        draw_dot(&mut c, 157.0 * k, 13.0 * k, k);
-        // x=163..220: L 1% + V low FPS
+        // pipe x=153
+        draw_v_rule(&mut c, 153.0 * k, div_y, div_h, 0.18);
+        // x=158..214: tight 1% label + amber low FPS value
         let low_s = fmt_low_fps(input.stats.low_1_ms());
-        draw_kv_cell(
+        draw_tight_kv_cell(
             &mut c,
-            163.0 * k,
+            158.0 * k,
             0.0,
-            57.0 * k,
+            56.0 * k,
             hf,
             k,
             "1%",
             &low_s,
-            None,
-            false,
-            O_WHITE,
+            O_AMBER,
             strong_shadow,
         );
     }
@@ -171,8 +244,8 @@ pub(super) fn paint_minimal_with_margin(
         };
         draw_chip(
             &mut c,
-            (base_w - 4.0) * k,
-            4.0 * k,
+            (base_w - 1.0) * k,
+            5.0 * k,
             chip_w,
             18.0 * k,
             k,
@@ -193,7 +266,6 @@ pub(super) struct BarPlan {
     pub(super) show_vram: bool,
     pub(super) show_ram: bool,
     pub(super) show_fg: bool,
-    pub(super) show_scaler: bool,
     pub(super) nom_w: f32,
     pub(super) nom_h: f32,
 }
@@ -204,38 +276,37 @@ impl BarPlan {
         show_vram: bool,
         show_ram: bool,
         show_fg: bool,
-        show_scaler: bool,
     ) -> f32 {
-        // 12..100 (88) + 100..184 (84) + 184..262 (78) + 600..684 CPU (84) + 24 outer margins = 358
-        let mut w = 12.0 + 88.0 + 84.0 + 78.0 + 84.0 + 12.0;
+        // 14 left + 68 FPS + 66 ms + 58 1% + 64 CPU + 10 right = 280
+        let mut w = 14.0 + 68.0 + 66.0 + 58.0 + 64.0 + 10.0;
         if show_graph {
-            w += 136.0;
+            w += 108.0;
         }
         if show_vram {
-            w += 202.0; // GPU 84 + VRAM 118
+            w += 210.0; // GPU 64 + dot 10 + VRAM 136
         }
         if show_ram {
-            w += 114.0;
+            w += 96.0; // dot 10 + RAM 86
         }
         if show_fg {
             w += 60.0;
         }
-        if show_scaler {
-            w += 130.0;
-        }
         w
     }
 
-    pub(super) fn build(opts: PanelOpts, has_fg: bool, has_scaler: bool, output: (u32, u32)) -> Option<(Self, super::paint::FitResult)> {
+    pub(super) fn build(
+        opts: PanelOpts,
+        has_fg: bool,
+        output: (u32, u32),
+    ) -> Option<(Self, super::paint::FitResult)> {
         let mut show_graph = opts.graph;
         let mut show_vram = opts.vram;
         let mut show_ram = true;
         let show_fg = opts.fg && has_fg;
-        let mut show_scaler = has_scaler;
 
         loop {
-            let nom_w = Self::nominal_width(show_graph, show_vram, show_ram, show_fg, show_scaler);
-            let fit = compute_fit(nom_w, 28.0, output, 0, false, true)?;
+            let nom_w = Self::nominal_width(show_graph, show_vram, show_ram, show_fg);
+            let fit = compute_fit(nom_w, 30.0, output, 0, false, true)?;
             if !fit.below_geom_floor() {
                 return Some((
                     Self {
@@ -243,17 +314,14 @@ impl BarPlan {
                         show_vram,
                         show_ram,
                         show_fg,
-                        show_scaler,
                         nom_w,
-                        nom_h: 28.0,
+                        nom_h: 30.0,
                     },
                     fit,
                 ));
             }
-            // Constrained-width simplification order (§3): scaler -> RAM -> graph -> VRAM.
-            if show_scaler {
-                show_scaler = false;
-            } else if show_ram {
+            // Constrained-width simplification order: RAM -> graph -> VRAM.
+            if show_ram {
                 show_ram = false;
             } else if show_graph {
                 show_graph = false;
@@ -266,12 +334,11 @@ impl BarPlan {
     }
 }
 
-/// Top-edge horizontal `Bar` (`940×28`, radius `6`, bottom accent rule).
-/// Simplifies scaler -> RAM -> graph -> VRAM before falling back to Minimal (top-edge) -> FPS-only -> hide.
+/// Top-edge horizontal `Bar` (`694×30` default, `754×30` with FG, radius `7`, bottom accent rule).
+/// Simplifies RAM -> graph -> VRAM before falling back to Minimal (top-edge) -> FPS-only -> hide.
 pub(super) fn paint_bar(opts: PanelOpts, input: &PanelInput, output: (u32, u32)) -> Canvas {
     let has_fg = input.fg_each > 1;
-    let has_scaler = input.extra.upscale.is_some();
-    let Some((plan, fit)) = BarPlan::build(opts, has_fg, has_scaler, output) else {
+    let Some((plan, fit)) = BarPlan::build(opts, has_fg, output) else {
         return paint_minimal_with_margin(opts, input, output, 0);
     };
 
@@ -281,28 +348,42 @@ pub(super) fn paint_bar(opts: PanelOpts, input: &PanelInput, output: (u32, u32))
     let strong_shadow = glass_alpha(opacity) <= 0.0;
     let mut c = Canvas::new(fit.px_w, fit.px_h);
     let (wf, hf) = (fit.px_w as f32, fit.px_h as f32);
-    paint_glass_backdrop(&mut c, wf, hf, (6.0 * k).min(hf * 0.45), theme, opacity);
+    paint_glass_backdrop(&mut c, wf, hf, (7.0 * k).min(hf * 0.45), theme, opacity);
     draw_bar_bottom_rule(&mut c, wf, hf, k, theme, opacity);
 
+    // Left 3dp theme accent bar (x=7, y=7, h=16)
+    let accent_a = stripe_alpha(opacity);
+    if accent_a > 0.0 {
+        c.fill_rounded_rect(
+            7.0 * k,
+            7.0 * k,
+            (3.0 * k).max(1.5),
+            16.0 * k,
+            1.5 * k,
+            theme.accent,
+            accent_a,
+        );
+    }
+
     let div_h = 14.0 * k;
-    let div_y = ((hf - div_h) * 0.5).round();
-    let mut x = 12.0 * k;
+    let div_y = (hf - div_h) * 0.5;
+    let mut x = 14.0 * k;
     let mut first = true;
     let mut draw_sep = |c: &mut Canvas, at_x: f32| {
         if !first {
-            c.fill_rect(at_x.round(), div_y, 1.0, div_h, O_BORDER, 0.14);
+            draw_v_rule(c, at_x, div_y, div_h, 0.18);
         }
         first = false;
     };
 
-    // 1. 12..100 (w=88): FPS
+    // 1. FPS (w=68)
     draw_sep(&mut c, x);
     let fps_s = fmt_fps_int(input.title_fps);
     draw_value_unit_cell(
         &mut c,
         x + 4.0 * k,
         0.0,
-        80.0 * k,
+        60.0 * k,
         hf,
         k,
         &fps_s,
@@ -313,16 +394,16 @@ pub(super) fn paint_bar(opts: PanelOpts, input: &PanelInput, output: (u32, u32))
         O_WHITE,
         strong_shadow,
     );
-    x += 88.0 * k;
+    x += 68.0 * k;
 
-    // 2. 100..184 (w=84): title ms
+    // 2. title ms (w=66)
     draw_sep(&mut c, x);
     let ms_s = fmt_ms_1(input.title_ms);
     draw_value_unit_cell(
         &mut c,
         x + 4.0 * k,
         0.0,
-        76.0 * k,
+        58.0 * k,
         hf,
         k,
         &ms_s,
@@ -333,35 +414,33 @@ pub(super) fn paint_bar(opts: PanelOpts, input: &PanelInput, output: (u32, u32))
         O_MS,
         strong_shadow,
     );
-    x += 84.0 * k;
+    x += 66.0 * k;
 
-    // 3. 184..262 (w=78): 1% low FPS (independent of Minimal's SmallDetail)
+    // 3. 1% low FPS in O_AMBER (w=58)
     draw_sep(&mut c, x);
     let low_s = fmt_low_fps(input.stats.low_1_ms());
-    draw_kv_cell(
+    draw_tight_kv_cell(
         &mut c,
         x + 4.0 * k,
         0.0,
-        70.0 * k,
+        50.0 * k,
         hf,
         k,
         "1%",
         &low_s,
-        None,
-        false,
-        O_WHITE,
+        O_AMBER,
         strong_shadow,
     );
-    x += 78.0 * k;
+    x += 58.0 * k;
 
-    // 4. 262..398 (w=136): sparkline at (x+4, 5, 128, 18)
+    // 4. Sparkline (w=108, inner 100×18 at y=6)
     if plan.show_graph {
         draw_sep(&mut c, x);
         let hitch_thresh = input.stats.hitch_threshold_ms.map(|t| t as f32);
         c.draw_area_graph(
             x + 4.0 * k,
-            5.0 * k,
-            128.0 * k,
+            6.0 * k,
+            100.0 * k,
             18.0 * k,
             &input.times,
             hitch_thresh,
@@ -369,10 +448,10 @@ pub(super) fn paint_bar(opts: PanelOpts, input: &PanelInput, output: (u32, u32))
             k,
             true,
         );
-        x += 136.0 * k;
+        x += 108.0 * k;
     }
 
-    // 5. 398..482 (w=84): GPU busy %  &  6. 482..600 (w=118): VRAM used GiB
+    // 5. GPU · VRAM paired group (w=210: GPU 64 + dot 10 + VRAM 136)
     if plan.show_vram {
         draw_sep(&mut c, x);
         let gpu_s = input
@@ -383,45 +462,78 @@ pub(super) fn paint_bar(opts: PanelOpts, input: &PanelInput, output: (u32, u32))
             &mut c,
             x + 4.0 * k,
             0.0,
-            76.0 * k,
+            56.0 * k,
             hf,
             k,
             "GPU",
             &gpu_s,
             None,
-            false,
+            true,
             O_TEXT,
             strong_shadow,
         );
-        x += 84.0 * k;
+        x += 64.0 * k;
 
-        draw_sep(&mut c, x);
+        // Subtle paired dot between GPU and VRAM
+        draw_dot(&mut c, x + 5.0 * k, hf * 0.5, k);
+        x += 10.0 * k;
+
         let pressure = vram_pressure(input.vram.as_ref());
-        let (vram_s, vram_short) = match &input.vram {
-            Some(v) if v.budget > 0 => (
-                format!("{:.1} GiB", gib(v.used)),
-                Some(format!("{:.1}G", gib(v.used))),
-            ),
-            _ => (EM_DASH.to_owned(), None),
-        };
-        draw_kv_cell(
-            &mut c,
-            x + 4.0 * k,
-            0.0,
-            110.0 * k,
-            hf,
-            k,
-            "VRAM",
-            &vram_s,
-            vram_short.as_deref(),
-            false,
-            vram_pressure_color(pressure),
-            strong_shadow,
-        );
-        x += 118.0 * k;
+        let vx = x + 4.0 * k;
+        let vw = 128.0 * k;
+        match &input.vram {
+            Some(v) if v.budget > 0 => {
+                let vram_s = format!("{:.1}/{:.1} GiB", gib(v.used), gib(v.budget));
+                let vram_short = format!("{:.1}/{:.1}G", gib(v.used), gib(v.budget));
+                draw_kv_cell(
+                    &mut c,
+                    vx,
+                    2.0 * k,
+                    vw,
+                    19.0 * k,
+                    k,
+                    "VRAM",
+                    &vram_s,
+                    Some(&vram_short),
+                    true,
+                    vram_pressure_color(pressure),
+                    strong_shadow,
+                );
+                let valid_target = if v.target_known { v.target } else { 0 };
+                let den = v.used.max(v.budget).max(valid_target).max(1);
+                let frac = (v.used as f64 / den as f64) as f32;
+                c.draw_progress_bar(
+                    vx,
+                    23.0 * k,
+                    vw,
+                    (2.5 * k).max(2.0),
+                    frac,
+                    vram_bar_color(pressure),
+                    None,
+                    false,
+                );
+            }
+            _ => {
+                draw_kv_cell(
+                    &mut c,
+                    vx,
+                    0.0,
+                    vw,
+                    hf,
+                    k,
+                    "VRAM",
+                    EM_DASH,
+                    None,
+                    true,
+                    vram_pressure_color(pressure),
+                    strong_shadow,
+                );
+            }
+        }
+        x += 136.0 * k;
     }
 
-    // 7. 600..684 (w=84): process CPU %
+    // 6. CPU (w=64) · RAM (dot 10 + RAM 86) paired group
     draw_sep(&mut c, x);
     let cpu_s = input
         .sys
@@ -432,21 +544,22 @@ pub(super) fn paint_bar(opts: PanelOpts, input: &PanelInput, output: (u32, u32))
         &mut c,
         x + 4.0 * k,
         0.0,
-        76.0 * k,
+        56.0 * k,
         hf,
         k,
         "CPU",
         &cpu_s,
         None,
-        false,
+        true,
         O_MS,
         strong_shadow,
     );
-    x += 84.0 * k;
+    x += 64.0 * k;
 
-    // 8. 684..798 (w=114): RAM working set GiB
     if plan.show_ram {
-        draw_sep(&mut c, x);
+        draw_dot(&mut c, x + 5.0 * k, hf * 0.5, k);
+        x += 10.0 * k;
+
         let (ram_s, ram_short) = if input.sys.ram_ws_bytes > 0 {
             (
                 format!("{:.1} GiB", gib(input.sys.ram_ws_bytes)),
@@ -459,21 +572,22 @@ pub(super) fn paint_bar(opts: PanelOpts, input: &PanelInput, output: (u32, u32))
             &mut c,
             x + 4.0 * k,
             0.0,
-            106.0 * k,
+            78.0 * k,
             hf,
             k,
             "RAM",
             &ram_s,
             ram_short.as_deref(),
-            false,
+            true,
             O_TEXT,
             strong_shadow,
         );
-        x += 114.0 * k;
+        x += 86.0 * k;
     }
 
-    // Optional FG chip (60 dp before scaler, 54×18 chip at y=5)
+    // Optional FG chip (w=60, 54×18 chip at y=6) — ONLY when opts.fg && fg_each > 1
     if plan.show_fg {
+        draw_sep(&mut c, x);
         let full = format!("FG \u{00D7}{}", input.fg_each);
         let chip_w = 54.0 * k;
         let max_tw = (chip_w - 10.0 * k).max(4.0);
@@ -484,8 +598,8 @@ pub(super) fn paint_bar(opts: PanelOpts, input: &PanelInput, output: (u32, u32))
         };
         draw_chip(
             &mut c,
-            x + 3.0 * k,
-            5.0 * k,
+            x + 4.0 * k,
+            6.0 * k,
             chip_w,
             18.0 * k,
             k,
@@ -493,27 +607,6 @@ pub(super) fn paint_bar(opts: PanelOpts, input: &PanelInput, output: (u32, u32))
             O_FG,
             opacity,
             txt,
-        );
-        x += 60.0 * k;
-    }
-
-    // 9. 798..928 (w=130): scaler + scale chip at (x+4, 5, 122, 18)
-    if plan.show_scaler
-        && let Some(u) = input.extra.upscale
-    {
-        let chip_w = 122.0 * k;
-        let label = format_scaler_chip(u, (chip_w - 10.0 * k).max(4.0), k);
-        draw_chip(
-            &mut c,
-            x + 4.0 * k,
-            5.0 * k,
-            chip_w,
-            18.0 * k,
-            k,
-            O_CYAN,
-            O_CYAN,
-            opacity,
-            &label,
         );
     }
 
@@ -578,7 +671,8 @@ pub(super) fn paint_bench_pill(snap: &BenchHudSnapshot, output: (u32, u32)) -> C
     };
 
     let phase_s = format_phase_label(snap);
-    let fps_s = format!("{} FPS", format_fps_label(snap.running_fps));
+    let fps_full_s = format!("AVG {} FPS", format_fps_label(snap.running_fps));
+    let fps_compact_s = format!("AVG {}", format_fps_label(snap.running_fps));
     let row_y = 5.0 * k;
     let row_h = 18.0 * k;
 
@@ -596,8 +690,8 @@ pub(super) fn paint_bench_pill(snap: &BenchHudSnapshot, output: (u32, u32)) -> C
             opacity,
             "BENCH",
         );
-        // L zone x=66..244 (w=178)
-        let zone_s = fit_bench_zone(snap, 178.0 * k, 11.0 * k);
+        // L zone x=66..230 (w=164)
+        let zone_s = fit_bench_zone(snap, 164.0 * k, 11.0 * k);
         draw_text_mid(
             &mut c,
             Face::Ui,
@@ -612,12 +706,14 @@ pub(super) fn paint_bench_pill(snap: &BenchHudSnapshot, output: (u32, u32)) -> C
             strong_shadow,
             &zone_s,
         );
-        // S phase x=250..370 (w=120)
-        let phase_fit = fit_text(Face::Ui, 12.0 * k, 700, &phase_s, 120.0 * k);
+        // Subtle pipe between zone and phase
+        draw_v_rule(&mut c, 235.0 * k, 7.0 * k, 14.0 * k, 0.18);
+        // S phase x=241..351 (w=110)
+        let phase_fit = fit_text(Face::Ui, 12.0 * k, 700, &phase_s, 110.0 * k);
         draw_text_mid(
             &mut c,
             Face::Ui,
-            250.0 * k,
+            241.0 * k,
             row_y,
             row_h,
             12.0 * k,
@@ -628,7 +724,9 @@ pub(super) fn paint_bench_pill(snap: &BenchHudSnapshot, output: (u32, u32)) -> C
             strong_shadow,
             &phase_fit,
         );
-        // M running FPS x=376..468 right
+        // Subtle pipe between phase and AVG FPS
+        draw_v_rule(&mut c, 357.0 * k, 7.0 * k, 14.0 * k, 0.18);
+        // M running AVG FPS x=363..468 right
         draw_text_mid(
             &mut c,
             Face::Mono,
@@ -641,15 +739,15 @@ pub(super) fn paint_bench_pill(snap: &BenchHudSnapshot, output: (u32, u32)) -> C
             1.0,
             Align::Right,
             strong_shadow,
-            &fps_s,
+            &fps_full_s,
         );
         // Phase progress rail (18, 25, 444, 2)
         if let Some(frac) = progress_fraction(snap) {
             c.draw_progress_bar(18.0 * k, 25.0 * k, 444.0 * k, (2.0 * k).max(1.0), frac, rail_col, None, false);
         }
     } else {
-        // Compact 256×30: zone index 12..70, phase 74..174, FPS 178..244, rail w=220
-        let idx_s = fit_text(Face::Ui, 11.0 * k, 600, &format_zone_index(snap), 58.0 * k);
+        // Compact 256×30: zone index 12..68, phase 72..172, AVG FPS 176..244, rail w=220
+        let idx_s = fit_text(Face::Ui, 11.0 * k, 600, &format_zone_index(snap), 56.0 * k);
         draw_text_mid(
             &mut c,
             Face::Ui,
@@ -668,7 +766,7 @@ pub(super) fn paint_bench_pill(snap: &BenchHudSnapshot, output: (u32, u32)) -> C
         draw_text_mid(
             &mut c,
             Face::Ui,
-            74.0 * k,
+            72.0 * k,
             row_y,
             row_h,
             11.0 * k,
@@ -691,7 +789,7 @@ pub(super) fn paint_bench_pill(snap: &BenchHudSnapshot, output: (u32, u32)) -> C
             1.0,
             Align::Right,
             strong_shadow,
-            &fps_s,
+            &fps_compact_s,
         );
         if let Some(frac) = progress_fraction(snap) {
             c.draw_progress_bar(18.0 * k, 25.0 * k, 220.0 * k, (2.0 * k).max(1.0), frac, rail_col, None, false);

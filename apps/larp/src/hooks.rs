@@ -2268,28 +2268,54 @@ static FSR_RENDER_SIZE: AtomicUsize = AtomicUsize::new(0);
 /// The frame reset's callback that sets the sizes, as it was.
 static RESET_SIZES: AtomicUsize = AtomicUsize::new(0);
 
+fn finish_hud_reset_detour(
+    rva: usize,
+    frame_hooked: bool,
+    already_installed: bool,
+    install: impl FnOnce() -> Result<(), larp_loader::DetourError>,
+) -> Result<bool, String> {
+    if !frame_hooked {
+        tracing::warn!("HUD frame reset unavailable: render frame hook was not installed");
+        return Ok(false);
+    }
+    if already_installed {
+        return Ok(true);
+    }
+    match install() {
+        Ok(()) => Ok(true),
+        Err(e) if e.is_uncertain_write() => Err(format!(
+            "HUD frame reset hook at title+{rva:#x} failed after patching image memory: {e}"
+        )),
+        Err(e) => {
+            tracing::warn!("HUD frame reset hook at title+{rva:#x} not placed: {e}");
+            Ok(false)
+        }
+    }
+}
+
 /// The virtual HUD needs the frame boundary even when no external upscaler
 /// is available. Reuse an upscaler-installed hook if one already exists.
-pub fn frame_reset_for_hud(base: usize, mode: &larp_game::hooks::UpscalerMode) -> bool {
-    if POST_FRAME_TOKEN.load(Ordering::Acquire) == 0 {
-        tracing::warn!("HUD frame reset unavailable: render frame hook was not installed");
-        return false;
-    }
-    if RESET_SIZES.load(Ordering::Acquire) != 0 {
-        return true;
-    }
+/// Returns `Ok(false)` on clean refusal, `Ok(true)` when available/installed,
+/// or `Err` if detouring fails after patching image memory (`is_uncertain_write`).
+pub fn frame_reset_for_hud(base: usize, mode: &larp_game::hooks::UpscalerMode) -> Result<bool, String> {
     let f = &mode.reset_sizes;
-    // SAFETY: this verified build's function is patched before title threads start.
-    match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, reset_sizes as *const () as usize, &RESET_SIZES) } {
-        Ok(()) => {
-            larp_hle::dlss::reset_hooked(base + mode.reset_request);
-            true
+    let already_installed = RESET_SIZES.load(Ordering::Acquire) != 0;
+    let installed = finish_hud_reset_detour(f.rva, frame_token_hooked(), already_installed, || {
+        // SAFETY: this verified build's function is patched before title threads start.
+        unsafe {
+            larp_loader::detour(
+                base + f.rva,
+                f.entry,
+                f.rip_relative,
+                reset_sizes as *const () as usize,
+                &RESET_SIZES,
+            )
         }
-        Err(e) => {
-            tracing::warn!("HUD frame reset hook at title+{:#x} not placed: {e}", f.rva);
-            false
-        }
+    })?;
+    if installed && !already_installed {
+        larp_hle::dlss::reset_hooked(base + mode.reset_request);
     }
+    Ok(installed)
 }
 
 /// In place of `frame_reset_cb_output_render_size()`: what the settings ask
@@ -3857,6 +3883,46 @@ mod tests {
         );
         assert_eq!(res, Ok(true));
         assert!(!clean_called);
+    }
+
+    #[test]
+    fn s4_hud_reset_detour_checks_frame_hook_reuses_existing_and_propagates_uncertain() {
+        use larp_loader::DetourError;
+        use super::finish_hud_reset_detour;
+
+        // 1. !frame_token_hooked() -> Ok(false) without attempting detour.
+        let mut called = false;
+        let res = finish_hud_reset_detour(0x4000, false, false, || {
+            called = true;
+            Ok(())
+        });
+        assert_eq!(res, Ok(false));
+        assert!(!called);
+
+        // 2. Already installed -> Ok(true) without re-detouring.
+        let mut called = false;
+        let res = finish_hud_reset_detour(0x4000, true, true, || {
+            called = true;
+            Err(DetourError::Flush(0x4000))
+        });
+        assert_eq!(res, Ok(true));
+        assert!(!called);
+
+        // 3. Clean detour refusal (!is_uncertain_write()) -> Ok(false).
+        let res = finish_hud_reset_detour(0x4000, true, false, || Err(DetourError::OtherCode(0x4000)));
+        assert_eq!(res, Ok(false));
+        let res = finish_hud_reset_detour(0x4000, true, false, || Err(DetourError::Protect(0x4000)));
+        assert_eq!(res, Ok(false));
+
+        // 4. Uncertain post-write failure (RestoreProtect / Flush) -> Err(...).
+        let res = finish_hud_reset_detour(0x4000, true, false, || Err(DetourError::RestoreProtect(0x4000)));
+        assert!(res.is_err());
+        let res = finish_hud_reset_detour(0x4000, true, false, || Err(DetourError::Flush(0x4000)));
+        assert!(res.is_err());
+
+        // 5. Successful detour -> Ok(true).
+        let res = finish_hud_reset_detour(0x4000, true, false, || Ok(()));
+        assert_eq!(res, Ok(true));
     }
 }
 

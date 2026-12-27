@@ -192,6 +192,11 @@ pub(super) fn draw_h_rule(c: &mut Canvas, x: f32, y: f32, w: f32) {
     c.fill_rect(x, y.round(), w, 1.0, O_BORDER, 0.14);
 }
 
+/// 1 physical px vertical pipe divider (`O_BORDER` @ `alpha`).
+pub(super) fn draw_v_rule(c: &mut Canvas, x: f32, y: f32, h: f32, alpha: f32) {
+    c.fill_rect(x.round(), y.round(), 1.0, h, O_BORDER, alpha);
+}
+
 /// Bullet dot separator (`radius 1.25 dp`, `O_LABEL` @ `0.85`).
 pub(super) fn draw_dot(c: &mut Canvas, cx: f32, cy: f32, k: f32) {
     c.fill_circle(cx, cy, (1.25 * k).max(1.0), O_LABEL, 0.85);
@@ -540,7 +545,7 @@ pub(super) fn format_scaler_chip(u: Upscale, max_w: f32, k: f32) -> String {
 }
 
 /// Formats resolution footer text without ever guessing `"Native"`:
-/// - Confirmed upscale dispatch: exact `W×H → W×H` if it fits, else `Hpx → Hp` (progressive output),
+/// - Confirmed upscale dispatch: exact `W×H → W×H` if it fits, else `Hp → Hp` (progressive output),
 ///   else `H→Hp`.
 /// - Without confirmed dispatch: actual backbuffer `Out W×H` or `Out Hp` (omitted when output is 0).
 pub(super) fn format_resolution_text(
@@ -562,7 +567,7 @@ pub(super) fn format_resolution_text(
                 "{}\u{00D7}{} \u{2192} {}\u{00D7}{}",
                 u.render[0], u.render[1], u.output[0], u.output[1]
             ),
-            format!("{}px \u{2192} {}p", u.render[1], u.output[1]),
+            format!("{}p \u{2192} {}p", u.render[1], u.output[1]),
             format!("{}\u{2192}{}p", u.render[1], u.output[1]),
         ];
         for cand in candidates {
@@ -822,5 +827,22 @@ mod tests {
         assert_eq!(O_FG, [52, 211, 153]);
         assert_eq!(O_AMBER, [251, 191, 36]);
         assert_eq!(O_HITCH, [248, 113, 113]);
+    }
+
+    #[test]
+    fn format_resolution_text_uses_p_not_px() {
+        let up = Upscale {
+            render: [1280, 720],
+            output: [1920, 1080],
+            backend: "XeSS",
+        };
+        let target = "720p \u{2192} 1080p";
+        let mid_w = Canvas::measure(Face::Ui, 10.0, 700, target).0 + 1.0;
+        let full_w = Canvas::measure(Face::Ui, 10.0, 700, "1280\u{00D7}720 \u{2192} 1920\u{00D7}1080").0;
+        assert!(mid_w < full_w, "compact vertical pair must be narrower than full dimensions");
+
+        let got = format_resolution_text(Some(up), (1920, 1080), mid_w, Face::Ui, 10.0, 700);
+        assert_eq!(got.as_deref(), Some(target));
+        assert!(!got.unwrap().contains("px"));
     }
 }
