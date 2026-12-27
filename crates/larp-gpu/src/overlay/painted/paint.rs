@@ -715,6 +715,38 @@ pub(super) fn fit_fg_chip_label(
     Some("FG".to_owned())
 }
 
+/// Picks the richest Dev header FG pill label that fits within `max_tw` pixels:
+/// `{prefix} ×N ~FPS` / `{prefix} ×N FPS` -> `×N ~FPS` / `×N FPS` -> `{prefix} ×N` -> `FG ×N`.
+/// During warm-up (`shown_fps` unavailable), degrades directly to `{prefix} ×N` -> `FG ×N`.
+pub(super) fn fit_dev_fg_chip_label(
+    opts: PanelOpts,
+    input: &PanelInput,
+    font_sz: f32,
+    max_tw: f32,
+) -> Option<String> {
+    let badge = fg_chip_text(opts, input.fg_each, input.fg_backend)?;
+    let fallback_fg_mul = format!("FG \u{00D7}{}", input.fg_each);
+    if let Some(fps) = input.shown_fps.filter(|v| v.is_finite() && *v > 0.0) {
+        let fps_s = if input.fg_proxy {
+            format!("~{fps:.0}")
+        } else {
+            format!("{fps:.0}")
+        };
+        let full = format!("{badge} {fps_s}");
+        if Canvas::measure(Face::Ui, font_sz, 700, &full).0 <= max_tw {
+            return Some(full);
+        }
+        let compact = format!("\u{00D7}{} {fps_s}", input.fg_each);
+        if Canvas::measure(Face::Ui, font_sz, 700, &compact).0 <= max_tw {
+            return Some(compact);
+        }
+    }
+    if Canvas::measure(Face::Ui, font_sz, 700, &badge).0 <= max_tw {
+        return Some(badge);
+    }
+    Some(fallback_fg_mul)
+}
+
 /// Formats the Dev mode FG output readout (`FG 118`, or `FG 118 (~120)` when both measured
 /// and ideal cadence apply and differ by at least 1 FPS, or `FG ~120` when proxy-only).
 pub(super) fn fg_dev_output_text(opts: PanelOpts, input: &PanelInput) -> Option<String> {
@@ -842,6 +874,59 @@ mod tests {
         assert_eq!(fg_dev_output_text(on, &input).as_deref(), Some("FG 118 (~120)"));
         input.shown_fps = Some(120.0);
         assert_eq!(fg_dev_output_text(on, &input).as_deref(), Some("FG 120"));
+
+        // Dev top header FG pill (`fit_dev_fg_chip_label`) at Dev header max_tw=102dp:
+        input.fg_backend = "XeSS";
+        input.fg_each = 2;
+        input.fg_proxy = true;
+        input.shown_fps = Some(60.0);
+        assert_eq!(
+            fit_dev_fg_chip_label(on, &input, 10.0, 102.0).as_deref(),
+            Some("XeFG \u{00D7}2 ~60")
+        );
+        assert_eq!(fit_dev_fg_chip_label(off, &input, 10.0, 102.0), None);
+
+        input.fg_each = 3;
+        input.shown_fps = Some(90.0);
+        assert_eq!(
+            fit_dev_fg_chip_label(on, &input, 10.0, 102.0).as_deref(),
+            Some("XeFG \u{00D7}3 ~90")
+        );
+
+        input.fg_backend = "DLSS";
+        input.fg_each = 2;
+        input.fg_proxy = false;
+        input.shown_fps = Some(118.0);
+        assert_eq!(
+            fit_dev_fg_chip_label(on, &input, 10.0, 102.0).as_deref(),
+            Some("DLSS FG \u{00D7}2 118")
+        );
+
+        // Constrained widths degrade cleanly: `{prefix} ×N FPS` -> `×N FPS` -> `{prefix} ×N` -> `FG ×N`.
+        let compact_w = Canvas::measure(Face::Ui, 10.0, 700, "\u{00D7}2 118").0;
+        let full_w = Canvas::measure(Face::Ui, 10.0, 700, "DLSS FG \u{00D7}2 118").0;
+        if compact_w < full_w {
+            assert_eq!(
+                fit_dev_fg_chip_label(on, &input, 10.0, compact_w + 0.5).as_deref(),
+                Some("\u{00D7}2 118")
+            );
+        }
+        assert_eq!(
+            fit_dev_fg_chip_label(on, &input, 10.0, 4.0).as_deref(),
+            Some("FG \u{00D7}2")
+        );
+
+        // Warm-up (`shown_fps == None`): renders honest generator badge (`XeFG ×2`).
+        input.fg_backend = "XeSS";
+        input.shown_fps = None;
+        assert_eq!(
+            fit_dev_fg_chip_label(on, &input, 10.0, 102.0).as_deref(),
+            Some("XeFG \u{00D7}2")
+        );
+        assert_eq!(
+            fit_dev_fg_chip_label(on, &input, 10.0, 4.0).as_deref(),
+            Some("FG \u{00D7}2")
+        );
     }
 
     #[test]

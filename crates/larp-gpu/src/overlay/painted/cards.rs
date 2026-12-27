@@ -13,7 +13,7 @@ use super::paint::{
     EM_DASH, O_AMBER, O_CYAN, O_FG, O_HITCH, O_LABEL, O_MEMORY, O_MS, O_TEXT, O_WHITE,
     compute_fit, draw_bound_chip, draw_card_top_rule, draw_chip, draw_h_rule, draw_kv_cell,
     draw_section_heading, draw_text_mid, draw_v_rule, draw_vram_bar_with_budget_tick,
-    dxgi_ratio_label, fg_chip_text, fg_dev_output_text, fit_fg_chip_label, fit_text,
+    dxgi_ratio_label, fg_dev_output_text, fit_dev_fg_chip_label, fit_fg_chip_label, fit_text,
     format_resolution_text,
     format_scaler_chip, gib, glass_alpha, paint_glass_backdrop, size_label, stripe_alpha,
     vram_pressure, vram_pressure_color,
@@ -26,6 +26,13 @@ const POOL_OTHER: [u8; 3] = [136, 140, 150];
 const POOL_UNNAMED: [u8; 3] = [84, 92, 110];
 const POOL_ROW_MIN_BYTES: u64 = 64 << 20;
 const MAX_DEV_STRIP_POOLS: usize = 6;
+
+const DEV_MS_X: f32 = 144.0;
+const DEV_MS_MAX_W: f32 = 76.0;
+const DEV_BOUND_X: f32 = 224.0;
+const DEV_BOUND_W: f32 = 78.0;
+const DEV_FG_X: f32 = 306.0;
+const DEV_FG_W: f32 = 112.0;
 
 pub(super) fn pool_hud_name(pool: Pool) -> &'static str {
     let (key, fallback) = match pool {
@@ -683,7 +690,7 @@ pub(super) fn paint_dev_with_dstorage(
         );
     }
 
-    // y=30, h=40: H FPS + L unit x14..140, V title ms 144..234, bound chip (238,40,84,20), FG chip (326,40,92,20)
+    // y=30, h=40: H FPS + L unit x14..140, V title ms 144..220, bound chip (224,40,78,20), FG chip (306,40,112,20)
     {
         let y = 30.0 * k;
         let h = 40.0 * k;
@@ -731,13 +738,13 @@ pub(super) fn paint_dev_with_dstorage(
         );
 
         let mut m_sz = 13.0 * k;
-        if Canvas::measure(Face::Mono, m_sz, 600, &ms_s).0 > 90.0 * k {
+        if Canvas::measure(Face::Mono, m_sz, 600, &ms_s).0 > DEV_MS_MAX_W * k {
             m_sz = 11.0 * k;
         }
         draw_text_mid(
             &mut c,
             Face::Mono,
-            144.0 * k,
+            DEV_MS_X * k,
             y,
             h,
             m_sz,
@@ -752,10 +759,32 @@ pub(super) fn paint_dev_with_dstorage(
         if opts.vram
             && let Some(bound) = input.extra.bound
         {
-            draw_bound_chip(&mut c, 238.0 * k, 40.0 * k, 84.0 * k, 20.0 * k, k, bound, theme, opacity);
+            draw_bound_chip(
+                &mut c,
+                DEV_BOUND_X * k,
+                40.0 * k,
+                DEV_BOUND_W * k,
+                20.0 * k,
+                k,
+                bound,
+                theme,
+                opacity,
+            );
         }
-        if let Some(fg_chip) = fg_chip_text(opts, input.fg_each, input.fg_backend) {
-            draw_chip(&mut c, 326.0 * k, 40.0 * k, 92.0 * k, 20.0 * k, k, O_FG, O_FG, opacity, &fg_chip);
+        let fg_max_tw = (DEV_FG_W * k - 10.0 * k).max(4.0);
+        if let Some(fg_chip) = fit_dev_fg_chip_label(opts, input, 10.0 * k, fg_max_tw) {
+            draw_chip(
+                &mut c,
+                DEV_FG_X * k,
+                40.0 * k,
+                DEV_FG_W * k,
+                20.0 * k,
+                k,
+                O_FG,
+                O_FG,
+                opacity,
+                &fg_chip,
+            );
         }
     }
 
@@ -1470,8 +1499,76 @@ mod tests {
         }
 
         let dev_fps = paint_dev_with_dstorage(all_on, &make_input(Some(84.0), false, Some(Bound::Gpu)), (1920, 1080), false);
+        let dev_proxy = paint_dev_with_dstorage(all_on, &make_input(Some(84.0), true, Some(Bound::Gpu)), (1920, 1080), false);
         let dev_none = paint_dev_with_dstorage(all_on, &make_input(None, false, Some(Bound::Gpu)), (1920, 1080), false);
         assert_eq!((dev_fps.w, dev_fps.h), (dev_none.w, dev_none.h));
         assert_ne!(dev_fps.px, dev_none.px, "Dev must render shown_fps differently from warm-up");
+        assert_ne!(dev_fps.px, dev_proxy.px, "Dev must distinguish proxy (~84) from measured (84)");
+
+        // Verify top header band (`y=30..70`) itself changes when shown_fps changes (Dev top FG chip).
+        let row_stride = dev_fps.w as usize * 4;
+        let hdr_start = 30usize * row_stride;
+        let hdr_end = 70usize.min(dev_fps.h as usize) * row_stride;
+        assert_ne!(
+            &dev_fps.px[hdr_start..hdr_end],
+            &dev_none.px[hdr_start..hdr_end],
+            "Dev top header FG pill must render generated FPS distinctly from warm-up"
+        );
+        assert_ne!(
+            &dev_fps.px[hdr_start..hdr_end],
+            &dev_proxy.px[hdr_start..hdr_end],
+            "Dev top header FG pill must distinguish measured vs proxy FPS"
+        );
+    }
+
+    #[test]
+    fn dev_header_chips_have_zero_overlap_and_fit_fg_fps_labels() {
+        use crate::overlay::perf::{Bound, HudExtra, SystemMetrics, compute_ring_stats};
+
+        // Strict horizontal separation across ms readout, bound chip, and FG chip inside 14..418dp.
+        assert!(DEV_MS_X + DEV_MS_MAX_W <= DEV_BOUND_X - 4.0);
+        assert!(DEV_BOUND_X + DEV_BOUND_W <= DEV_FG_X - 4.0);
+        assert!(DEV_FG_X + DEV_FG_W <= 418.0);
+
+        let on = PanelOpts { small_detail: true, graph: true, vram: true, fg: true };
+        let fg_max_tw = DEV_FG_W - 10.0;
+        let make = |backend: &'static str, each: u32, shown: Option<f64>, proxy: bool| PanelInput {
+            title_fps: Some(60.0),
+            title_ms: Some(16.7),
+            shown_fps: shown,
+            fg_each: each,
+            fg_backend: backend,
+            fg_proxy: proxy,
+            times: Vec::new(),
+            stats: compute_ring_stats(std::iter::empty()),
+            dropped: 0,
+            gpu_busy: None,
+            copied_mb: None,
+            commit_bytes: 0,
+            vram: None,
+            pipelines: [0; 4],
+            sys: SystemMetrics::default(),
+            extra: HudExtra {
+                bound: Some(Bound::Gpu),
+                ..HudExtra::default()
+            },
+        };
+
+        assert_eq!(
+            fit_dev_fg_chip_label(on, &make("XeSS", 2, Some(60.0), true), 10.0, fg_max_tw).as_deref(),
+            Some("XeFG \u{00D7}2 ~60")
+        );
+        assert_eq!(
+            fit_dev_fg_chip_label(on, &make("XeSS", 3, Some(90.0), true), 10.0, fg_max_tw).as_deref(),
+            Some("XeFG \u{00D7}3 ~90")
+        );
+        assert_eq!(
+            fit_dev_fg_chip_label(on, &make("DLSS", 2, Some(118.0), false), 10.0, fg_max_tw).as_deref(),
+            Some("DLSS FG \u{00D7}2 118")
+        );
+        assert_eq!(
+            fit_dev_fg_chip_label(on, &make("XeSS", 2, None, true), 10.0, fg_max_tw).as_deref(),
+            Some("XeFG \u{00D7}2")
+        );
     }
 }
