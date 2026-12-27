@@ -562,12 +562,6 @@ pub(super) const INTEL_PAIRS_DIGEST: [u8; 16] = [
     0x60, 0x11, 0x32, 0xd8, 0x1d, 0x76, 0xbf, 0xc2,
 ];
 
-/// Exact identity for `TV_Tiled_LocalLights` (`6f225b641c5b0708`) guarded deep control-flow
-/// path on native Windows Intel Xe-HPG (`W8G-1`).
-pub(super) const XE_HPG_6F22_HASH: u64 = 0x6f22_5b64_1c5b_0708;
-pub(super) const XE_HPG_6F22_CODE_LEN: usize = 22_592;
-pub(super) const XE_HPG_6F22_CODE_FNV: u64 = 0x8ea4_3934_218a_8a8f;
-
 /// Exact identity for `b7953a05b189dfc1` pinned Wave32 `lane_pairs` trial on native Windows
 /// Intel Xe-HPG (`W8G-1`).
 pub(super) const XE_HPG_B795_HASH: u64 = 0xb795_3a05_b189_dfc1;
@@ -585,45 +579,6 @@ pub(super) fn native_xe_hpg_wave32_host(
     host_wave32: bool,
 ) -> bool {
     !amd && !amd_windows && intel_windows && xe_hpg && min_wave == 8 && host_wave32
-}
-
-/// Exact native Windows Xe-HPG predicate for the `6f225b641c5b0708` guarded deep control-flow
-/// path: requires matching hash, Wave64 CS `[8, 8, 1]`, unmodified code length `22592`, and
-/// unmodified FNV-1a64 `0x8ea4_3934_218a_8a8f`.
-pub(super) fn xe_hpg_6f22_guard_match_for(
-    h: u64,
-    native: &crate::native::NativeProgram,
-    amd: bool,
-    amd_windows: bool,
-    intel_windows: bool,
-    xe_hpg: bool,
-    min_wave: u32,
-    host_wave32: bool,
-) -> bool {
-    h == XE_HPG_6F22_HASH
-        && native_xe_hpg_wave32_host(amd, amd_windows, intel_windows, xe_hpg, min_wave, host_wave32)
-        && native.stage == crate::native::HwStage::Cs
-        && native.wave64
-        && matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads == [8, 8, 1])
-        && native.code.len() == XE_HPG_6F22_CODE_LEN
-        && code_key(&native.code) == XE_HPG_6F22_CODE_FNV
-}
-
-pub(super) fn xe_hpg_6f22_guard_match(
-    h: u64,
-    native: &crate::native::NativeProgram,
-    host_wave32: bool,
-) -> bool {
-    xe_hpg_6f22_guard_match_for(
-        h,
-        native,
-        super::lower::host_is_amd(),
-        super::lower::host_amd_windows(),
-        super::lower::host_intel_windows(),
-        super::lower::host_intel_xe_hpg(),
-        super::lower::host_min_wave(),
-        host_wave32,
-    )
 }
 
 /// Exact native Windows Xe-HPG predicate for the `b7953a05b189dfc1` pinned Wave32 `lane_pairs`
@@ -1151,26 +1106,6 @@ fn rules_digest_with_scoped_and_digest(
         && host_wave32
     {
         push_tag!(19);
-        any = true;
-    }
-    if h == XE_HPG_6F22_HASH
-        && native_xe_hpg_wave32_host(
-            super::lower::host_is_amd(),
-            super::lower::host_amd_windows(),
-            super::lower::host_intel_windows(),
-            super::lower::host_intel_xe_hpg(),
-            super::lower::host_min_wave(),
-            host_wave32,
-        )
-        && program.is_none_or(|p| {
-            p.stage == crate::native::HwStage::Cs
-                && p.wave64
-                && matches!(p.io, crate::native::StageIo::Cs(cs) if cs.threads == [8, 8, 1])
-                && p.code.len() == XE_HPG_6F22_CODE_LEN
-                && code_key(&p.code) == XE_HPG_6F22_CODE_FNV
-        })
-    {
-        push_tag!(20);
         any = true;
     }
     if h == XE_HPG_B795_HASH
@@ -2198,7 +2133,9 @@ mod w3a_tests {
     }
 
     #[test]
-    fn xe_hpg_6f22_and_b795_digest_tags_and_gates_are_strictly_scoped() {
+    fn xe_hpg_b795_digest_tag_and_absent_6f22_tag_20_are_strictly_scoped() {
+        const H_6F22: u64 = 0x6f22_5b64_1c5b_0708;
+
         struct Reset {
             amd: Option<bool>,
             amd_win: Option<bool>,
@@ -2229,13 +2166,9 @@ mod w3a_tests {
             forms: super::super::lower::TEST_INTEL_FORMS.replace(Some(super::super::INTEL_COMMITTED_GUARD)),
         };
 
-        // 1. Predicate rejection matrix for mismatched code key / length / group / stage / wave64.
+        // 1. Predicate rejection matrix for mismatched code key / host gate on retained b795.
         let mut cs_8x8 = cs_program(true, [8, 8, 1]);
-        cs_8x8.code = vec![0u8; XE_HPG_6F22_CODE_LEN];
-        assert!(
-            !xe_hpg_6f22_guard_match_for(XE_HPG_6F22_HASH, &cs_8x8, false, false, true, true, 8, true),
-            "wrong code FNV must fail closed for 6f22"
-        );
+        cs_8x8.code = vec![0u8; 22_592];
         assert!(
             !xe_hpg_b795_pairs_match_for(XE_HPG_B795_HASH, &cs_8x8, false, false, true, true, 8, true),
             "wrong code FNV must fail closed for b795"
@@ -2258,17 +2191,16 @@ mod w3a_tests {
             );
         }
 
-        // 2. Digest tags 20 and 21 (with `program = None` wildcard used when container is not yet decoded).
+        // 2. Tag 20 is absent for 6f22 after W8H-1 rollback; tag 21 remains active for b795.
         let k = [0x55u8; 32];
         let k_pairs_alt = [0x99u8; 32];
         let mut tags = Vec::new();
-        let d_6f22_hpg = rules_digest_with_scoped_and_digest(
-            XE_HPG_6F22_HASH, [0; 16], None, Rules::default(), true,
+        let _d_6f22_hpg = rules_digest_with_scoped_and_digest(
+            H_6F22, [0; 16], None, Rules::default(), true,
             &k, &k, &k, &k, &k, &k, &k, &k, Some(&mut tags),
         );
-        assert!(tags.contains(&20), "Xe-HPG 6f22 must emit tag 20: {tags:?}");
+        assert!(!tags.contains(&20), "Xe-HPG 6f22 must not emit retired tag 20: {tags:?}");
         assert!(!tags.contains(&21), "Xe-HPG 6f22 must not emit tag 21: {tags:?}");
-        assert_ne!(d_6f22_hpg, NO_RULES);
 
         tags.clear();
         let d_b795_hpg = rules_digest_with_scoped_and_digest(
@@ -2280,19 +2212,13 @@ mod w3a_tests {
             &k, &k, &k, &k, &k_pairs_alt, &k, &k, &k, None,
         );
         assert!(tags.contains(&21), "Xe-HPG b795 must emit tag 21: {tags:?}");
-        assert!(!tags.contains(&20), "Xe-HPG b795 must not emit tag 20: {tags:?}");
+        assert!(!tags.contains(&20), "Xe-HPG b795 must not emit retired tag 20: {tags:?}");
         assert_ne!(
             d_b795_hpg, d_b795_hpg_alt,
             "b795 tag 21 must incorporate scoped_pairs digest so pairs.rs edits invalidate cache"
         );
 
-        // Wrong code key with concrete program suppresses tags 20 and 21 even on Xe-HPG.
-        tags.clear();
-        let _ = rules_digest_with_scoped_and_digest(
-            XE_HPG_6F22_HASH, [0; 16], Some(&cs_8x8), Rules::default(), true,
-            &k, &k, &k, &k, &k, &k, &k, &k, Some(&mut tags),
-        );
-        assert!(!tags.contains(&20), "6f22 wrong FNV must suppress tag 20: {tags:?}");
+        // Wrong code key with concrete program suppresses tag 21 even on Xe-HPG.
         tags.clear();
         let _ = rules_digest_with_scoped_and_digest(
             XE_HPG_B795_HASH, [0; 16], Some(&cs_8x8), Rules::default(), true,
@@ -2315,7 +2241,7 @@ mod w3a_tests {
             super::super::lower::TEST_HOST_INTEL_XE_HPG.set(Some(is_hpg));
             super::super::lower::TEST_HOST_MIN_WAVE.set(Some(min_w));
             super::super::lower::TEST_HOST_WAVE32.set(Some(w32));
-            for (name, h) in [("6f22", XE_HPG_6F22_HASH), ("b795", XE_HPG_B795_HASH)] {
+            for (name, h) in [("6f22", H_6F22), ("b795", XE_HPG_B795_HASH)] {
                 tags.clear();
                 let _ = rules_digest_with_scoped_and_digest(
                     h, [0; 16], None, Rules::default(), w32,
