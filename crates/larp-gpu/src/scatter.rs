@@ -513,6 +513,23 @@ pub(crate) fn build_plan(
     })
 }
 
+/// Returns the combined `(SyncBefore, AccessBefore)` enhanced-barrier state
+/// needed to make all writes in `plan` visible to subsequent lists in the same
+/// `ExecuteCommandLists` submission.
+#[inline]
+pub(crate) fn post_barrier_state(
+    plan: &ScatterPlan,
+) -> Option<(D3D12_BARRIER_SYNC, D3D12_BARRIER_ACCESS)> {
+    let mut sync = D3D12_BARRIER_SYNC(0);
+    let mut access = D3D12_BARRIER_ACCESS(0);
+    for step in &plan.steps {
+        let (s, a) = step_barrier_state(step);
+        sync |= s;
+        access |= a;
+    }
+    (sync.0 != 0).then_some((sync, access))
+}
+
 /// Returns the `(Sync, Access)` enhanced-barrier state for a `StepPlan`.
 #[inline]
 fn step_barrier_state(step: &StepPlan) -> (D3D12_BARRIER_SYNC, D3D12_BARRIER_ACCESS) {
@@ -678,8 +695,7 @@ pub(crate) fn record_scatter_list_with_post_barrier(
         }
     }
 
-    if emit_post_barrier && let Some(last_step) = plan.steps.last() {
-        let (sync_before, access_before) = step_barrier_state(last_step);
+    if emit_post_barrier && let Some((sync_before, access_before)) = post_barrier_state(plan) {
         let mut barrier = D3D12_BUFFER_BARRIER {
             SyncBefore: sync_before,
             SyncAfter: D3D12_BARRIER_SYNC_ALL,
